@@ -489,6 +489,68 @@ static const char *name(void *type_data)
 	return ((const struct codec_spec *)type_data)->name;
 }
 
+static void current_video_config(int *width, int *height, int *fps_num, int *fps_den)
+{
+	*width = 1920;
+	*height = 1080;
+	*fps_num = 60;
+	*fps_den = 1;
+
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi))
+		return;
+	if (ovi.base_width && ovi.base_height) {
+		*width = (int)ovi.base_width;
+		*height = (int)ovi.base_height;
+	}
+	if (ovi.fps_num && ovi.fps_den) {
+		*fps_num = (int)ovi.fps_num;
+		*fps_den = (int)ovi.fps_den;
+	}
+}
+
+/* MediaCodec reports rate-control modes per component, not per codec family.
+ * Probe the hardware encoder that would be selected for this MIME at the
+ * current resolution, then ask whether that same component advertises CQ.
+ * If the probe cannot find a component, keep CQ selectable: hiding a working
+ * option is worse than letting configure() decide. */
+static bool cq_supported(const struct codec_spec *spec, int width, int height, int fps_num, int fps_den)
+{
+	if (!spec || !spec->mime || width <= 0 || height <= 0 || fps_num <= 0 || fps_den <= 0)
+		return true;
+
+	calldata_t cd;
+	calldata_init(&cd);
+	calldata_set_string(&cd, "mime", spec->mime);
+	calldata_set_int(&cd, "width", width);
+	calldata_set_int(&cd, "height", height);
+	calldata_set_int(&cd, "fps_num", fps_num);
+	calldata_set_int(&cd, "fps_den", fps_den);
+	calldata_set_int(&cd, "bitrate", 0);
+	calldata_set_int(&cd, "mode", 2); /* CBR: used only to locate a component */
+	calldata_set_int(&cd, "index", 0);
+	calldata_set_int(&cd, "profile", 0);
+	calldata_set_bool(&cd, "p010", spec->p010);
+	const bool probed = proc_handler_call(obs_get_proc_handler(), "android_mediacodec_query_component", &cd);
+	const char *name = probed ? calldata_string(&cd, "name") : NULL;
+	char *component = (name && *name) ? bstrdup(name) : NULL;
+	calldata_free(&cd);
+
+	if (!component)
+		return true;
+
+	calldata_t cc;
+	calldata_init(&cc);
+	calldata_set_string(&cc, "name", component);
+	calldata_set_string(&cc, "mime", spec->mime);
+	calldata_set_int(&cc, "mode", 0); /* BITRATE_MODE_CQ */
+	const bool supported = proc_handler_call(obs_get_proc_handler(), "android_mediacodec_query_controls", &cc) &&
+			       calldata_bool(&cc, "supported");
+	calldata_free(&cc);
+	bfree(component);
+	return supported;
+}
+
 static void defaults(obs_data_t *s)
 {
 	obs_data_set_default_int(s, "bitrate", 10000);
@@ -502,14 +564,23 @@ static bool mode_modified(obs_properties_t *p, obs_property_t *property, obs_dat
 	obs_property_set_visible(obs_properties_get(p, "bitrate"), obs_data_get_int(s, "rate_mode") != 0);
 	return true;
 }
-static obs_properties_t *properties(void *unused)
+static obs_properties_t *properties(void *type_data)
 {
-	UNUSED_PARAMETER(unused);
+	const struct codec_spec *spec = type_data;
+	int width, height, fps_num, fps_den;
+	current_video_config(&width, &height, &fps_num, &fps_den);
+	const bool cq_ok = cq_supported(spec, width, height, fps_num, fps_den);
+
 	obs_properties_t *p = obs_properties_create();
 	obs_property_t *mode = obs_properties_add_list(p, "rate_mode", "Rate control", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(mode, "CBR", 2);
 	obs_property_list_add_int(mode, "VBR", 1);
-	obs_property_list_add_int(mode, "CQ (device quality range)", 0);
+	obs_property_list_add_int(mode, cq_ok ? "CQ (device quality range)" : "CQ (not supported by this encoder)", 0);
+	if (!cq_ok) {
+		obs_property_list_item_disable(mode, 2, true);
+		obs_property_set_long_description(
+			mode, "CQ is disabled because the active hardware encoder does not report BITRATE_MODE_CQ at the configured resolution.");
+	}
 	obs_property_set_modified_callback(mode, mode_modified);
 	obs_property_t *quality = obs_properties_add_list(p, "hardware_quality", "Hardware quality", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(quality, "Automatic (CQ: midpoint)", 0);
@@ -1079,6 +1150,12 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 		goto error;
 	}
 	e->mode = (int)mode;
+	if (e->mode == 0 && !cq_supported(e->format, w, h, query_num, e->fps_den)) {
+		mc_log(LOG_WARNING,
+		       "[android-mediacodec] CQ is not supported by %s at %dx%d; falling back to CBR",
+		       e->format->mime, w, h);
+		e->mode = 2;
+	}
 	if (kbps <= 0 || kbps > INT32_MAX / 1000 || keyint_value < 0 || keyint_value > INT32_MAX) {
 		fail(e, "Invalid bitrate or keyframe interval");
 		goto error;
