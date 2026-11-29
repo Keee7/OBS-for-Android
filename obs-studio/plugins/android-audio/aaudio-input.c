@@ -89,8 +89,6 @@ struct aaudio_source {
 	bool thread_started;
 	os_event_t *stop_event;
 
-	uint8_t *buf;
-	size_t buf_size;
 	int32_t read_frames;
 
 	/* settings */
@@ -123,7 +121,10 @@ struct aaudio_source {
 	enum speaker_layout layout;
 
 	_Atomic uint32_t pushes;
-	uint64_t frames_total;
+	_Atomic uint64_t frames_total;
+	_Atomic int32_t last_peak;
+	_Atomic int32_t last_cb_frames;
+	uint32_t last_logged_pushes;
 };
 
 static aaudio_input_preset_t parse_preset(const char *s)
@@ -387,7 +388,7 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 	}
 
 	/* 依次试：16bit（最普遍）→ 16bit/全默认 → float32 → float32/全默认。
-	 * 每次失败都记下系统给的结果，别把"这台机器没有这个 profile"混成"没有麦克风"。 */
+	 * 若用户选了 EXCLUSIVE 但声卡不支持，再降级到 SHARED 重试一次。 */
 	const struct {
 		aaudio_format_t fmt;
 		int32_t rate;
@@ -399,25 +400,35 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 		{AAUDIO_FORMAT_PCM_FLOAT, AAUDIO_UNSPECIFIED, 0},
 	};
 	const int attempt_count = (int)(sizeof(attempts) / sizeof(attempts[0]));
-	for (int i = 0; i < attempt_count; i++) {
-		AAudioStreamBuilder_setFormat(builder, attempts[i].fmt);
-		AAudioStreamBuilder_setSampleRate(builder, attempts[i].rate);
-		AAudioStreamBuilder_setChannelCount(builder, attempts[i].ch);
-		res = AAudioStreamBuilder_openStream(builder, &data->stream);
-		if (res == AAUDIO_OK && data->stream) {
-			data->sample_rate = attempts[i].rate;
-			data->channels = attempts[i].ch;
-			if (i > 0)
-				blog(LOG_INFO, "aaudio: 第 %d 次尝试打开成功（format=%s rate=%d ch=%d）", i + 1,
-				     attempts[i].fmt == AAUDIO_FORMAT_PCM_I16 ? "s16" : "float32",
-				     (int)attempts[i].rate, (int)attempts[i].ch);
-			break;
+	const int32_t sharing_modes[2] = {data->sharing_mode, AAUDIO_SHARING_MODE_SHARED};
+	const int sharing_count = (data->sharing_mode == AAUDIO_SHARING_MODE_EXCLUSIVE) ? 2 : 1;
+	for (int sm = 0; sm < sharing_count && !data->stream; sm++) {
+		AAudioStreamBuilder_setSharingMode(builder, sharing_modes[sm]);
+		if (sm > 0)
+			blog(LOG_WARNING, "aaudio: EXCLUSIVE 独占模式打开失败，自动回退 SHARED 共享模式重试");
+		for (int i = 0; i < attempt_count; i++) {
+			AAudioStreamBuilder_setFormat(builder, attempts[i].fmt);
+			AAudioStreamBuilder_setSampleRate(builder, attempts[i].rate);
+			AAudioStreamBuilder_setChannelCount(builder, attempts[i].ch);
+			res = AAudioStreamBuilder_openStream(builder, &data->stream);
+			if (res == AAUDIO_OK && data->stream) {
+				data->sample_rate = attempts[i].rate;
+				data->channels = attempts[i].ch;
+				if (i > 0 || sm > 0)
+					blog(LOG_INFO,
+					     "aaudio: 第 %d 次尝试打开成功（sharing=%s format=%s rate=%d ch=%d）",
+					     sm * attempt_count + i + 1, sharing_mode_text(sharing_modes[sm]),
+					     attempts[i].fmt == AAUDIO_FORMAT_PCM_I16 ? "s16" : "float32",
+					     (int)attempts[i].rate, (int)attempts[i].ch);
+				break;
+			}
+			blog(LOG_WARNING, "aaudio: 第 %d 次尝试失败 %d (%s)：sharing=%s format=%s rate=%d ch=%d",
+			     sm * attempt_count + i + 1, (int)res, AAudio_convertResultToText(res),
+			     sharing_mode_text(sharing_modes[sm]),
+			     attempts[i].fmt == AAUDIO_FORMAT_PCM_I16 ? "s16" : "float32", (int)attempts[i].rate,
+			     (int)attempts[i].ch);
+			data->stream = NULL;
 		}
-		blog(LOG_WARNING, "aaudio: 第 %d 次尝试失败 %d (%s)：format=%s rate=%d ch=%d", i + 1, (int)res,
-		     AAudio_convertResultToText(res),
-		     attempts[i].fmt == AAUDIO_FORMAT_PCM_I16 ? "s16" : "float32", (int)attempts[i].rate,
-		     (int)attempts[i].ch);
-		data->stream = NULL;
 	}
 	AAudioStreamBuilder_delete(builder);
 
@@ -488,16 +499,10 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 		want = AAUDIO_MAX_READ_FRAMES;
 	data->read_frames = want;
 
-	data->buf_size = (size_t) want * data->bpf * (size_t) data->nch;
-	data->buf = bmalloc(data->buf_size);
-
 	res = AAudioStream_requestStart(data->stream);
 	if (res != AAUDIO_OK) {
 		blog(LOG_ERROR, "aaudio: AAudioStream_requestStart 返回 %d (%s)", (int) res,
 		     AAudio_convertResultToText(res));
-		bfree(data->buf);
-		data->buf = NULL;
-		data->buf_size = 0;
 		aaudio_stream_close(data);
 		return false;
 	}
@@ -560,8 +565,8 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *
 	out.timestamp = now - dur_ns;
 
 	const uint32_t prior_pushes = atomic_load_explicit(&data->pushes, memory_order_relaxed);
-	/* 诊断：前几次与每 2000 次打印一次峰值，用来区分"回调在跑但设备给的全是 0"
-	 * 与"回调根本没拿到数据"。16bit 路径才有意义。 */
+	/* 实时回调内不做 blog() 或 AAudioStream_getState()：仅采样峰值写入原子变量，
+	 * 由非实时监护线程定期输出诊断日志。 */
 	if (data->obf == AUDIO_FORMAT_16BIT && data->nch > 0 &&
 	    (prior_pushes < 5 || prior_pushes % 2000 == 0)) {
 		const int16_t *pcm = audio;
@@ -574,19 +579,15 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *
 			if (v > peak)
 				peak = v;
 		}
-		blog(LOG_INFO, "aaudio: 回调诊断 peak=%d state=%d frames=%d", peak,
-		     (int) AAudioStream_getState(stream), (int) frames);
+		atomic_store_explicit(&data->last_peak, peak, memory_order_relaxed);
 	}
 
 	obs_source_output_audio(data->source, &out);
 
-	const uint32_t pushes = atomic_fetch_add_explicit(&data->pushes, 1, memory_order_relaxed) + 1;
+	atomic_fetch_add_explicit(&data->pushes, 1, memory_order_relaxed);
 	data->frames_pushed += (uint64_t) frames;
-	data->frames_total += (uint64_t) frames;
-	if (pushes == 1 || pushes % 500 == 0)
-		blog(LOG_INFO, "aaudio: 第 %llu 次回调（本批 %d 帧，累计 %llu 帧 ≈ %.2f 秒）",
-		     (unsigned long long) pushes, (int) frames, (unsigned long long) data->frames_total,
-		     (double) data->frames_total / (double) data->rate);
+	atomic_fetch_add_explicit(&data->frames_total, (uint64_t) frames, memory_order_relaxed);
+	atomic_store_explicit(&data->last_cb_frames, frames, memory_order_relaxed);
 	return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -614,6 +615,15 @@ static void *aaudio_watch_thread(void *param)
 			data->last_push_ns = now;
 		}
 		const aaudio_stream_state_t st = AAudioStream_getState(data->stream);
+		if (pushes > 0 && (data->last_logged_pushes == 0 || pushes - data->last_logged_pushes >= 500)) {
+			const uint64_t total_frames = atomic_load_explicit(&data->frames_total, memory_order_relaxed);
+			const int32_t peak = atomic_load_explicit(&data->last_peak, memory_order_relaxed);
+			const int32_t cb_frames = atomic_load_explicit(&data->last_cb_frames, memory_order_relaxed);
+			blog(LOG_INFO, "aaudio: 回调诊断 pushes=%u peak=%d state=%d frames=%d 累计=%llu 帧(%.2fs)",
+			     pushes, peak, (int)st, (int)cb_frames, (unsigned long long)total_frames,
+			     data->rate > 0 ? (double)total_frames / (double)data->rate : 0.0);
+			data->last_logged_pushes = pushes;
+		}
 		const bool stalled = data->last_push_ns && now - data->last_push_ns > 1200000000ULL;
 
 		/* 空转判定：正常约 50 次/秒（960 帧一块），超过 500 次/秒说明 HAL 在
@@ -658,16 +668,10 @@ static void aaudio_capture_stop(struct aaudio_source *data)
 	data->last_pushes = atomic_load_explicit(&data->pushes, memory_order_relaxed);
 	data->last_cb_count = atomic_load_explicit(&data->cb_count, memory_order_relaxed);
 	data->last_rate_check_ns = 0;
-	/* Callback-owned frames_total is now stable. */
+	/* Callback-owned counters are now stable. */
 	blog(LOG_INFO, "aaudio: 采集已停止（共回调 %llu 次 / %llu 帧）",
 	     (unsigned long long) atomic_load_explicit(&data->pushes, memory_order_relaxed),
-	     (unsigned long long) data->frames_total);
-
-	if (data->buf) {
-		bfree(data->buf);
-		data->buf = NULL;
-		data->buf_size = 0;
-	}
+	     (unsigned long long) atomic_load_explicit(&data->frames_total, memory_order_relaxed));
 
 	os_event_reset(data->stop_event);
 }
@@ -703,6 +707,9 @@ static void *aaudio_create(obs_data_t *settings, obs_source_t *source)
 	data->source = source;
 	atomic_init(&data->cb_count, 0);
 	atomic_init(&data->pushes, 0);
+	atomic_init(&data->frames_total, 0);
+	atomic_init(&data->last_peak, 0);
+	atomic_init(&data->last_cb_frames, 0);
 
 	if (os_event_init(&data->stop_event, OS_EVENT_TYPE_MANUAL) != 0) {
 		blog(LOG_ERROR, "aaudio: os_event_init 失败");

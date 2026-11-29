@@ -17,6 +17,7 @@ import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.net.Inet4Address;
@@ -42,6 +43,10 @@ public final class ObsNdiHost {
     private static final LinkedHashMap<String, String> peers = new LinkedHashMap<>();
     private static final ArrayDeque<NsdServiceInfo> resolveQueue = new ArrayDeque<>();
     private static boolean resolving = false;
+    private static long resolveDeadlineMs = 0L;
+    private static long nextDiscoveryRetryMs = 0L;
+    private static final long RESOLVE_TIMEOUT_MS = 10_000L;
+    private static final long DISCOVERY_RETRY_MS = 5_000L;
 
     private ObsNdiHost() {}
 
@@ -103,6 +108,8 @@ public final class ObsNdiHost {
         stopNsdLocked();
         resolveQueue.clear();
         resolving = false;
+        resolveDeadlineMs = 0L;
+        nextDiscoveryRetryMs = 0L;
         peers.clear();
 
         try {
@@ -116,6 +123,11 @@ public final class ObsNdiHost {
     }
 
     public static synchronized String snapshotPeers() {
+        if (refCount > 0 && nsdManager != null) {
+            if (!discovering && SystemClock.elapsedRealtime() >= nextDiscoveryRetryMs)
+                startNsdLocked();
+            pumpResolveQueueLocked();
+        }
         if (peers.isEmpty())
             return "";
         StringBuilder sb = new StringBuilder();
@@ -137,12 +149,18 @@ public final class ObsNdiHost {
     private static void startNsdLocked() {
         if (nsdManager == null || discovering)
             return;
-        discoveryListener = new NsdManager.DiscoveryListener() {
+        if (discoveryListener != null)
+            stopNsdLocked();
+        final NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
             @Override
             public void onStartDiscoveryFailed(String serviceType, int errorCode) {
                 Log.w(TAG, "NSD start discovery failed: err=" + errorCode);
                 synchronized (ObsNdiHost.class) {
-                    discovering = false;
+                    if (discoveryListener == this) {
+                        discovering = false;
+                        discoveryListener = null;
+                        nextDiscoveryRetryMs = SystemClock.elapsedRealtime() + DISCOVERY_RETRY_MS;
+                    }
                 }
             }
 
@@ -150,7 +168,10 @@ public final class ObsNdiHost {
             public void onStopDiscoveryFailed(String serviceType, int errorCode) {
                 Log.w(TAG, "NSD stop discovery failed: err=" + errorCode);
                 synchronized (ObsNdiHost.class) {
-                    discovering = false;
+                    if (discoveryListener == this) {
+                        discovering = false;
+                        discoveryListener = null;
+                    }
                 }
             }
 
@@ -163,7 +184,10 @@ public final class ObsNdiHost {
             public void onDiscoveryStopped(String serviceType) {
                 Log.i(TAG, "NSD discovery stopped for " + serviceType);
                 synchronized (ObsNdiHost.class) {
-                    discovering = false;
+                    if (discoveryListener == this) {
+                        discovering = false;
+                        discoveryListener = null;
+                    }
                 }
             }
 
@@ -172,7 +196,7 @@ public final class ObsNdiHost {
                 if (serviceInfo == null)
                     return;
                 synchronized (ObsNdiHost.class) {
-                    if (refCount <= 0)
+                    if (refCount <= 0 || discoveryListener != this)
                         return;
                     if (resolveQueue.size() < 64) {
                         resolveQueue.addLast(serviceInfo);
@@ -186,80 +210,106 @@ public final class ObsNdiHost {
                 if (serviceInfo == null || serviceInfo.getServiceName() == null)
                     return;
                 synchronized (ObsNdiHost.class) {
+                    if (discoveryListener != this)
+                        return;
                     peers.remove(serviceInfo.getServiceName());
                 }
             }
         };
+        discoveryListener = listener;
 
         try {
-            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
             discovering = true;
+            nextDiscoveryRetryMs = 0L;
         } catch (Throwable t) {
             Log.w(TAG, "discoverServices threw: " + t.getMessage());
             discovering = false;
             discoveryListener = null;
+            nextDiscoveryRetryMs = SystemClock.elapsedRealtime() + DISCOVERY_RETRY_MS;
         }
     }
 
     private static void stopNsdLocked() {
-        if (nsdManager == null || !discovering || discoveryListener == null)
+        final NsdManager.DiscoveryListener listener = discoveryListener;
+        discovering = false;
+        discoveryListener = null;
+        if (nsdManager == null || listener == null)
             return;
         try {
-            nsdManager.stopServiceDiscovery(discoveryListener);
+            nsdManager.stopServiceDiscovery(listener);
         } catch (Throwable t) {
             Log.w(TAG, "stopServiceDiscovery threw: " + t.getMessage());
         }
-        discovering = false;
-        discoveryListener = null;
     }
 
     @SuppressWarnings("deprecation")
     private static void pumpResolveQueueLocked() {
-        if (resolving || nsdManager == null || refCount <= 0)
+        if (nsdManager == null || refCount <= 0)
             return;
-        NsdServiceInfo next = resolveQueue.pollFirst();
-        if (next == null)
-            return;
-        resolving = true;
-        try {
-            nsdManager.resolveService(next, new NsdManager.ResolveListener() {
-                @Override
-                public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
-                    Log.w(TAG, "NSD resolve failed for "
-                            + (serviceInfo != null ? serviceInfo.getServiceName() : "?")
-                            + ": err=" + errorCode);
-                    synchronized (ObsNdiHost.class) {
-                        resolving = false;
-                        pumpResolveQueueLocked();
-                    }
-                }
-
-                @Override
-                public void onServiceResolved(NsdServiceInfo serviceInfo) {
-                    synchronized (ObsNdiHost.class) {
-                        if (refCount > 0 && serviceInfo != null && serviceInfo.getServiceName() != null) {
-                            InetAddress host = serviceInfo.getHost();
-                            int port = serviceInfo.getPort();
-                            if (host != null && host.getHostAddress() != null) {
-                                String ip = host.getHostAddress();
-                                int pct = ip.indexOf('%');
-                                if (pct > 0)
-                                    ip = ip.substring(0, pct);
-                                String addr = (host instanceof Inet4Address)
-                                        ? (port > 0 ? ip + ":" + port : ip)
-                                        : (port > 0 ? "[" + ip + "]:" + port : ip);
-                                peers.put(serviceInfo.getServiceName(), addr);
+        final long now = SystemClock.elapsedRealtime();
+        if (resolving) {
+            if (resolveDeadlineMs > 0L && now >= resolveDeadlineMs) {
+                Log.w(TAG, "NSD resolve timed out after " + RESOLVE_TIMEOUT_MS + " ms; advancing queue");
+                resolving = false;
+                resolveDeadlineMs = 0L;
+            } else {
+                return;
+            }
+        }
+        while (!resolving && refCount > 0) {
+            NsdServiceInfo next = resolveQueue.pollFirst();
+            if (next == null)
+                return;
+            final long deadline = SystemClock.elapsedRealtime() + RESOLVE_TIMEOUT_MS;
+            resolving = true;
+            resolveDeadlineMs = deadline;
+            try {
+                nsdManager.resolveService(next, new NsdManager.ResolveListener() {
+                    @Override
+                    public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                        Log.w(TAG, "NSD resolve failed for "
+                                + (serviceInfo != null ? serviceInfo.getServiceName() : "?")
+                                + ": err=" + errorCode);
+                        synchronized (ObsNdiHost.class) {
+                            if (resolveDeadlineMs == deadline) {
+                                resolving = false;
+                                resolveDeadlineMs = 0L;
+                                pumpResolveQueueLocked();
                             }
                         }
-                        resolving = false;
-                        pumpResolveQueueLocked();
                     }
-                }
-            });
-        } catch (Throwable t) {
-            Log.w(TAG, "resolveService threw: " + t.getMessage());
-            resolving = false;
-            pumpResolveQueueLocked();
+
+                    @Override
+                    public void onServiceResolved(NsdServiceInfo serviceInfo) {
+                        synchronized (ObsNdiHost.class) {
+                            if (refCount > 0 && serviceInfo != null && serviceInfo.getServiceName() != null) {
+                                InetAddress host = serviceInfo.getHost();
+                                int port = serviceInfo.getPort();
+                                if (host != null && host.getHostAddress() != null) {
+                                    String ip = host.getHostAddress();
+                                    int pct = ip.indexOf('%');
+                                    if (pct > 0)
+                                        ip = ip.substring(0, pct);
+                                    String addr = (host instanceof Inet4Address)
+                                            ? (port > 0 ? ip + ":" + port : ip)
+                                            : (port > 0 ? "[" + ip + "]:" + port : ip);
+                                    peers.put(serviceInfo.getServiceName(), addr);
+                                }
+                            }
+                            if (resolveDeadlineMs == deadline) {
+                                resolving = false;
+                                resolveDeadlineMs = 0L;
+                                pumpResolveQueueLocked();
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                Log.w(TAG, "resolveService threw: " + t.getMessage());
+                resolving = false;
+                resolveDeadlineMs = 0L;
+            }
         }
     }
 }

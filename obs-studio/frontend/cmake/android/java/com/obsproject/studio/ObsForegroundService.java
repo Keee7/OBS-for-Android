@@ -295,8 +295,11 @@ public final class ObsForegroundService extends Service {
         /* 续体只在"档真的落定"之后跑：ensureProjectionForeground 走的就是这一发。
          * 先摘格子再跑 —— START_STICKY 重启会把 onStartCommand 再送一次（intent 可能为 null），
          * 同一发放两次续体就是去 getMediaProjection 两次，第二次必抛 IllegalStateException。 */
-        final Runnable pending = pendingAfterPromote;
-        pendingAfterPromote = null;
+        final Runnable pending;
+        synchronized (ObsForegroundService.class) {
+            pending = pendingAfterPromote;
+            pendingAfterPromote = null;
+        }
         if (pending != null && promoted) {
             Log.i(TAG, "前台服务已切换为 MEDIA_PROJECTION 类型，继续获取授权");
             pending.run();

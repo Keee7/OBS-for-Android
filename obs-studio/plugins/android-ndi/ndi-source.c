@@ -81,6 +81,7 @@ struct ndi_source {
 
 	char status[320];
 	struct obs_source_frame2 video_frame;
+	enum video_colorspace video_cs;
 	struct ndi_sync_clock sync;
 	uint32_t cur_w, cur_h;
 	double cur_fps;
@@ -146,12 +147,23 @@ static void deliver_video_frame(struct ndi_source *s, const NDIlib_video_frame_v
 
 	const uint32_t w = (uint32_t)vf->xres;
 	const uint32_t h = (uint32_t)vf->yres;
-	const uint32_t stride = vf->line_stride_in_bytes > 0
-					? (uint32_t)vf->line_stride_in_bytes
-					: (fmt == VIDEO_FORMAT_UYVY ? w * 2U
-								    : (fmt == VIDEO_FORMAT_NV12 || fmt == VIDEO_FORMAT_I420
-									       ? w
-									       : w * 4U));
+	if (w > 16384U || h > 16384U)
+		return;
+	const uint32_t min_stride = fmt == VIDEO_FORMAT_UYVY
+					    ? w * 2U
+					    : (fmt == VIDEO_FORMAT_NV12 || fmt == VIDEO_FORMAT_I420 ? w : w * 4U);
+	uint32_t stride;
+	if (vf->line_stride_in_bytes > 0) {
+		stride = (uint32_t)vf->line_stride_in_bytes;
+		if (stride < min_stride)
+			return;
+	} else {
+		stride = min_stride;
+	}
+	if ((fmt == VIDEO_FORMAT_NV12 || fmt == VIDEO_FORMAT_I420) && ((stride & 1U) || (h & 1U)))
+		return;
+	if ((uint64_t)stride * (uint64_t)h > (uint64_t)INT32_MAX)
+		return;
 
 	enum video_colorspace cs;
 	if (s->colorspace == NDI_CS_709)
@@ -164,12 +176,13 @@ static void deliver_video_frame(struct ndi_source *s, const NDIlib_video_frame_v
 	const enum video_range_type range = (s->color_range == VIDEO_RANGE_FULL) ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
 
 	struct obs_source_frame2 *out = &s->video_frame;
-	if (out->format != fmt || out->width != w || out->height != h || out->range != range) {
+	if (out->format != fmt || out->width != w || out->height != h || out->range != range || s->video_cs != cs) {
 		memset(out, 0, sizeof(*out));
 		out->format = fmt;
 		out->width = w;
 		out->height = h;
 		out->range = range;
+		s->video_cs = cs;
 		video_format_get_parameters_for_format(cs, range, fmt, out->color_matrix, out->color_range_min,
 						       out->color_range_max);
 	}

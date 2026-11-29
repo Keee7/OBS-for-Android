@@ -131,6 +131,7 @@ struct hx_decoder {
 	/* Audio output format */
 	int audio_sample_rate;
 	int audio_channels;
+	int audio_pcm_encoding; /* Android AudioFormat.ENCODING_PCM_*: 2=16BIT, 4=FLOAT, 21=24BIT_PACKED, 22=32BIT */
 
 	/* Stored codec config (Annex-B SPS/PPS or VPS/SPS/PPS, or AAC ASC) */
 	uint8_t csd0[HX_MAX_CSD_BYTES];
@@ -218,8 +219,8 @@ static void hx_lookup_ts(struct hx_decoder *d, int64_t seq, int64_t *pts, int64_
 		*dts = e->dts;
 		*opaque = e->opaque;
 	} else {
-		*pts = seq;
-		*dts = seq;
+		*pts = NDI_HX_AV_NOPTS_VALUE;
+		*dts = NDI_HX_AV_NOPTS_VALUE;
 		*opaque = NULL;
 	}
 }
@@ -542,6 +543,7 @@ static bool hx_configure_aac(struct hx_decoder *d, int sample_rate, int channels
 	d->configured = true;
 	d->audio_sample_rate = sample_rate;
 	d->audio_channels = channels;
+	d->audio_pcm_encoding = 2; /* ENCODING_PCM_16BIT default */
 	HX_LOGI("Configured MediaCodec AAC decoder (%dHz %dch asc=%zu)", sample_rate, channels, asc_len);
 	return true;
 }
@@ -556,7 +558,10 @@ static void hx_parse_output_format(struct hx_decoder *d, AMediaFormat *fmt)
 			d->audio_sample_rate = v;
 		if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &v) && v > 0)
 			d->audio_channels = v;
-		HX_LOGI("MediaCodec AAC output format: %dHz %dch", d->audio_sample_rate, d->audio_channels);
+		if (AMediaFormat_getInt32(fmt, "pcm-encoding", &v) && v > 0)
+			d->audio_pcm_encoding = v;
+		HX_LOGI("MediaCodec AAC output format: %dHz %dch pcm_enc=%d", d->audio_sample_rate, d->audio_channels,
+			d->audio_pcm_encoding);
 		return;
 	}
 
@@ -777,9 +782,22 @@ static bool copy_audio_output_to_slot(struct hx_decoder *d, const uint8_t *src, 
 				      const AMediaCodecBufferInfo *info, struct hx_decoded_slot *slot)
 {
 	const int ch = d->audio_channels > 0 ? d->audio_channels : 2;
-	if (ch > NDI_HX_AV_NUM_DATA_POINTERS || info->size <= 0 || (size_t)(info->offset + info->size) > src_size)
+	if (ch > NDI_HX_AV_NUM_DATA_POINTERS || info->size <= 0 || info->offset < 0 ||
+	    (size_t)info->offset > src_size || (size_t)info->size > src_size - (size_t)info->offset)
 		return false;
-	const int total_samples = info->size / (int)sizeof(int16_t);
+
+	const int enc = d->audio_pcm_encoding ? d->audio_pcm_encoding : 2;
+	size_t sample_bytes = 0;
+	if (enc == 2) /* ENCODING_PCM_16BIT */
+		sample_bytes = 2;
+	else if (enc == 4 || enc == 22) /* ENCODING_PCM_FLOAT / ENCODING_PCM_32BIT */
+		sample_bytes = 4;
+	else if (enc == 21) /* ENCODING_PCM_24BIT_PACKED */
+		sample_bytes = 3;
+	else
+		return false;
+
+	const int total_samples = info->size / (int)sample_bytes;
 	const int nb_samples = total_samples / ch;
 	if (nb_samples <= 0)
 		return false;
@@ -789,11 +807,30 @@ static bool copy_audio_output_to_slot(struct hx_decoder *d, const uint8_t *src, 
 	if (!slot_ensure_buf(slot, total_bytes))
 		return false;
 
-	const int16_t *pcm = (const int16_t *)(src + info->offset);
+	const uint8_t *raw = src + info->offset;
 	for (int c = 0; c < ch; c++) {
 		float *dst = (float *)(slot->buf + (size_t)c * plane_bytes);
-		for (int i = 0; i < nb_samples; i++)
-			dst[i] = (float)pcm[i * ch + c] * (1.0f / 32768.0f);
+		if (enc == 2) {
+			const int16_t *pcm = (const int16_t *)raw;
+			for (int i = 0; i < nb_samples; i++)
+				dst[i] = (float)pcm[i * ch + c] * (1.0f / 32768.0f);
+		} else if (enc == 4) {
+			const float *pcm = (const float *)raw;
+			for (int i = 0; i < nb_samples; i++)
+				dst[i] = pcm[i * ch + c];
+		} else if (enc == 22) {
+			const int32_t *pcm = (const int32_t *)raw;
+			for (int i = 0; i < nb_samples; i++)
+				dst[i] = (float)((double)pcm[i * ch + c] / 2147483648.0);
+		} else {
+			for (int i = 0; i < nb_samples; i++) {
+				const uint8_t *p = raw + (size_t)(i * ch + c) * 3U;
+				int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+				if (v & 0x800000)
+					v |= ~0xFFFFFF;
+				dst[i] = (float)v * (1.0f / 8388608.0f);
+			}
+		}
 	}
 
 	slot->is_audio = true;

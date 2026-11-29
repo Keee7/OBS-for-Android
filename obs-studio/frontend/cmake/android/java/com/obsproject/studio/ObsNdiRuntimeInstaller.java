@@ -112,6 +112,23 @@ public final class ObsNdiRuntimeInstaller {
         }
     }
 
+    private static boolean replaceWithBackup(File staging, File target) {
+        if (staging.renameTo(target))
+            return true;
+        File backup = new File(target.getParentFile(), target.getName() + ".bak");
+        if (backup.exists())
+            backup.delete();
+        boolean backedUp = target.exists() && target.renameTo(backup);
+        if (staging.renameTo(target)) {
+            if (backedUp)
+                backup.delete();
+            return true;
+        }
+        if (backedUp && !target.exists())
+            backup.renameTo(target);
+        return false;
+    }
+
     public static boolean commitRuntimeStaging(String destDirPath) {
         if (destDirPath == null || destDirPath.isEmpty())
             return false;
@@ -122,21 +139,12 @@ public final class ObsNdiRuntimeInstaller {
         File finalLic = new File(destDir, "libndi_licenses.txt");
         if (!stageSo.isFile())
             return false;
-        if (!stageSo.renameTo(finalSo)) {
-            if (finalSo.exists())
-                finalSo.delete();
-            if (!stageSo.renameTo(finalSo))
-                return false;
-        }
+        if (!replaceWithBackup(stageSo, finalSo))
+            return false;
         finalSo.setReadable(true, false);
         finalSo.setExecutable(true, false);
-        if (stageLic.isFile()) {
-            if (!stageLic.renameTo(finalLic)) {
-                if (finalLic.exists())
-                    finalLic.delete();
-                stageLic.renameTo(finalLic);
-            }
-        }
+        if (stageLic.isFile())
+            replaceWithBackup(stageLic, finalLic);
         Log.i(TAG, "Committed verified user NDI runtime: " + finalSo.getAbsolutePath()
                 + " (" + finalSo.length() + " B)");
         return true;
