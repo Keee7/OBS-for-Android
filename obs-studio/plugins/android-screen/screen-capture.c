@@ -918,7 +918,6 @@ static bool on_resolution_mode_modified(obs_properties_t *props, obs_property_t 
 	obs_property_set_visible(obs_properties_get(props, "custom_width"), is_custom);
 	obs_property_set_visible(obs_properties_get(props, "custom_height"), is_custom);
 	obs_property_set_visible(obs_properties_get(props, "custom_fill_mode"), is_custom);
-	obs_property_set_visible(obs_properties_get(props, "custom_fill_info"), is_custom);
 	return true;
 }
 
@@ -966,24 +965,21 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_list_add_int(fill, obs_module_text("FillMode.Cover"), SCREEN_FILL_COVER);
 	obs_property_list_add_int(fill, obs_module_text("FillMode.Contain"), SCREEN_FILL_CONTAIN);
 	obs_property_set_long_description(fill, obs_module_text("FillMode.Description"));
-	obs_property_t *fill_info =
-		obs_properties_add_text(props, "custom_fill_info", obs_module_text("FillMode.Info"), OBS_TEXT_INFO);
 
 	const bool show_custom_res = c && (os_atomic_load_long(&c->res_mode) == SCREEN_RES_CUSTOM);
 	obs_property_set_visible(cw, show_custom_res);
 	obs_property_set_visible(ch, show_custom_res);
 	obs_property_set_visible(fill, show_custom_res);
-	obs_property_set_visible(fill_info, show_custom_res);
 
 	obs_property_t *fps = obs_properties_add_list(props, "fps_mode", obs_module_text("FpsMode"),
 						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(fps, obs_module_text("FpsMode.Auto"), 0);
-	obs_property_list_add_int(fps, "15 fps", 15);
-	obs_property_list_add_int(fps, "24 fps", 24);
-	obs_property_list_add_int(fps, "30 fps", 30);
-	obs_property_list_add_int(fps, "60 fps", 60);
-	obs_property_list_add_int(fps, "90 fps", 90);
 	obs_property_list_add_int(fps, "120 fps", 120);
+	obs_property_list_add_int(fps, "90 fps", 90);
+	obs_property_list_add_int(fps, "60 fps", 60);
+	obs_property_list_add_int(fps, "30 fps", 30);
+	obs_property_list_add_int(fps, "24 fps", 24);
+	obs_property_list_add_int(fps, "15 fps", 15);
 	obs_property_list_add_int(fps, obs_module_text("FpsMode.Custom"), -1);
 	obs_property_set_long_description(fps, obs_module_text("FpsMode.Description"));
 	obs_property_set_modified_callback(fps, on_fps_mode_modified);
