@@ -2,7 +2,15 @@
 
 Highlights compiled from major repository releases and commit milestones (full history on [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) and [Releases](https://github.com/Keee7/OBS-for-Android/releases)).
 
-## v0.2.10 (Current Baseline)
+## v0.2.11 (Current Baseline)
+
+* **Screen Capture Upgrades**: Added custom VirtualDisplay resolution, dynamic fill scaling, and custom FPS options (with descending presets); refactored screen audio to push directly via JNI and hardened rotation sizing and bounds.
+* **Cold Start & Theme Sync**: Sped up cold start, fixed startup surface flicker and occasional cold-start black screen, synced Android splash screen and system bars with the active OBS theme, and fixed the Controls hamburger icon color after switching themes.
+* **Touch & Browser Improvements**: Added two-finger pinch-to-zoom to the Android browser source and enlarged touch targets for preview handles and transition buttons.
+* **NDI, Audio & URI Stability**: Fixed NDI `NsdManager` extra-IP discovery, hardened NDI parsing, AAudio callbacks, and foreground service sync, and preserved percent-encoded `content://` URIs across file pickers.
+* **Build & Packaging Maintenance**: Extracted a shared Android APK packaging script, optimized Windows local NDK/ccache builds, and hardened signing and verification scripts.
+
+## v0.2.10
 
 * **MediaCodec Hardware Encoder Compatibility**: Added relaxed hardware fallback probing via real `configure()` for devices with quirky capability declarations, detailed capability logs, and clearer per-cause error messages.
 * **MediaCodec Surface Decoding Fixes**: Fixed EGLImage import, acquire-fence handling, and GL texture/FBO cleanup on Android; added a MediaCodec Surface zero-copy toggle and staged diagnostic logs for media sources.

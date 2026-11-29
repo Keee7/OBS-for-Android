@@ -2,7 +2,15 @@
 
 以下记录整理自本仓库主要发布节点与工程提交历史（完整提交记录见 [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) 与 [Releases](https://github.com/Keee7/OBS-for-Android/releases)）。
 
-## v0.2.10（当前基线）
+## v0.2.11（当前基线）
+
+* **屏幕采集增强**：新增自定义 VirtualDisplay 分辨率、动态铺满缩放与自定义帧率（预设按降序排列）；重构录屏音频为 JNI 直推并加固旋转尺寸与边界处理。
+* **冷启动与主题同步**：优化冷启动速度，修复启动闪屏与偶发黑屏；Android 启动页及状态栏/导航栏随 OBS 主题同步，并修复切换主题后控制栏汉堡图标颜色不更新的问题。
+* **触控与浏览器优化**：Android 浏览器源新增双指缩放手势；放大预览变换手柄与转场按钮的触控热区。
+* **NDI、音频与文件 URI 加固**：修复 NDI `NsdManager` 额外 IP 发现问题，加固 NDI 解析、AAudio 回调与前台服务同步，并修复 `content://` 路径百分号编码丢失问题。
+* **构建与打包维护**：抽离共享的 Android APK 打包脚本，优化 Windows 本地 NDK/ccache 构建布局，并加固签名与校验脚本。
+
+## v0.2.10
 
 * **MediaCodec 硬件编码兼容与诊断**：为能力声明存在偏差的硬件编码器新增实际 `configure()` 探测回退，补齐编码器能力日志，并区分码控、质量、分辨率/帧率、码率等具体报错原因。
 * **MediaCodec 硬解与渲染修复**：修复 Android EGLImage 导入、fence 同步与纹理/FBO 销毁残留；为媒体源新增 MediaCodec Surface 零拷贝开关（支持切换非 Surface 硬解）与分阶段诊断日志。
