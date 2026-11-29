@@ -80,13 +80,9 @@ static void rebuild_merged_user_ips_locked(void)
 	}
 }
 
-static void build_combined_extra_ips(char *out, size_t out_size, const char *user_ips,
-				     struct ndi_discovered_source *nsd_out, int *nsd_count, int nsd_max)
+static void normalize_user_extra_ips(char *out, size_t out_size, const char *user_ips)
 {
 	out[0] = '\0';
-	if (nsd_count)
-		*nsd_count = 0;
-
 	if (user_ips && user_ips[0]) {
 		char tmp[1024];
 		snprintf(tmp, sizeof(tmp), "%s", user_ips);
@@ -94,13 +90,27 @@ static void build_combined_extra_ips(char *out, size_t out_size, const char *use
 		for (char *tok = strtok_r(tmp, ",; \t\r\n", &save); tok; tok = strtok_r(NULL, ",; \t\r\n", &save))
 			append_ip_token(out, out_size, tok);
 	}
+}
+
+static void collect_nsd_peers(struct ndi_discovered_source *nsd_out, int *nsd_count, int nsd_max)
+{
+	if (nsd_count)
+		*nsd_count = 0;
 
 #if defined(__ANDROID__)
+	/*
+	 * Keep Android NsdManager peers directly in the merged source list rather
+	 * than forwarding their stream ip:port values into NDIlib_find_create_v2's
+	 * p_extra_ips:
+	 *   1. p_extra_ips expects remote-source discovery hosts (default TCP 5960),
+	 *      not per-stream ports (5961+).
+	 *   2. Official libndi.so v6's extra-IP TCP client has an async_connect vs.
+	 *      connect-timeout NULL-socket dereference race (especially across
+	 *      Android Doze/sleep wakeups) when p_extra_ips is non-empty.
+	 */
 	struct obs_android_ndi_peer peers[32];
 	const int n = obs_android_ndi_enum_peers(peers, 32);
 	for (int i = 0; i < n; i++) {
-		if (peers[i].address[0])
-			append_ip_token(out, out_size, peers[i].address);
 		if (nsd_out && nsd_count && *nsd_count < nsd_max) {
 			struct ndi_discovered_source *dst = &nsd_out[*nsd_count];
 			snprintf(dst->name, sizeof(dst->name), "%s", peers[i].name);
@@ -149,6 +159,9 @@ static void upsert_discovered_source(struct ndi_discovered_source *list, int *co
 static void *finder_thread_main(void *arg)
 {
 	(void)arg;
+#if defined(__ANDROID__)
+	pthread_setname_np(pthread_self(), "ndi-finder");
+#endif
 	const struct ndi_api *api = ndi_runtime_acquire();
 	NDIlib_find_instance_t finder = NULL;
 	char active_ips[1024] = {0};
@@ -172,12 +185,12 @@ static void *finder_thread_main(void *arg)
 		int nsd_count = 0;
 		struct ndi_discovered_source merged[NDI_FINDER_MAX_SOURCES];
 		int merged_count = 0;
-		char combined_ips[1024] = {0};
-		build_combined_extra_ips(combined_ips, sizeof(combined_ips), user_ips, nsd_only, &nsd_count,
-					 NDI_FINDER_MAX_SOURCES);
+		char extra_ips[1024] = {0};
+		normalize_user_extra_ips(extra_ips, sizeof(extra_ips), user_ips);
+		collect_nsd_peers(nsd_only, &nsd_count, NDI_FINDER_MAX_SOURCES);
 
 		if (api) {
-			if (!finder || need_recreate || strcmp(combined_ips, active_ips) != 0) {
+			if (!finder || need_recreate || strcmp(extra_ips, active_ips) != 0) {
 				if (finder) {
 					api->find_destroy(finder);
 					finder = NULL;
@@ -186,9 +199,9 @@ static void *finder_thread_main(void *arg)
 				memset(&cfg, 0, sizeof(cfg));
 				cfg.show_local_sources = true;
 				cfg.p_groups = NULL;
-				cfg.p_extra_ips = combined_ips[0] ? combined_ips : NULL;
+				cfg.p_extra_ips = extra_ips[0] ? extra_ips : NULL;
 				finder = api->find_create_v2(&cfg);
-				snprintf(active_ips, sizeof(active_ips), "%s", combined_ips);
+				snprintf(active_ips, sizeof(active_ips), "%s", extra_ips);
 			}
 
 			if (finder) {
