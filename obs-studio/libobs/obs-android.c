@@ -572,6 +572,13 @@ void obs_android_screen_capture_error(char *out, size_t size)
 	out[size - 1] = 0;
 }
 
+void obs_android_screen_set_frame_rate(uint32_t fps)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (h && h->set_frame_rate)
+		h->set_frame_rate(h->param, fps);
+}
+
 /* ---- 系统内录两格（Java 直推 PCM 给回调）。全部 fail-closed，理由写在 obs-android.h 那一段里。 ---- */
 
 bool obs_android_screen_start_audio(obs_android_screen_audio_cb cb, void *cb_param, uint32_t *sample_rate,

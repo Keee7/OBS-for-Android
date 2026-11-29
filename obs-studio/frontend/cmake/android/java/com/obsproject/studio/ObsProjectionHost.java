@@ -146,6 +146,29 @@ public final class ObsProjectionHost {
      */
     private static volatile ObsProjectionSession<Surface> session;
     private static volatile Surface captureSurface;
+    private static volatile int captureFps = 0;
+
+    private static void applySurfaceFrameRate(Surface s, int fps) {
+        if (s == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+            return;
+        try {
+            final float rate = fps > 0 ? (float) fps : 0.0f;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else {
+                s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Surface.setFrameRate(" + fps + ") ignored: " + t.getMessage());
+        }
+    }
+
+    public static synchronized void setCaptureFrameRate(int fps) {
+        captureFps = Math.max(0, fps);
+        if (captureSurface != null)
+            applySurfaceFrameRate(captureSurface, captureFps);
+    }
 
     private static android.view.Display defaultDisplay(Context ctx) {
         if (ctx == null)
@@ -281,6 +304,7 @@ public final class ObsProjectionHost {
             // Resizing/replacing an ImageReader must reuse that display.
             session.attach(s, w, h, (dpi > 0) ? dpi : 160);
             captureSurface = s;
+            applySurfaceFrameRate(s, captureFps);
         } catch (Throwable t) {
             final String error = "屏幕投影启动失败: " + t + "。请停用并重新启用屏幕源，重新授权共享。";
             lastError = error;

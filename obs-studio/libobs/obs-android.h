@@ -281,6 +281,9 @@ struct obs_android_screen_host {
 
 	/** Copy a capture failure to caller-owned UTF-8 storage (never a JNI pointer). */
 	void (*capture_error)(void *param, char *out, size_t size);
+
+	/** Hint target frame rate (0 = auto/uncapped) on the active capture Surface (API 30+). */
+	void (*set_frame_rate)(void *param, uint32_t fps);
 };
 
 /** App 启动时调用；传 NULL 可注销。 */
@@ -303,6 +306,7 @@ EXPORT bool obs_android_screen_display_size(uint32_t *width, uint32_t *height, u
 EXPORT bool obs_android_screen_start_display(void *native_window);
 EXPORT void obs_android_screen_stop_display(void);
 EXPORT void obs_android_screen_capture_error(char *out, size_t size);
+EXPORT void obs_android_screen_set_frame_rate(uint32_t fps);
 
 /* 同样 fail-closed：没接线或 cb 为空时 start 返回 false，stop 空转。 */
 EXPORT bool obs_android_screen_start_audio(obs_android_screen_audio_cb cb, void *cb_param, uint32_t *sample_rate,

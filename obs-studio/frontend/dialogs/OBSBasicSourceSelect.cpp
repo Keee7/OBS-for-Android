@@ -18,6 +18,7 @@
 
 #include "OBSApp.hpp"
 #ifdef __ANDROID__
+#include <algorithm>
 #include <utility/android-window-fit.hpp>
 #endif
 #include "OBSBasicSourceSelect.hpp"
@@ -109,17 +110,31 @@ void setupSceneItem(void *_data, obs_scene_t *scene)
 #ifdef __ANDROID__
 	else if (const char *id = obs_source_get_id(data->source);
 		 id && std::string_view(id) == "android_screen_capture") {
-		/* Fit screen capture inside the canvas by default so portrait <-> landscape
-		 * orientation changes scale cleanly instead of cropping half of portrait frames
-		 * off the bottom of a landscape canvas. */
+		/* Fit screen capture inside the canvas (or user-configured custom WxH) by default
+		 * so portrait <-> landscape orientation changes scale cleanly inside the red frame. */
 		obs_video_info ovi;
 		if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
+			float bw = float(ovi.base_width);
+			float bh = float(ovi.base_height);
+			OBSDataAutoRelease settings = obs_source_get_settings(data->source);
+			if (obs_data_get_int(settings, "resolution_mode") == 2) {
+				const long long cw =
+					std::clamp<long long>(obs_data_get_int(settings, "custom_width"), 160, 4096) &
+					~1LL;
+				const long long ch =
+					std::clamp<long long>(obs_data_get_int(settings, "custom_height"), 160, 4096) &
+					~1LL;
+				if (cw >= 160 && ch >= 160) {
+					bw = float(cw);
+					bh = float(ch);
+				}
+			}
 			obs_transform_info itemInfo = {};
 			vec2_set(&itemInfo.pos, 0.0f, 0.0f);
 			vec2_set(&itemInfo.scale, 1.0f, 1.0f);
 			itemInfo.alignment = OBS_ALIGN_LEFT | OBS_ALIGN_TOP;
 			itemInfo.rot = 0.0f;
-			vec2_set(&itemInfo.bounds, float(ovi.base_width), float(ovi.base_height));
+			vec2_set(&itemInfo.bounds, bw, bh);
 			itemInfo.bounds_type = OBS_BOUNDS_SCALE_INNER;
 			itemInfo.bounds_alignment = OBS_ALIGN_CENTER;
 			itemInfo.crop_to_bounds = false;

@@ -511,6 +511,11 @@ static void screenCaptureError(void *, char *out, size_t size)
 		snprintf(out, size, "%s", bytes.constData());
 }
 
+static void screenSetFrameRate(void *, uint32_t fps)
+{
+	QJniObject::callStaticMethod<void>(kProjectionClass, "setCaptureFrameRate", "(I)V", jint(fps));
+}
+
 static constexpr auto kScreenGpuClass = "com/obsproject/studio/ObsScreenGpuHost";
 struct ScreenGpuHandle { QJniObject object; };
 static void *screenGpuCreate(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
@@ -555,6 +560,7 @@ static const struct obs_android_screen_host kScreenHost = {
 	screenStartAudio,
 	screenStopAudio,
 	screenCaptureError,
+	screenSetFrameRate,
 };
 
 void obsAndroidPermissionsRegisterScreenBus()

@@ -40,6 +40,11 @@
 #include <QStandardPaths>
 #include <QToolBar> // 3-4 命中区：场景/源两排工具按钮
 #include <QToolButton>
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #endif
 
 #include <obs-module.h>
@@ -1025,14 +1030,179 @@ bool OBSBasic::InitBasicConfig()
 	return true;
 }
 
+#ifdef __ANDROID__
+namespace {
+
+struct AndroidScreenBoundsState {
+	int resMode = 0;
+	uint32_t customW = 1920;
+	uint32_t customH = 1080;
+	bool migrated = false;
+};
+
+std::unordered_map<std::string, AndroidScreenBoundsState> g_androidScreenBounds;
+
+AndroidScreenBoundsState ReadAndroidScreenBoundsState(obs_source_t *source)
+{
+	AndroidScreenBoundsState st;
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	if (obs_data_has_user_value(settings, "resolution_mode")) {
+		st.resMode = int(obs_data_get_int(settings, "resolution_mode"));
+	} else if (obs_data_get_bool(settings, "native_resolution")) {
+		st.resMode = 1;
+	}
+	const long long cw = std::clamp<long long>(obs_data_get_int(settings, "custom_width"), 160, 4096) & ~1LL;
+	const long long ch = std::clamp<long long>(obs_data_get_int(settings, "custom_height"), 160, 4096) & ~1LL;
+	st.customW = cw >= 160 ? uint32_t(cw) : 1920u;
+	st.customH = ch >= 160 ? uint32_t(ch) : 1080u;
+	return st;
+}
+
+struct AndroidScreenBoundsSync {
+	obs_source_t *source;
+	float targetW;
+	float targetH;
+	float baseW;
+	float baseH;
+	bool migrateOnly;
+};
+
+bool SyncAndroidScreenSceneItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *sync = static_cast<AndroidScreenBoundsSync *>(param);
+	if (obs_sceneitem_is_group(item))
+		obs_sceneitem_group_enum_items(item, SyncAndroidScreenSceneItem, param);
+	if (obs_sceneitem_get_source(item) != sync->source || obs_sceneitem_locked(item))
+		return true;
+
+	obs_transform_info info;
+	obs_sceneitem_get_info2(item, &info);
+	if (sync->migrateOnly) {
+		const bool atCanvasBounds = info.bounds_type == OBS_BOUNDS_SCALE_INNER &&
+					    std::fabs(info.bounds.x - sync->baseW) < 1.5f &&
+					    std::fabs(info.bounds.y - sync->baseH) < 1.5f;
+		if (!atCanvasBounds)
+			return true;
+	}
+	vec2_set(&info.bounds, sync->targetW, sync->targetH);
+	info.bounds_type = OBS_BOUNDS_SCALE_INNER;
+	info.bounds_alignment = OBS_ALIGN_CENTER;
+	obs_sceneitem_set_info2(item, &info);
+	return true;
+}
+
+void TrackAndroidScreenCreated(obs_source_t *source)
+{
+	if (!source)
+		return;
+	const char *uuid = obs_source_get_uuid(source);
+	if (!uuid || !*uuid)
+		return;
+	g_androidScreenBounds[uuid] = ReadAndroidScreenBoundsState(source);
+}
+
+void UntrackAndroidScreenRemoved(obs_source_t *source)
+{
+	if (!source)
+		return;
+	const char *uuid = obs_source_get_uuid(source);
+	if (!uuid || !*uuid)
+		return;
+	g_androidScreenBounds.erase(uuid);
+}
+
+void SyncAndroidScreenCaptureBounds(obs_source_t *source)
+{
+	if (!source)
+		return;
+	const char *uuid = obs_source_get_uuid(source);
+	if (!uuid || !*uuid)
+		return;
+
+	AndroidScreenBoundsState next = ReadAndroidScreenBoundsState(source);
+	auto it = g_androidScreenBounds.find(uuid);
+	const bool changed = (it == g_androidScreenBounds.end()) || (it->second.resMode != next.resMode) ||
+			     (it->second.customW != next.customW) || (it->second.customH != next.customH);
+	const bool migrateOnly = !changed && !it->second.migrated && next.resMode == 2;
+	next.migrated = true;
+	g_androidScreenBounds[uuid] = next;
+
+	if (!changed && !migrateOnly)
+		return;
+
+	obs_video_info ovi;
+	if (!obs_get_video_info(&ovi) || ovi.base_width == 0 || ovi.base_height == 0)
+		return;
+
+	const float baseW = float(ovi.base_width);
+	const float baseH = float(ovi.base_height);
+	const float targetW = (next.resMode == 2) ? float(next.customW) : baseW;
+	const float targetH = (next.resMode == 2) ? float(next.customH) : baseH;
+	if (migrateOnly && std::fabs(targetW - baseW) < 1.5f && std::fabs(targetH - baseH) < 1.5f)
+		return;
+
+	AndroidScreenBoundsSync sync{source, targetW, targetH, baseW, baseH, migrateOnly};
+	obs_enum_scenes(
+		[](void *param, obs_source_t *sceneSource) {
+			if (obs_scene_t *scene = obs_scene_from_source(sceneSource))
+				obs_scene_enum_items(scene, SyncAndroidScreenSceneItem, param);
+			return true;
+		},
+		&sync);
+}
+
+} // namespace
+#endif
+
 void OBSBasic::InitOBSCallbacks()
 {
 	ProfileScope("OBSBasic::InitOBSCallbacks");
 
-	signalHandlers.reserve(signalHandlers.size() + 6);
+	signalHandlers.reserve(signalHandlers.size() + 9);
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_create", OBSBasic::SourceCreated, this);
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_remove", OBSBasic::SourceRemoved, this);
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_rename", OBSBasic::SourceRenamed, this);
+#ifdef __ANDROID__
+	signalHandlers.emplace_back(
+		obs_get_signal_handler(), "source_create",
+		[](void *data, calldata_t *params) {
+			obs_source_t *src = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+			const char *id = src ? obs_source_get_id(src) : nullptr;
+			if (!id || std::string_view(id) != "android_screen_capture")
+				return;
+			OBSSource ref(src);
+			QMetaObject::invokeMethod(
+				static_cast<OBSBasic *>(data), [ref = std::move(ref)]() { TrackAndroidScreenCreated(ref); },
+				Qt::QueuedConnection);
+		},
+		this);
+	signalHandlers.emplace_back(
+		obs_get_signal_handler(), "source_remove",
+		[](void *data, calldata_t *params) {
+			obs_source_t *src = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+			const char *id = src ? obs_source_get_id(src) : nullptr;
+			if (!id || std::string_view(id) != "android_screen_capture")
+				return;
+			OBSSource ref(src);
+			QMetaObject::invokeMethod(
+				static_cast<OBSBasic *>(data),
+				[ref = std::move(ref)]() { UntrackAndroidScreenRemoved(ref); }, Qt::QueuedConnection);
+		},
+		this);
+	signalHandlers.emplace_back(
+		obs_get_signal_handler(), "source_update",
+		[](void *data, calldata_t *params) {
+			obs_source_t *src = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+			const char *id = src ? obs_source_get_id(src) : nullptr;
+			if (!id || std::string_view(id) != "android_screen_capture")
+				return;
+			OBSSource ref(src);
+			QMetaObject::invokeMethod(
+				static_cast<OBSBasic *>(data),
+				[ref = std::move(ref)]() { SyncAndroidScreenCaptureBounds(ref); }, Qt::QueuedConnection);
+		},
+		this);
+#endif
 	signalHandlers.emplace_back(
 		obs_get_signal_handler(), "source_filter_add",
 		[](void *data, calldata_t *) {
