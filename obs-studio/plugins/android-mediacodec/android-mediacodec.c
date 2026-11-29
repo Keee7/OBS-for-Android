@@ -489,6 +489,101 @@ static const char *name(void *type_data)
 	return ((const struct codec_spec *)type_data)->name;
 }
 
+static void current_video_config(int *width, int *height, int *fps_num, int *fps_den)
+{
+	*width = 1920;
+	*height = 1080;
+	*fps_num = 60;
+	*fps_den = 1;
+
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi))
+		return;
+	if (ovi.output_width && ovi.output_height) {
+		*width = (int)ovi.output_width;
+		*height = (int)ovi.output_height;
+	} else if (ovi.base_width && ovi.base_height) {
+		*width = (int)ovi.base_width;
+		*height = (int)ovi.base_height;
+	}
+	if (ovi.fps_num && ovi.fps_den) {
+		*fps_num = (int)ovi.fps_num;
+		*fps_den = (int)ovi.fps_den;
+	}
+}
+
+/* Returns the component selected for `mode` at the given size/rate, or NULL
+ * when none is compatible. */
+static char *probe_component(const struct codec_spec *spec, int width, int height, int fps_num, int fps_den,
+			     int mode, int index)
+{
+	calldata_t cd;
+	calldata_init(&cd);
+	calldata_set_string(&cd, "mime", spec->mime);
+	calldata_set_int(&cd, "width", width);
+	calldata_set_int(&cd, "height", height);
+	calldata_set_int(&cd, "fps_num", fps_num);
+	calldata_set_int(&cd, "fps_den", fps_den);
+	calldata_set_int(&cd, "bitrate", 0);
+	calldata_set_int(&cd, "mode", mode);
+	calldata_set_int(&cd, "index", index);
+	calldata_set_int(&cd, "profile", spec->profile);
+	calldata_set_bool(&cd, "p010", spec->p010);
+	const bool probed = proc_handler_call(obs_get_proc_handler(), "android_mediacodec_query_component", &cd);
+	const char *name = probed ? calldata_string(&cd, "name") : NULL;
+	char *component = (name && *name) ? bstrdup(name) : NULL;
+	calldata_free(&cd);
+	return component;
+}
+
+static bool component_supports_cq(const struct codec_spec *spec, const char *component)
+{
+	calldata_t cc;
+	calldata_init(&cc);
+	calldata_set_string(&cc, "name", component);
+	calldata_set_string(&cc, "mime", spec->mime);
+	calldata_set_int(&cc, "mode", 0); /* BITRATE_MODE_CQ */
+	const bool supported = proc_handler_call(obs_get_proc_handler(), "android_mediacodec_query_controls", &cc) &&
+			       calldata_bool(&cc, "supported");
+	const int64_t quality_min = calldata_int(&cc, "quality_min");
+	const int64_t quality_max = calldata_int(&cc, "quality_max");
+	calldata_free(&cc);
+
+	/* configure() also requires an adjustable quality range; a component can
+	 * advertise BITRATE_MODE_CQ yet expose no usable range on some drivers. */
+	return supported && quality_min >= 0 && quality_max >= quality_min && quality_max <= INT32_MAX;
+}
+
+/* CQ is a per-component capability. Query candidates by CQ directly so a later
+ * candidate (index > 0) or a CQ-only component is not missed. When the probe
+ * finds no CQ candidate but does find a CBR one, trust the negative answer; if
+ * even CBR finds nothing, leave CQ selectable rather than hiding a working
+ * option because of an unrelated probe failure. */
+static bool cq_supported(const struct codec_spec *spec, int width, int height, int fps_num, int fps_den)
+{
+	if (!spec || !spec->mime || width <= 0 || height <= 0 || fps_num <= 0 || fps_den <= 0)
+		return true;
+
+	bool found_cq = false;
+	for (int index = 0; index < 32; index++) {
+		char *component = probe_component(spec, width, height, fps_num, fps_den, 0, index);
+		if (!component)
+			break;
+		found_cq = true;
+		const bool supported = component_supports_cq(spec, component);
+		bfree(component);
+		if (supported)
+			return true;
+	}
+	if (found_cq)
+		return false;
+
+	char *component = probe_component(spec, width, height, fps_num, fps_den, 2, 0);
+	const bool probe_ok = component != NULL;
+	bfree(component);
+	return !probe_ok;
+}
+
 static void defaults(obs_data_t *s)
 {
 	obs_data_set_default_int(s, "bitrate", 10000);
@@ -502,14 +597,24 @@ static bool mode_modified(obs_properties_t *p, obs_property_t *property, obs_dat
 	obs_property_set_visible(obs_properties_get(p, "bitrate"), obs_data_get_int(s, "rate_mode") != 0);
 	return true;
 }
-static obs_properties_t *properties(void *unused)
+static obs_properties_t *properties(void *data, void *type_data)
 {
-	UNUSED_PARAMETER(unused);
+	UNUSED_PARAMETER(data);
+	const struct codec_spec *spec = type_data;
+	int width, height, fps_num, fps_den;
+	current_video_config(&width, &height, &fps_num, &fps_den);
+	const bool cq_ok = cq_supported(spec, width, height, fps_num, fps_den);
+
 	obs_properties_t *p = obs_properties_create();
 	obs_property_t *mode = obs_properties_add_list(p, "rate_mode", "Rate control", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(mode, "CBR", 2);
 	obs_property_list_add_int(mode, "VBR", 1);
-	obs_property_list_add_int(mode, "CQ (device quality range)", 0);
+	obs_property_list_add_int(mode, cq_ok ? "CQ (device quality range)" : "CQ (not supported by this encoder)", 0);
+	if (!cq_ok) {
+		obs_property_list_item_disable(mode, 2, true);
+		obs_property_set_long_description(
+			mode, "CQ is disabled because the active hardware encoder does not report BITRATE_MODE_CQ at the configured resolution.");
+	}
 	obs_property_set_modified_callback(mode, mode_modified);
 	obs_property_t *quality = obs_properties_add_list(p, "hardware_quality", "Hardware quality", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(quality, "Automatic (CQ: midpoint)", 0);
@@ -1079,6 +1184,10 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 		goto error;
 	}
 	e->mode = (int)mode;
+	if (e->mode == 0 && !cq_supported(e->format, w, h, query_num, e->fps_den)) {
+		fail(e, "CQ is not supported by the selected hardware encoder; set Rate control to CBR or VBR.");
+		goto error;
+	}
 	if (kbps <= 0 || kbps > INT32_MAX / 1000 || keyint_value < 0 || keyint_value > INT32_MAX) {
 		fail(e, "Invalid bitrate or keyframe interval");
 		goto error;
@@ -1472,7 +1581,7 @@ static struct obs_encoder_info encoder_info = {
 	.create = create,
 	.destroy = destroy,
 	.get_defaults = defaults,
-	.get_properties = properties,
+	.get_properties2 = properties,
 	.update = update,
 	.get_extra_data = extra,
 	.get_video_info = video_info,

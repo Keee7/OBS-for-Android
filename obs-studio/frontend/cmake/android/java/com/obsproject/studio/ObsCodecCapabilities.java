@@ -479,7 +479,16 @@ public final class ObsCodecCapabilities {
             if (enc == null || !enc.isBitrateModeSupported(mode)) return new int[0];
             android.util.Range<Integer> c = enc.getComplexityRange();
             android.util.Range<Integer> q = enc.getQualityRange();
-            return new int[] { c.getLower(), c.getUpper(), q.getLower(), q.getUpper() };
+            /* A component may advertise a rate mode without a usable range
+             * (the platform reports null). Return -1 for that axis instead of
+             * throwing: the native side then treats only that axis as
+             * unsupported, while the other one stays usable. */
+            return new int[] {
+                c != null ? c.getLower() : -1,
+                c != null ? c.getUpper() : -1,
+                q != null ? q.getLower() : -1,
+                q != null ? q.getUpper() : -1,
+            };
         } catch (IllegalArgumentException | SecurityException e) {
             Log.w(TAG, "Cannot query encoder controls for " + name, e);
             return new int[0];
