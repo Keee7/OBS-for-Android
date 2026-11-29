@@ -151,6 +151,7 @@ void OBSBasic::RestoreAndroidInitialDockLayout()
 		if (dockStateStr && *dockStateStr) {
 			androidRegularDockLayout = QByteArray::fromBase64(QByteArray(dockStateStr));
 		} else {
+			androidRegularDockLayout = startingDockLayout;
 			for (QDockWidget *dock : androidMainDocks)
 				dock->setVisible(true);
 		}
@@ -566,12 +567,13 @@ void OBSBasic::ResizeAndroidDocks()
 
 	UpdateAndroidControlColumns(phone);
 
-	// Preserve user-set divider positions and dock arrangements between real window resizes.
-	// Only populate the skip-cache once the window is visible with polished metrics and real insets.
+	// Preserve user-set divider positions and dock arrangements when only transient
+	// system-bar insets change (e.g. pulling down the status bar or entering Recents).
+	// Re-proportion docks only when the Activity's available geometry itself changes.
 	if (isVisible()) {
-		if (contentSize == androidDockViewport && contentsMargins() == androidDockMargins)
+		if (available == androidDockViewport)
 			return;
-		androidDockViewport = contentSize;
+		androidDockViewport = available;
 		androidDockMargins = contentsMargins();
 	}
 
@@ -627,16 +629,11 @@ void OBSBasic::ResizeAndroidDocks()
 		if (savedW > 0 && savedH > 0) {
 			if (!isVisible())
 				return;
-			if (qAbs(contentSize.width() - savedW) <= 4 && qAbs(contentSize.height() - savedH) <= 4) {
+			if (qAbs(available.width() - savedW) <= 4 && qAbs(available.height() - savedH) <= 4) {
 				restoredFlag = false;
-				obsAndroidDisplayLog("Android layout: preserved restored %s dock sizes for viewport=%dx%d",
-						     phone ? "phone" : "regular", contentSize.width(),
-						     contentSize.height());
-				return;
-			}
-			const bool sameOrientation = (contentSize.width() >= contentSize.height()) == (savedW >= savedH);
-			if (sameOrientation && contentsMargins().isNull()) {
-				androidDockViewport = {};
+				obsAndroidDisplayLog("Android layout: preserved restored %s dock sizes for available=%dx%d",
+						     phone ? "phone" : "regular", available.width(),
+						     available.height());
 				return;
 			}
 		}

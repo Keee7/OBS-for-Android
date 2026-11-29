@@ -24,7 +24,6 @@ public final class ObsThemeHost {
         "ObsAndroidTheme.Rachni",
         "ObsAndroidTheme.Classic",
         "ObsAndroidTheme.Light",
-        "ObsAndroidTheme.System",
     };
 
     private static final int[] PRESET_RGB = {
@@ -34,7 +33,6 @@ public final class ObsThemeHost {
         0x31363B, // Rachni
         0x3A393A, // Classic
         0xD3D3D3, // Light
-        0xF5F5F5, // System (light fallback for custom near-white themes)
     };
 
     private ObsThemeHost() {}
