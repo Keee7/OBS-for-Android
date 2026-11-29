@@ -246,6 +246,13 @@ void OBSBasic::resizeEvent(QResizeEvent *event)
 
 void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 {
+	struct RestoreGuard {
+		bool &flag;
+		bool prev;
+		explicit RestoreGuard(bool &f) : flag(f), prev(f) { flag = true; }
+		~RestoreGuard() { flag = prev; }
+	} restoreGuard(androidRestoringDockLayout);
+
 	CancelAndroidDockDrag();
 	// Trim vertical padding to leave room for the mixer and status bar.
 	const QString compactInputs = phone ? QStringLiteral(

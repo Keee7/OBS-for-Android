@@ -506,6 +506,9 @@ public:
 	void setDockCornersVertical(bool vertical);
 
 #ifdef __ANDROID__
+public:
+	bool IsRestoringAndroidDockLayout() const { return !androidLayoutInitialized || androidRestoringDockLayout; }
+
 private:
 	void ResizeAndroidDocks();
 	void InitAndroidResponsiveLayout();
@@ -522,6 +525,7 @@ private:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 	QTimer *androidLayoutResizeTimer = nullptr;
 	bool androidLayoutInitialized = false;
+	bool androidRestoringDockLayout = false;
 	bool androidRestoredDockState = false;
 	bool androidRestoredPhoneDockState = false;
 	QSize androidDockViewport;

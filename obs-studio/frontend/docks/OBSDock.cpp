@@ -28,7 +28,12 @@ void OBSDock::closeEvent(QCloseEvent *event)
 	};
 
 	bool warned = config_get_bool(App()->GetUserConfig(), "General", "WarnedAboutClosingDocks");
-	if (!OBSBasic::Get()->isClosing() && !warned) {
+#ifdef __ANDROID__
+	const bool restoringAndroidDocks = OBSBasic::Get() && OBSBasic::Get()->IsRestoringAndroidDockLayout();
+#else
+	const bool restoringAndroidDocks = false;
+#endif
+	if (!OBSBasic::Get()->isClosing() && !restoringAndroidDocks && !warned) {
 		QMetaObject::invokeMethod(App(), &OBSApp::Exec, Qt::QueuedConnection, msgBox);
 	}
 
