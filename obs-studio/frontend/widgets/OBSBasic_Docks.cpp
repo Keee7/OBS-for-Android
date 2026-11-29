@@ -93,7 +93,9 @@ void OBSBasic::on_resetDocks_triggered(bool force)
 	ui->transitionsDock->setVisible(true);
 	controlsDock->setVisible(true);
 	statsDock->setVisible(false);
+#ifndef __ANDROID__
 	statsDock->setFloating(true);
+#endif
 
 	QList<QDockWidget *> bottomDocks{ui->mixerDock, ui->transitionsDock, controlsDock};
 
@@ -105,10 +107,13 @@ void OBSBasic::on_resetDocks_triggered(bool force)
 
 #ifdef __ANDROID__
 	androidRestoredDockState = false;
-	androidPhoneDocks.clear();
+	androidRestoredPhoneDockState = false;
 	androidDockViewport = {};
 	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportW");
 	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportH");
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockState");
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockViewportW");
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockViewportH");
 	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockOrder");
 	QTimer::singleShot(0, this, &OBSBasic::ResizeAndroidDocks);
 #endif
@@ -146,7 +151,11 @@ void OBSBasic::on_lockDocks_toggled(bool lock)
 	ui->mixerDock->setFeatures(mainFeatures);
 	ui->transitionsDock->setFeatures(mainFeatures);
 	controlsDock->setFeatures(mainFeatures);
+#ifdef __ANDROID__
+	statsDock->setFeatures(features & ~QDockWidget::DockWidgetMovable);
+#else
 	statsDock->setFeatures(features);
+#endif
 
 	for (int i = extraDocks.size() - 1; i >= 0; i--) {
 		extraDocks[i]->setFeatures(features);

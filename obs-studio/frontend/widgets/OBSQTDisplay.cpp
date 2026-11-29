@@ -113,6 +113,9 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 	connect(windowHandle(), &QWindow::screenChanged, this, screenChanged);
 
 	windowHandle()->installEventFilter(new SurfaceEventFilter(this));
+#ifdef __ANDROID__
+	RefreshAndroidAncestorFilters();
+#endif
 }
 
 OBSQTDisplay::~OBSQTDisplay()
@@ -227,6 +230,9 @@ void OBSQTDisplay::moveEvent(QMoveEvent *event)
 {
 	QWidget::moveEvent(event);
 
+#ifdef __ANDROID__
+	SyncAndroidWindowGeometry();
+#endif
 	OnMove();
 }
 
@@ -249,6 +255,9 @@ void OBSQTDisplay::resizeEvent(QResizeEvent *event)
 {
 	QWidget::resizeEvent(event);
 
+#ifdef __ANDROID__
+	SyncAndroidWindowGeometry();
+#endif
 	CreateDisplay();
 
 	if (isVisible() && display) {
@@ -258,6 +267,65 @@ void OBSQTDisplay::resizeEvent(QResizeEvent *event)
 
 	emit DisplayResized();
 }
+
+#ifdef __ANDROID__
+void OBSQTDisplay::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	RefreshAndroidAncestorFilters();
+	SyncAndroidWindowGeometry();
+}
+
+void OBSQTDisplay::changeEvent(QEvent *event)
+{
+	QWidget::changeEvent(event);
+	if (event->type() == QEvent::ParentChange) {
+		RefreshAndroidAncestorFilters();
+		SyncAndroidWindowGeometry();
+	}
+}
+
+bool OBSQTDisplay::eventFilter(QObject *watched, QEvent *event)
+{
+	const QEvent::Type type = event->type();
+	if (type == QEvent::Move || type == QEvent::Resize || type == QEvent::LayoutRequest)
+		SyncAndroidWindowGeometry();
+	return QWidget::eventFilter(watched, event);
+}
+
+void OBSQTDisplay::RefreshAndroidAncestorFilters()
+{
+	for (QWidget *ancestor : androidWatchedAncestors) {
+		if (ancestor)
+			ancestor->removeEventFilter(this);
+	}
+	androidWatchedAncestors.clear();
+
+	QWidget *top = window();
+	for (QWidget *p = parentWidget(); p && p != top; p = p->parentWidget()) {
+		p->installEventFilter(this);
+		androidWatchedAncestors.append(p);
+	}
+}
+
+void OBSQTDisplay::SyncAndroidWindowGeometry()
+{
+	if (destroying || !isVisible() || androidSyncingGeometry)
+		return;
+	QWindow *wh = windowHandle();
+	QWidget *top = window();
+	if (!wh || !top || top == this || !top->windowHandle())
+		return;
+	const QRect target(mapTo(top, QPoint(0, 0)), size());
+	if (target.isEmpty())
+		return;
+	if (wh->geometry() != target) {
+		androidSyncingGeometry = true;
+		wh->setGeometry(target);
+		androidSyncingGeometry = false;
+	}
+}
+#endif
 
 QPaintEngine *OBSQTDisplay::paintEngine() const
 {

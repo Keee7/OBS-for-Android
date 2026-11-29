@@ -5,7 +5,7 @@ Highlights compiled from major repository releases and commit milestones (full h
 ## v0.2.11 (Current Baseline)
 
 * **Screen Capture Upgrades**: Added custom VirtualDisplay resolution, dynamic fill scaling, and custom FPS options (with descending presets); refactored screen audio to push directly via JNI and hardened rotation sizing and bounds.
-* **Cold Start, Theme Sync & State Persistence**: Sped up cold start, fixed startup surface flicker and occasional cold-start black screen, synced Android splash screen and system bars with the active OBS theme, fixed the Controls hamburger icon color after switching themes, and persisted dock layouts and UI toggles when backgrounding/swiping away the app.
+* **Cold Start, Theme Sync & Dock Upgrades**: Sped up cold start, fixed startup surface flicker and occasional cold-start black screen, synced Android splash screen and system bars with the active OBS theme, fixed the Controls hamburger icon color after switching themes, added free drag-to-tabify merging for any number of docks on both phones and tablets, and persisted dock layouts, active scenes, and UI toggles when backgrounding/swiping away the app.
 * **Touch & Browser Improvements**: Added two-finger pinch-to-zoom to the Android browser source and enlarged touch targets for preview handles and transition buttons.
 * **NDI, Audio & URI Stability**: Fixed NDI `NsdManager` extra-IP discovery, hardened NDI parsing, AAudio callbacks, and foreground service sync, and preserved percent-encoded `content://` URIs across file pickers.
 * **Build & Packaging Maintenance**: Extracted a shared Android APK packaging script, optimized Windows local NDK/ccache builds, and hardened signing and verification scripts.

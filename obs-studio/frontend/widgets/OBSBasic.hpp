@@ -509,23 +509,21 @@ public:
 private:
 	void ResizeAndroidDocks();
 	void InitAndroidResponsiveLayout();
+	void RestoreAndroidInitialDockLayout();
 	void UpdateAndroidSafeAreaMargins();
 	void ConnectAndroidWindowSignals();
 	void ConnectAndroidScreenSignals(QScreen *scr);
 	void SetAndroidPhoneDockLayout(bool phone);
-	void ApplyAndroidPhoneDockOrder(QDockWidget *rightTab = nullptr);
-	QDockWidget *AndroidPhoneRightTab() const;
-	void ResizeAndroidPhoneDockColumns(int leftWidth, int rightWidth, int leftTopHeight, int leftBottomHeight,
-					   int rightTopHeight, int rightBottomHeight);
+	void ApplyDefaultAndroidPhoneDockLayout();
 	void UpdateAndroidControlColumns(bool phone);
 	void CancelAndroidDockDrag();
+	void SaveAndroidDockState(config_t *userCfg);
 	void SaveAndroidSessionState();
-	void SaveAndroidPhoneDockOrder();
-	void RestoreAndroidPhoneDockOrder();
 	bool eventFilter(QObject *watched, QEvent *event) override;
 	QTimer *androidLayoutResizeTimer = nullptr;
 	bool androidLayoutInitialized = false;
 	bool androidRestoredDockState = false;
+	bool androidRestoredPhoneDockState = false;
 	QSize androidDockViewport;
 	QMargins androidDockMargins;
 	QPointer<QWindow> androidObservedWindow;
@@ -534,7 +532,6 @@ private:
 	QMetaObject::Connection androidScreenOrientConn;
 	QByteArray androidRegularDockLayout;
 	QList<QDockWidget *> androidMainDocks;
-	QList<QDockWidget *> androidPhoneDocks;
 	QPointer<QDockWidget> androidDraggedDock;
 	QPoint androidDockDragStart;
 	QRubberBand *androidDockDropIndicator = nullptr;

@@ -5,6 +5,8 @@
 #include <QWidget>
 
 #ifdef __ANDROID__
+#include <QList>
+#include <QPointer>
 #include <memory>
 class OBSAndroidDisplay;
 #endif
@@ -24,6 +26,11 @@ protected:
 	virtual void moveEvent(QMoveEvent *event) override;
 	virtual void resizeEvent(QResizeEvent *event) override;
 	virtual bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
+#ifdef __ANDROID__
+	void showEvent(QShowEvent *event) override;
+	void changeEvent(QEvent *event) override;
+	bool eventFilter(QObject *watched, QEvent *event) override;
+#endif
 
 signals:
 	void DisplayCreated(OBSQTDisplay *window);
@@ -52,6 +59,10 @@ private:
 	void releaseDisplay();
 
 #ifdef __ANDROID__
+	void RefreshAndroidAncestorFilters();
+	void SyncAndroidWindowGeometry();
 	std::unique_ptr<OBSAndroidDisplay> androidDisplay;
+	QList<QPointer<QWidget>> androidWatchedAncestors;
+	bool androidSyncingGeometry = false;
 #endif
 };

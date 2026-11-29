@@ -383,7 +383,9 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	statsDock->setWindowTitle(QTStr("Basic.Stats"));
 	addDockWidget(Qt::BottomDockWidgetArea, statsDock);
 	statsDock->setVisible(false);
+#ifndef __ANDROID__
 	statsDock->setFloating(true);
+#endif
 	statsDock->resize(700, 200);
 
 	copyActionsDynamicProperties();
@@ -1521,20 +1523,18 @@ void OBSBasic::OBSInit()
 	}
 #endif
 
+#ifndef __ANDROID__
 	const char *dockStateStr = config_get_string(App()->GetUserConfig(), "BasicWindow", "DockState");
 
 	if (!dockStateStr) {
 		on_resetDocks_triggered(true);
 	} else {
 		QByteArray dockState = QByteArray::fromBase64(QByteArray(dockStateStr));
-		const bool restored = restoreState(dockState);
-#ifdef __ANDROID__
-		androidRestoredDockState = restored;
-#endif
-		if (!restored) {
+		if (!restoreState(dockState)) {
 			on_resetDocks_triggered(true);
 		}
 	}
+#endif
 
 	bool pre23Defaults = config_get_bool(App()->GetUserConfig(), "General", "Pre23Defaults");
 	if (pre23Defaults) {
@@ -1557,17 +1557,22 @@ void OBSBasic::OBSInit()
 	setDockCornersVertical(sideDocks);
 
 #ifdef __ANDROID__
-	// Apply Android layout constraints and initial dock sizing BEFORE showing
-	// the main window to minimize first-frame jumps, then immediately reconcile
-	// real QtWindow safe-area insets and polished metrics once the native window exists.
+	// Apply Android layout constraints before showing the main window, then
+	// restore the target (phone or tablet) dock layout once visible with
+	// painting temporarily paused so Qt 6 never activates nested tab bars
+	// before show() and never flashes the wrong layout on the first frame.
 	layout()->setSizeConstraint(QLayout::SetNoConstraint);
 	setMinimumSize(0, 0);
 	InitAndroidResponsiveLayout();
 	if (!hideWindowOnStart) {
+		setUpdatesEnabled(false);
 		showMaximized();
 		ConnectAndroidWindowSignals();
 		UpdateAndroidSafeAreaMargins();
+		RestoreAndroidInitialDockLayout();
 		ResizeAndroidDocks();
+		setUpdatesEnabled(true);
+		update();
 		QTimer::singleShot(150, this, [this] {
 			UpdateAndroidSafeAreaMargins();
 			ResizeAndroidDocks();
@@ -2249,18 +2254,11 @@ void OBSBasic::saveAll()
 		SaveProjectNow();
 
 #ifdef __ANDROID__
-		const QByteArray dockState = androidRegularDockLayout.isEmpty() ? saveState() : androidRegularDockLayout;
-		SaveAndroidPhoneDockOrder();
-		if (!androidDockViewport.isEmpty()) {
-			config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportW",
-				       androidDockViewport.width());
-			config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportH",
-				       androidDockViewport.height());
-		}
+		SaveAndroidDockState(App()->GetUserConfig());
 #else
 		const QByteArray dockState = saveState();
-#endif
 		config_set_string(App()->GetUserConfig(), "BasicWindow", "DockState", dockState.toBase64().constData());
+#endif
 
 #ifdef BROWSER_AVAILABLE
 		if (cef) {
