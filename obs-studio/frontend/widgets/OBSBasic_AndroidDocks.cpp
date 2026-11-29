@@ -148,8 +148,12 @@ void OBSBasic::RestoreAndroidInitialDockLayout()
 		!available.isEmpty() && OBSAndroidLayout::phoneLandscape(available.width(), available.height(), false);
 	const char *dockStateStr = config_get_string(App()->GetUserConfig(), "BasicWindow", "DockState");
 	if (phone) {
-		if (dockStateStr && *dockStateStr)
+		if (dockStateStr && *dockStateStr) {
 			androidRegularDockLayout = QByteArray::fromBase64(QByteArray(dockStateStr));
+		} else {
+			for (QDockWidget *dock : androidMainDocks)
+				dock->setVisible(true);
+		}
 		SetAndroidPhoneDockLayout(true);
 	} else {
 		if (!dockStateStr) {
@@ -304,6 +308,8 @@ void OBSBasic::ApplyDefaultAndroidPhoneDockLayout()
 		shown.append(!dock->isHidden());
 		removeDockWidget(dock);
 	}
+	if (!androidLayoutInitialized || !shown.contains(true))
+		shown.fill(true);
 
 	setTabPosition(Qt::AllDockWidgetAreas, QTabWidget::South);
 
