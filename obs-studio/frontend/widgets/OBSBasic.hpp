@@ -519,8 +519,13 @@ private:
 					   int rightTopHeight, int rightBottomHeight);
 	void UpdateAndroidControlColumns(bool phone);
 	void CancelAndroidDockDrag();
+	void SaveAndroidSessionState();
+	void SaveAndroidPhoneDockOrder();
+	void RestoreAndroidPhoneDockOrder();
 	bool eventFilter(QObject *watched, QEvent *event) override;
 	QTimer *androidLayoutResizeTimer = nullptr;
+	bool androidLayoutInitialized = false;
+	bool androidRestoredDockState = false;
 	QSize androidDockViewport;
 	QMargins androidDockMargins;
 	QPointer<QWindow> androidObservedWindow;

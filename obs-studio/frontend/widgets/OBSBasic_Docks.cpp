@@ -104,8 +104,12 @@ void OBSBasic::on_resetDocks_triggered(bool force)
 	resizeDocks({ui->scenesDock, ui->sourcesDock}, {sideDockWidth, sideDockWidth}, Qt::Horizontal);
 
 #ifdef __ANDROID__
+	androidRestoredDockState = false;
 	androidPhoneDocks.clear();
 	androidDockViewport = {};
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportW");
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportH");
+	config_remove_value(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockOrder");
 	QTimer::singleShot(0, this, &OBSBasic::ResizeAndroidDocks);
 #endif
 

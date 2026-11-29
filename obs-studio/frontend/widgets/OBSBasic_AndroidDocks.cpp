@@ -110,6 +110,10 @@ void OBSBasic::InitAndroidResponsiveLayout()
 			androidLayoutResizeTimer->start();
 	});
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+		if (state == Qt::ApplicationInactive || state == Qt::ApplicationSuspended) {
+			SaveAndroidSessionState();
+			return;
+		}
 		if (state == Qt::ApplicationActive && isVisible()) {
 			QMetaObject::invokeMethod(
 				this,
@@ -125,6 +129,96 @@ void OBSBasic::InitAndroidResponsiveLayout()
 	ensurePolished();
 	UpdateAndroidSafeAreaMargins();
 	ResizeAndroidDocks();
+	androidLayoutInitialized = true;
+}
+
+void OBSBasic::SaveAndroidPhoneDockOrder()
+{
+	if (androidPhoneDocks.size() != androidMainDocks.size())
+		return;
+	QStringList names;
+	names.reserve(androidPhoneDocks.size());
+	for (QDockWidget *dock : androidPhoneDocks) {
+		if (!dock || dock->objectName().isEmpty())
+			return;
+		names.append(dock->objectName());
+	}
+	config_set_string(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockOrder",
+			  names.join(',').toUtf8().constData());
+}
+
+void OBSBasic::RestoreAndroidPhoneDockOrder()
+{
+	androidPhoneDocks.clear();
+	const char *saved = config_get_string(App()->GetUserConfig(), "BasicWindow", "AndroidPhoneDockOrder");
+	if (saved && *saved) {
+		const QStringList names = QString::fromUtf8(saved).split(',', Qt::SkipEmptyParts);
+		if (names.size() == androidMainDocks.size()) {
+			QList<QDockWidget *> restored;
+			for (const QString &name : names) {
+				QDockWidget *match = nullptr;
+				for (QDockWidget *dock : androidMainDocks) {
+					if (dock->objectName() == name) {
+						match = dock;
+						break;
+					}
+				}
+				if (!match || restored.contains(match)) {
+					restored.clear();
+					break;
+				}
+				restored.append(match);
+			}
+			if (restored.size() == androidMainDocks.size()) {
+				androidPhoneDocks = restored;
+				return;
+			}
+		}
+	}
+	androidPhoneDocks = androidMainDocks;
+}
+
+void OBSBasic::SaveAndroidSessionState()
+{
+	if (!androidLayoutInitialized || !loaded || isClosing())
+		return;
+
+	SaveProjectDeferred();
+
+	config_t *userCfg = App()->GetUserConfig();
+	if (!userCfg)
+		return;
+
+	if (isVisible()) {
+		config_set_string(userCfg, "BasicWindow", "geometry", saveGeometry().toBase64().constData());
+	}
+
+	const QByteArray dockState = androidRegularDockLayout.isEmpty() ? saveState() : androidRegularDockLayout;
+	config_set_string(userCfg, "BasicWindow", "DockState", dockState.toBase64().constData());
+	SaveAndroidPhoneDockOrder();
+	if (!androidDockViewport.isEmpty()) {
+		config_set_int(userCfg, "BasicWindow", "AndroidDockViewportW", androidDockViewport.width());
+		config_set_int(userCfg, "BasicWindow", "AndroidDockViewportH", androidDockViewport.height());
+	}
+
+	config_set_bool(userCfg, "BasicWindow", "PreviewEnabled", previewEnabled);
+	config_set_bool(userCfg, "BasicWindow", "AlwaysOnTop", ui->actionAlwaysOnTop->isChecked());
+	config_set_bool(userCfg, "BasicWindow", "SceneDuplicationMode", sceneDuplicationMode);
+	config_set_bool(userCfg, "BasicWindow", "SwapScenesMode", swapScenesMode);
+	config_set_bool(userCfg, "BasicWindow", "EditPropertiesMode", editPropertiesMode);
+	config_set_bool(userCfg, "BasicWindow", "PreviewProgramMode", IsPreviewProgramMode());
+	config_set_bool(userCfg, "BasicWindow", "DocksLocked", ui->lockDocks->isChecked());
+	config_set_bool(userCfg, "BasicWindow", "SideDocks", ui->sideDocks->isChecked());
+	config_save_safe(userCfg, "tmp", nullptr);
+
+	if (config_t *appCfg = App()->GetAppConfig()) {
+		config_set_int(appCfg, "General", "LastVersion", LIBOBS_API_VER);
+		config_save_safe(appCfg, "tmp", nullptr);
+	}
+	if (activeConfiguration)
+		config_save_safe(activeConfiguration, "tmp", nullptr);
+	obsAndroidDisplayLog("Android session state saved (dockState=%d bytes, viewport=%dx%d)",
+			     int(dockState.size()), androidDockViewport.width(), androidDockViewport.height());
 }
 
 void OBSBasic::resizeEvent(QResizeEvent *event)
@@ -167,7 +261,7 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 
 	androidRegularDockLayout = saveState();
 	if (androidPhoneDocks.isEmpty())
-		androidPhoneDocks = androidMainDocks;
+		RestoreAndroidPhoneDockOrder();
 	ApplyAndroidPhoneDockOrder();
 }
 
@@ -507,6 +601,23 @@ void OBSBasic::ResizeAndroidDocks()
 				     available.width(), available.height(), contentSize.width(), contentSize.height(),
 				     left, right, statusHeight);
 		return;
+	}
+
+	if (androidRestoredDockState) {
+		const int savedW = (int)config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportW");
+		const int savedH = (int)config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportH");
+		if (savedW > 0 && savedH > 0) {
+			if (!isVisible())
+				return;
+			if (qAbs(contentSize.width() - savedW) <= 4 && qAbs(contentSize.height() - savedH) <= 4) {
+				androidRestoredDockState = false;
+				obsAndroidDisplayLog("Android layout: preserved restored dock sizes for viewport=%dx%d",
+						     contentSize.width(), contentSize.height());
+				return;
+			}
+		}
+		if (isVisible())
+			androidRestoredDockState = false;
 	}
 
 	const QSize win = contentsRect().size();

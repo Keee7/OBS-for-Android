@@ -1527,7 +1527,11 @@ void OBSBasic::OBSInit()
 		on_resetDocks_triggered(true);
 	} else {
 		QByteArray dockState = QByteArray::fromBase64(QByteArray(dockStateStr));
-		if (!restoreState(dockState)) {
+		const bool restored = restoreState(dockState);
+#ifdef __ANDROID__
+		androidRestoredDockState = restored;
+#endif
+		if (!restored) {
 			on_resetDocks_triggered(true);
 		}
 	}
@@ -2246,6 +2250,13 @@ void OBSBasic::saveAll()
 
 #ifdef __ANDROID__
 		const QByteArray dockState = androidRegularDockLayout.isEmpty() ? saveState() : androidRegularDockLayout;
+		SaveAndroidPhoneDockOrder();
+		if (!androidDockViewport.isEmpty()) {
+			config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportW",
+				       androidDockViewport.width());
+			config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidDockViewportH",
+				       androidDockViewport.height());
+		}
 #else
 		const QByteArray dockState = saveState();
 #endif
