@@ -72,7 +72,10 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	 * 颜色取按钮自己的 ButtonText —— 但主题是在 OBSApp::SetTheme 里 setPalette 的，可能晚于本构造函数，
 	 * 所以再补一次 singleShot(0) 用落定后的 palette 重画。 */
 	auto rebuildIcon = [menuButton] {
+		menuButton->ensurePolished();
 		QColor ink = menuButton->palette().color(QPalette::ButtonText);
+		if (!ink.isValid())
+			ink = App()->palette(menuButton).color(QPalette::ButtonText);
 		if (!ink.isValid())
 			ink = QColor(0xcc, 0xcc, 0xcc);
 		QPixmap pm(48, 48);
@@ -89,6 +92,10 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	};
 	rebuildIcon();
 	QTimer::singleShot(0, menuButton, rebuildIcon);
+	connect(App(), &OBSApp::StyleChanged, menuButton, [menuButton, rebuildIcon] {
+		rebuildIcon();
+		QTimer::singleShot(0, menuButton, rebuildIcon);
+	});
 
 	QMenu *androidMenu = new QMenu(menuButton);
 	const auto barActions = main->menuBar()->actions();

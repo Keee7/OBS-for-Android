@@ -30,6 +30,7 @@
 #include <QFile>
 #include <QFileSystemWatcher>
 #ifdef __ANDROID__
+#include <utility/AndroidJniContext.hpp>
 #include <QFontDatabase>
 #include <QLocale>
 #endif
@@ -1019,6 +1020,21 @@ bool OBSApp::SetTheme(const QString &name)
 
 #ifdef __APPLE__
 	SetMacOSDarkMode(theme->isDark);
+#endif
+
+#ifdef __ANDROID__
+	if (const QJniObject activity = obsAndroidActivity(); activity.isValid()) {
+		const QColor windowBg = palette.color(QPalette::Window);
+		const bool effectiveDark =
+			(theme->id == QStringLiteral("com.obsproject.System")) ? (windowBg.lightness() < 128)
+									       : theme->isDark;
+		const QJniObject jThemeId = QJniObject::fromString(theme->id);
+		QJniObject::callStaticMethod<void>(
+			"com/obsproject/studio/ObsThemeHost", "applyTheme",
+			"(Landroid/app/Activity;Ljava/lang/String;IZ)V", activity.object<jobject>(),
+			jThemeId.object<jstring>(), static_cast<jint>(windowBg.rgba()),
+			static_cast<jboolean>(effectiveDark));
+	}
 #endif
 
 	emit StyleChanged();
