@@ -8,6 +8,7 @@ Highlights compiled from major repository releases and commit milestones (full h
 * **Cold Start, Theme Sync & Dock Upgrades**: Sped up cold start, fixed startup surface flicker and occasional cold-start black screen, synced Android splash screen and system bars with the active OBS theme, fixed the Controls hamburger icon color after switching themes, added free drag-to-tabify merging for any number of docks on both phones and tablets, and persisted dock layouts, active scenes, and UI toggles when backgrounding/swiping away the app.
 * **Touch & Browser Improvements**: Added two-finger pinch-to-zoom to the Android browser source and enlarged touch targets for preview handles and transition buttons.
 * **NDI, Audio & URI Stability**: Fixed NDI `NsdManager` extra-IP discovery, hardened NDI parsing, AAudio callbacks, and foreground service sync, and preserved percent-encoded `content://` URIs across file pickers.
+* **MediaCodec CQ Capability Detection**: Probed active hardware encoder components for `BITRATE_MODE_CQ` and a valid quality range at the configured output resolution, disabling CQ in Settings with a clear tooltip and error message when unsupported, and added null guards for `getComplexityRange()` / `getQualityRange()`.
 * **Build & Packaging Maintenance**: Extracted a shared Android APK packaging script, optimized Windows local NDK/ccache builds, and hardened signing and verification scripts.
 
 ## v0.2.10
