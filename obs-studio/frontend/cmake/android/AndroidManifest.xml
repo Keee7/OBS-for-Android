@@ -1,53 +1,6 @@
 <?xml version="1.0"?>
-<!--
-  3-2 ②：OBS 前端的 APK 清单。
-  逐行抄自 android-shell/android/AndroidManifest.xml（那份是 M0~S1 一路验下来的），只改了四处：
-    * package —— 必须是**另一个**包名。壳的 org.qtproject.example.obs_shell 是 S1/A1~A4 的
-      回归载体，两个 APK 要能同时装在一台机器上互相印证，不能顶掉。
-    * android:label —— 同理，截图里要一眼分清是哪个。
-    * android.app.lib_name = obs —— 前端目标在 Android 上的产物是 libobs_<abi>.so
-      （OUTPUT_NAME 见 frontend/CMakeLists.txt:143 的 $<IF:$<PLATFORM_ID:Windows>,obs64,obs>，
-       _<abi>.so 那段后缀是 qt6_android_apply_arch_suffix 设的 SUFFIX）。
-    * android:screenOrientation = sensorLandscape —— 人工追加的要求：UI 只走横屏、不做竖屏，
-      按 16:10 目标屏幕比例优化。
-  权限集与壳一致：跑的是同一套 libobs + 同一批插件，RECORD_AUDIO 是 AAudio 采集的硬前提，
-  usb.host required=false 是为了不让没 OTG 的设备把包装不上。
-  注意：清单一旦被工程接管，androiddeployqt 的默认模板就不再覆盖它 —— 以后加权限改这里。
-
-  3-5 追加（前台保活）：FOREGROUND_SERVICE + FOREGROUND_SERVICE_SPECIAL_USE + WAKE_LOCK +
-  POST_NOTIFICATIONS，以及下面那个 <service> 的 foregroundServiceType/PROPERTY_SPECIAL_USE_FGS_SUBTYPE。
-  类型选 specialUse 的理由写在 ObsForegroundService.java 头注释里（microphone 要录音权限、
-  dataSync 有 6h 上限，都不合 OBS 的长推流；原文还有一句"mediaProjection 要 token"是错的，
-  同处已更正）。四处必须成套：manifest 的类型声明与两个 FOREGROUND_SERVICE* 权限缺任何一处，
-  API 34+ 的 startForeground 直接 SecurityException。
-
-  P-18-a 追加（09-07，屏幕采集授权与前台服务类型接线）三处，改一处不改另两处就是不一致：
-    1) 权限多一条 FOREGROUND_SERVICE_MEDIA_PROJECTION；
-    2) 那个 <service> 的类型从 specialUse 扩成 specialUse|mediaProjection（一个服务带两档，
-       不起第二个服务、不加第二条常驻通知）；
-    3) 多一个透明代理 Activity com.obsproject.studio.ObsProjectionConsentActivity，专门收
-       MediaProjection 的 onActivityResult，结果交回 ObsProjectionHost —— 逐条理由写在它自己那段注释与 ObsProjectionHost.java 的头注释里。
-  这一轮只接"授权与类型"这一条腿：还没有任何代码建 VirtualDisplay，所以装机后能验到的是
-  同意框起不起、令牌收不收得到、startForeground 换档时系统点不点头，验不到"屏幕画面进预览"。
-
-  真机第一条人工反馈追加（09-07 00:30，build 67 arm64-v8a）：activity 一直**没有** android:theme，
-  而 Qt 6.9.3 的默认模板也没有（aapt2 dump 出来的 APK 里同样查不到），所以用的是各 OEM 自己的平台
-  默认主题 —— 那台机器上的默认主题带 ActionBar，标题正是 android:label "OBS Studio (Android)"，
-  它画在铺满全屏的 Qt 面**之上**（不是把面往下顶）：截图 2000x1250 里顶部 0..185 是一条纯黑带、
-  白字在 y≈120-145，被选中的场景行只剩 31 px 蓝（同一张图里完整一行是 83 px），"场景" dock 的
-  标题行整个不见，而内容贴着右/下边缘 ⇒ 面本身是满屏的，被盖住了。⇒ 显式钉死
-  Theme.DeviceDefault.NoActionBar（平台主题，不引 AppCompat、不加 res/）。
-  **模拟器复现不了这条**（MuMu 那套系统默认主题本来就没 ActionBar），所以装机后只能证明"没弄坏"，
-  "修好了"要回真机再看一眼。
-
-  P-17 追加（09-07）：CAMERA 权限 + 成对的两条 uses-feature（android.hardware.camera 与
-  camera.any，都 required=false），给内置摄像头采集源用。camera 那条是被 b92 的 aapt dump
-  逼出来的 —— 光写 camera.any 时它仍被系统按权限隐含成 required，理由见下面那一处行内注释。
-  这一条是**改了早先的决定**：ObsPermissionHost.java 的头注释原来写着"相机属阶段 5，不进清单，
-  免得多挨一刀"，用户 09-07 拍定内置摄像头是需求不是可选项 ⇒ 提回队首，权限也就跟着进来。
-  多挨的那一刀是：首启那一次系统弹窗里从 2 项变 3 项（录音、通知、相机）—— 仍是一个框，
-  因为 requestStartup 把缺的都并成一次 requestPermissions。
--->
+<!-- Application manifest used by androiddeployqt. Keep capture permissions,
+     foreground service types, and optional hardware declarations in sync. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.obsproject.studio"
     android:installLocation="auto"

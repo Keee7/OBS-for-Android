@@ -1,7 +1,5 @@
 # OBS CMake Android frontend platform module
 #
-# OBS CMake Android frontend platform module
-#
 # 对照 os-linux.cmake 的差别全部来自"Android 的 Qt 套件里没有这些东西"：
 #   * Qt6DBus      —— 不存在，所以 platform-x11.cpp 那份走 XDG portal 的实现整体换掉，不链 Qt::DBus。
 #   * Libpci       —— Android 没有 PCI 总线枚举，system-info 换成读系统属性的实现。
@@ -27,11 +25,8 @@ target_sources(
     widgets/OBSAndroidKeepAlive.cpp
     # 一期运行时权限申请（Java 侧 .../ObsPermissionHost.java）。
     widgets/OBSAndroidPermissions.cpp
-# USB host 总线（obs_android_usb_*）的前端注册（Java 侧 .../ObsUsbHost.java），
-# 给 android-capture 的 UVC 源用。
     widgets/OBSAndroidBrowser.cpp
-# 音频输入设备总线（obs_android_audio_*）的前端注册（Java 侧 .../ObsAudioHost.java）。
-# AAudio 采集源据此列出 USB 声卡等输入。
+    # AAudio uses the host to enumerate input devices.
     widgets/OBSAndroidAudio.cpp
     widgets/OBSAndroidUsb.cpp
     widgets/OBSAndroidNdi.cpp
@@ -207,9 +202,7 @@ if(DEFINED OBS_ANDROID_NDI_SDK_DIR AND NOT OBS_ANDROID_NDI_SDK_DIR STREQUAL "")
   endforeach()
 endif()
 
-# 插件 .so 不进 EXTRA_LIBS（名字不以 lib 开头，androiddeployqt 会要求改名），而是由
-# 构建脚本把 rundir/lib/obs-plugins/*.so 暂存到本目录的 libs/<abi>/，
-# 走 androiddeployqt 的 android-package-source-directory → gradle jniLibs 那条路进 APK。
+# The packaging script stages plugins in assets/obs-plugins with a MANIFEST.
 # Java/JNI descriptors stay in com.obsproject.studio. The package/application ID
 # may be overridden by a platform build without changing the tracked Android sources.
 if(NOT DEFINED OBS_ANDROID_PACKAGE_NAME OR OBS_ANDROID_PACKAGE_NAME STREQUAL "")

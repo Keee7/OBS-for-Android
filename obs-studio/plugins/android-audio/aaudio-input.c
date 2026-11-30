@@ -5,8 +5,7 @@
 // AudioDeviceInfo.getId() 给出（AAudio 自己枚举不了），所以清单走 libobs 的
 // obs_android_audio_* 总线，本插件只做"拿 id → setDeviceId → 回读实到 id"。
 //
-// 只做"采集"这一半：USB 声卡（libusb + UAC 等时传输）是另一条通道，依赖 OTG 真机，
-// 缺口记在 plan.md 8.8 第 10 项。
+// 此源负责 AAudio 输入。采集卡自带 USB 音频由 UVC 插件处理。
 //
 // 为什么这里不需要任何"音频输出后端"：libobs 的主音频链是 media-io/audio-io.c 里
 // 自建的软件回调混合线程（audio_output_open 只 pthread_create + 建 mixer，不开设备），
@@ -28,35 +27,19 @@
 #include <util/platform.h>
 #include <util/threading.h>
 
-#define AAUDIO_READ_TIMEOUT_NS 20000000LL
-#define AAUDIO_MAX_READ_FRAMES 4096
-#define AAUDIO_MIN_READ_FRAMES 96
-
-/* AAudio 的 MMAP 那组接口是 API 36 才有的：实测在 __ANDROID_API__=29/35 的编译档下
- * 直接写函数名，clang 报 "'AAudio_getMMapPolicy' is unavailable: introduced in Android 36"
- * （证据 .qoder/a4-aaudio-api.log 第 4 步）。抬 minSdk 不是选项（要支持 Android 10+），
- * 所以按函数指针取，取不到就是"这台系统没这个接口"，由日志如实说，而不是编译期赌。
- *
- * 形参类型用 int32_t 而不是 aaudio_policy_t / AAudio_DeviceType：前者是匿名枚举的 typedef
- * （值 NEVER=1/AUTO=2/ALWAYS=3，与头文件一致），后者在头文件里写成
- * "typedef enum AAudio_DeviceType : int32_t"，底层类型是 int32，传 int32_t 就是它本来的 ABI。 */
+/* Resolve API 36 MMAP entry points dynamically for builds targeting API 29. */
 typedef int32_t (*fn_aaudio_set_mmap_policy)(int32_t);
-typedef int32_t (*fn_aaudio_get_mmap_policy)(void);
 typedef int32_t (*fn_aaudio_platform_mmap_policy)(int32_t device, int32_t direction);
 typedef bool (*fn_aaudio_stream_is_mmap_used)(AAudioStream *);
 
 static struct {
 	fn_aaudio_set_mmap_policy set;
-	fn_aaudio_get_mmap_policy get;
 	fn_aaudio_platform_mmap_policy platform;
 	fn_aaudio_stream_is_mmap_used used;
-	bool tried;
 } g_mmap;
 
 static void mmapResolveOnce(void)
 {
-	g_mmap.tried = true;
-
 	/* RTLD_NOW：一次把符号解析干净。libaaudio 本来就在进程的依赖图里，这里拿到的
 	 * 是同一个库的句柄，只是用来按名字问"有没有这几个 API 36 的入口"。 */
 	void *h = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
@@ -66,12 +49,11 @@ static void mmapResolveOnce(void)
 	}
 
 	g_mmap.set = (fn_aaudio_set_mmap_policy) dlsym(h, "AAudio_setMMapPolicy");
-	g_mmap.get = (fn_aaudio_get_mmap_policy) dlsym(h, "AAudio_getMMapPolicy");
 	g_mmap.platform = (fn_aaudio_platform_mmap_policy) dlsym(h, "AAudio_getPlatformMMapPolicy");
 	g_mmap.used = (fn_aaudio_stream_is_mmap_used) dlsym(h, "AAudioStream_isMMapUsed");
 
-	blog(LOG_INFO, "aaudio: MMAP 接口解析完成 (API 36+)：set=%p，get=%p，platform=%p，isUsed=%p%s",
-	     (void *) g_mmap.set, (void *) g_mmap.get, (void *) g_mmap.platform, (void *) g_mmap.used,
+	blog(LOG_INFO, "aaudio: MMAP 接口解析完成 (API 36+)：set=%p，platform=%p，isUsed=%p%s",
+	     (void *) g_mmap.set, (void *) g_mmap.platform, (void *) g_mmap.used,
 	     (g_mmap.set || g_mmap.used) ? "" : "（当前系统未提供相关符号，MMAP 控制不可用）");
 }
 
@@ -88,8 +70,6 @@ struct aaudio_source {
 	pthread_t thread;
 	bool thread_started;
 	os_event_t *stop_event;
-
-	int32_t read_frames;
 
 	/* settings */
 	int32_t device_id;
@@ -116,7 +96,6 @@ struct aaudio_source {
 	/* open 之后从 AAudio 读回来的实际参数 —— 共享模式下系统可能改这三个值 */
 	int32_t rate;
 	int32_t nch;
-	size_t bpf;
 	enum audio_format obf;
 	enum speaker_layout layout;
 
@@ -163,8 +142,7 @@ static const char *preset_name(aaudio_input_preset_t p)
 #define AUDIO_DEV_MAX 16
 
 /* --- A4：三组设置项字符串 ↔ AAudio 枚举 ---------------------------------------
- * 枚举的数值和"能不能在 android-29 编译档下直接写"是逐个 -c 编过的（.qoder/a4-aaudio-api.log
- * 第 2 步）：SHARING_MODE_EXCLUSIVE=0 / SHARED=1；PERFORMANCE_MODE_NONE=10 /
+ * NDK 常量值：SHARING_MODE_EXCLUSIVE=0 / SHARED=1；PERFORMANCE_MODE_NONE=10 /
  * POWER_SAVING=11 / LOW_LATENCY=12；POLICY_NEVER=1 / AUTO=2 / ALWAYS=3。
  * 常量都能用，只有 AAudio_setMMapPolicy() 那组函数不行，所以上面才改成 dlsym。
  *
@@ -468,11 +446,9 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 	aaudio_format_t fmt = AAudioStream_getFormat(data->stream);
 	switch (fmt) {
 	case AAUDIO_FORMAT_PCM_FLOAT:
-		data->bpf = 4;
 		data->obf = AUDIO_FORMAT_FLOAT;
 		break;
 	case AAUDIO_FORMAT_PCM_I16:
-		data->bpf = 2;
 		data->obf = AUDIO_FORMAT_16BIT;
 		break;
 	default:
@@ -492,12 +468,6 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 	}
 
 	int32_t burst = AAudioStream_getFramesPerBurst(data->stream);
-	int32_t want = burst * 2;
-	if (want < AAUDIO_MIN_READ_FRAMES)
-		want = AAUDIO_MIN_READ_FRAMES;
-	if (want > AAUDIO_MAX_READ_FRAMES)
-		want = AAUDIO_MAX_READ_FRAMES;
-	data->read_frames = want;
 
 	res = AAudioStream_requestStart(data->stream);
 	if (res != AAUDIO_OK) {
@@ -516,12 +486,12 @@ static bool aaudio_stream_open(struct aaudio_source *data)
 
 	blog(LOG_INFO,
 	     "aaudio: 输入流已打开（请求：rate=%d，ch=%d，preset=%s，sharing=%s，perf=%s，mmap=%s，device=%d；"
-	     "实际：rate=%d，ch=%d，format=%s，sharing=%s，perf=%d，device_id=%d，xrun=%d，mmap=%s，burst=%d，read=%d，buf=%d/%d）",
+	     "实际：rate=%d，ch=%d，format=%s，sharing=%s，perf=%d，device_id=%d，xrun=%d，mmap=%s，burst=%d，buf=%d/%d）",
 	     (int) data->sample_rate, (int) data->channels, preset_name(data->preset),
 	     sharing_mode_text(data->sharing_mode), perf_mode_text(data->perf_mode), mmap_policy_text(data->mmap_policy),
 	     (int) want_id, (int) data->rate, (int) data->nch, (fmt == AAUDIO_FORMAT_PCM_FLOAT) ? "float32" : "s16",
 	     sharing_mode_text(got_sharing), (int) got_perf, (int) got_id, (int) AAudioStream_getXRunCount(data->stream),
-	     aaudio_mmap_used_text(data->stream), (int) burst, (int) data->read_frames,
+	     aaudio_mmap_used_text(data->stream), (int) burst,
 	     (int) AAudioStream_getBufferSizeInFrames(data->stream),
 	     (int) AAudioStream_getBufferCapacityInFrames(data->stream));
 

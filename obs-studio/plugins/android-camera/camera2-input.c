@@ -32,8 +32,7 @@
 //
 // 为什么权限要绕一条 libobs 总线、而不是插件自己问：插件 .so 只链 libobs、没有 JavaVM，
 // 而 checkSelfPermission 只长在 Java 的 Context 上。总线定义见 libobs/obs-android.h 的
-// P-17 那段，注册方是前端的 OBSAndroidPermissions.cpp（不是 android-shell —— 那套 USB/音频
-// 宿主至今没进前端，见 plan.md §五 S2 那条待办）。
+// 相机权限段，由前端 OBSAndroidPermissions.cpp 注册。
 
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraDevice.h>
@@ -87,7 +86,7 @@
  *   所以"设备被收走了"这件事只能由视频线程从这个计数上量出来 —— 失联后的恢复延迟就等于这一个数。
  * RETRY_BACKOFF：重开失败（最常见是别的应用正占着 = ACAMERA_ERROR_CAMERA_IN_USE）之后下一次
  *   尝试的间隔，1 s 起翻倍、封顶 5 s。不给退避的话 tick 会以帧率反复 openCamera：相机是独占设备，
- *   这样敲门既抢不过别人，又会把日志刷爆（plan.md 里 P-8 那笔"日志量"的账不该由我再加一条）。 */
+ *   反复请求无法抢占其他应用，还会频繁记录失败。 */
 #define FRAME_STALL_NS (2000ULL * 1000000ULL)
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 5000ULL
@@ -673,9 +672,7 @@ static void scan_plane(const uint8_t *p, int32_t row, int32_t w, int32_t h, int3
  * 色彩矩阵这一段不是可选的：obs-source.c:2445-2453 无条件把 frame->color_matrix 塞进转换着色器，
  * full_range=false 时连 color_range_min/max 也一起喂（:2454-2458），而着色器第一句就是
  * clamp(yuv, color_range_min, color_range_max)（data/format_conversion.effect:564）
- * ⇒ 全零的 frame 会把每一钳到 0 再乘零矩阵，**画面纯黑**。
- * （struct obs_source_frame out = {0} 这种写法在仓里另有一处：android-capture 的 YUYV 分支，
- *  本轮已照 linux-v4l2/v4l2-input.c:128 那个先例一并修掉，见 plan.md 那条产品账。） */
+ * ⇒ 全零的 frame 会把每一钳到 0 再乘零矩阵，画面纯黑。 */
 static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *image)
 {
 	struct obs_source_frame out = {0};
@@ -779,8 +776,7 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 	out.height = (uint32_t) ch;
 	out.timestamp = os_gettime_ns();
 	/* Android 相机给的 8bit YUV 按 limited(16-235) 处理；真机上若出现系统性色偏，
-	 * 属性页那个"色彩矩阵"下拉就是留给这件事的（改档不用重打包）。
-	 * 这与 plan.md §五 uvc-input.c 那条同源，也与 §六 的编码像素色彩语义是同一笔账。 */
+	 * 可在源属性中调整色彩矩阵。 */
 	out.full_range = false;
 	if (!video_format_get_parameters_for_format((enum video_colorspace) c->color_space_pref, VIDEO_RANGE_PARTIAL,
 						    out.format, out.color_matrix, out.color_range_min,
@@ -1207,7 +1203,7 @@ static void close_capture(struct camera2_source *c, const char *why)
  *      frontend/widgets/OBSAndroidPermissions.cpp）。本文件只按答案开/拆，不自己记一份
  *      "现在是前台还是后台"—— 与 e 腿那颗前后置按钮同一个形状：真相一份，别处声明。
  *      为什么必须交还：Activity 停到后台后窗口没了而设备还占着，下次进应用就是
- *      ACAMERA_ERROR_CAMERA_IN_USE（本条是 plan.md 里 P-17 立案时点名的硬约束）。
+ *      ACAMERA_ERROR_CAMERA_IN_USE。
  *   2) **这一段和 activate/deactivate/update 在同一根线程上**：obs_source_video_tick 里
  *      "activate_refs 跳变就调 activate/deactivate"（obs-source.c:1440-1461）与末尾那句
  *      video_tick 是一次调用的前后脚，而它整体跑在 obs-video.c 的视频线程上。

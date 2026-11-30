@@ -7,27 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <windows.h>
-typedef HMODULE ndi_lib_handle_t;
-static ndi_lib_handle_t ndi_dlopen(const char *path)
-{
-	return LoadLibraryA(path);
-}
-static void *ndi_dlsym(ndi_lib_handle_t h, const char *sym)
-{
-	return (void *)GetProcAddress(h, sym);
-}
-static void ndi_dlclose(ndi_lib_handle_t h)
-{
-	if (h)
-		FreeLibrary(h);
-}
-static const char *ndi_dlerror(void)
-{
-	return "LoadLibrary failed";
-}
-#else
 #include <dlfcn.h>
 typedef void *ndi_lib_handle_t;
 static ndi_lib_handle_t ndi_dlopen(const char *path)
@@ -48,7 +27,6 @@ static const char *ndi_dlerror(void)
 	const char *e = dlerror();
 	return e ? e : "unknown dlopen error";
 }
-#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
