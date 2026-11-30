@@ -316,30 +316,30 @@ EXPORT void obs_android_screen_stop_audio(void);
 /* Browser host: opaque per-source handles. create/update/destroy are called on the
  * OBS graphics thread; UI work is queued by the host and never waited for. */
 struct obs_android_browser_host {
- void *(*create)(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
-		 bool transparent, bool reroute_audio, bool desktop_mode, bool fit_width);
- /* Reader mode, selected by create(texture = 0): instead of binding a
-  * SurfaceTexture, the host hands over the compositor's own buffers. Returns
-  * the AHardwareBuffer* of the newest frame, valid until the next call, or NULL
-  * when nothing new arrived. Called on the graphics thread, GL context current;
-  * the caller samples it through an EGLImage, so no pixel is ever copied on the
-  * CPU. */
- void *(*take_buffer)(void *handle);
- int (*update)(void *handle, float transform[16]);
- void (*reload)(void *handle);
- void (*go_back)(void *handle);
- void (*set_visible)(void *handle, bool visible);
- /* action: 0 down, 1 up, 2 move, 3 cancel */
- void (*touch)(void *handle, int x, int y, int action);
- /* action: 0 begin, 1 move, 2 end, 3 cancel (2-finger pinch/pan) */
- void (*touch_multi)(void *handle, int action, int x0, int y0, int x1, int y1);
- void (*right_click)(void *handle, int x, int y);
- void (*wheel)(void *handle, int x, int y, int dx, int dy);
- void (*destroy)(void *handle);
- /* Drain up to max_frames of interleaved int16 PCM from this browser instance.
-  * Returns frames written (0 when silent/empty). Out params receive format. */
- uint32_t (*read_audio)(void *handle, int16_t *out, uint32_t max_frames, uint32_t *sample_rate,
-			uint32_t *channels);
+	void *(*create)(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
+			bool transparent, bool reroute_audio, bool desktop_mode, bool fit_width);
+	/* Reader mode, selected by create(texture = 0): instead of binding a
+	 * SurfaceTexture, the host hands over the compositor's own buffers. Returns
+	 * the AHardwareBuffer* of the newest frame, valid until the next call, or NULL
+	 * when nothing new arrived. Called on the graphics thread, GL context current;
+	 * the caller samples it through an EGLImage, so no pixel is ever copied on the
+	 * CPU. */
+	void *(*take_buffer)(void *handle);
+	int (*update)(void *handle, float transform[16]);
+	void (*reload)(void *handle);
+	void (*go_back)(void *handle);
+	void (*set_visible)(void *handle, bool visible);
+	/* action: 0 down, 1 up, 2 move, 3 cancel */
+	void (*touch)(void *handle, int x, int y, int action);
+	/* action: 0 begin, 1 move, 2 end, 3 cancel (2-finger pinch/pan) */
+	void (*touch_multi)(void *handle, int action, int x0, int y0, int x1, int y1);
+	void (*right_click)(void *handle, int x, int y);
+	void (*wheel)(void *handle, int x, int y, int dx, int dy);
+	void (*destroy)(void *handle);
+	/* Drain up to max_frames of interleaved int16 PCM from this browser instance.
+	 * Returns frames written (0 when silent/empty). Out params receive format. */
+	uint32_t (*read_audio)(void *handle, int16_t *out, uint32_t max_frames, uint32_t *sample_rate,
+			       uint32_t *channels);
 };
 EXPORT void obs_android_set_browser_host(const struct obs_android_browser_host *host);
 EXPORT void *obs_android_browser_create(uint32_t texture, uint32_t width, uint32_t height, const char *url,
@@ -360,37 +360,24 @@ EXPORT void obs_android_browser_destroy(void *handle);
 EXPORT uint32_t obs_android_browser_read_audio(void *handle, int16_t *out, uint32_t max_frames,
 					       uint32_t *sample_rate, uint32_t *channels);
 
-#ifdef __cplusplus
-}
-#endif
-
 /* File descriptors returned by this host transfer to libobs (fclose owns them). */
-#ifdef __cplusplus
-extern "C" {
-#endif
 EXPORT void obs_android_set_storage_open(int (*open_document)(const char *, const char *));
 EXPORT int obs_android_storage_open(const char *uri, const char *mode);
 /* create returns true with a NULL URI for ordinary filesystem directories.
  * Otherwise the caller owns the URI (bfree) and must publish or discard it. */
 EXPORT void obs_android_set_replay_storage(bool (*create)(const char *, const char *, char **),
-					 bool (*finish)(const char *, bool));
+					   bool (*finish)(const char *, bool));
 EXPORT bool obs_android_create_replay_document(const char *directory, const char *name, char **uri);
 EXPORT bool obs_android_finish_replay_document(const char *uri, bool publish);
 /* Android process VM, set by the frontend before loading modules. */
 EXPORT void obs_android_set_java_vm(void *vm);
 EXPORT void *obs_android_get_java_vm(void);
-#ifdef __cplusplus
-}
-#endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
 /* GPU screen host: all calls run with the OBS graphics context current. */
 struct obs_android_screen_gpu_host {
- void *(*create)(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi);
- int (*update)(void *handle, float transform[16]);
- void (*destroy)(void *handle);
+	void *(*create)(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi);
+	int (*update)(void *handle, float transform[16]);
+	void (*destroy)(void *handle);
 };
 EXPORT void obs_android_set_screen_gpu_host(const struct obs_android_screen_gpu_host *host);
 EXPORT void *obs_android_screen_gpu_create(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi);

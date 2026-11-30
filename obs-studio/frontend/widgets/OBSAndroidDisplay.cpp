@@ -6,6 +6,7 @@
 #include <QJniEnvironment>
 #include <QObject>
 #include <QWindow>
+#include <QtGlobal>
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -127,6 +128,10 @@ void OBSAndroidDisplay::surfaceChanged(const QJniObject &nextSurface, int genera
 
 void obsAndroidDisplayLog(const char *fmt, ...)
 {
+	static const bool enabled = qEnvironmentVariableIntValue("OBS_ANDROID_DISPLAY_DIAGNOSTICS") == 1;
+	if (!enabled)
+		return;
+
 	char buffer[1024];
 	va_list args;
 	va_start(args, fmt);

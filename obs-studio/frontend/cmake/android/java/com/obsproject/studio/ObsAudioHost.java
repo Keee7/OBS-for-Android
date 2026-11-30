@@ -1,20 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/*
- * Android 音频输入设备宿主（plan.md 第四节 · 阶段 2 的 A4）
- *
- * 职责与 ObsUsbHost 同构：只做 Framework 那一侧必须做的事 —— 枚举输入设备、报告
- * RECORD_AUDIO 状态、监听设备增减。它不理解 OBS，也不 import Qt：Context 由 native 侧
- * （android-shell/obs_audio_host.cpp）用 QtNative.getContext() 取到后当参数传进来。
- *
- * 两处和 USB 域不一样的地方，是实测 android-35 的 android.jar 之后定的，别照记忆改回去：
- *   1) 枚举用的是 AudioManager.getDevices(GET_DEVICES_INPUTS)。plan.md 里写的
- *      listDevices() 在 SDK 35 的 AudioManager 上根本不存在（javap 全文无 listDevices），
- *      见 .qoder/a4-java-audio-api.log。
- *   2) 设备增减没有广播可收：AudioManager 里唯一的 String 常量只有 BECOMING_NOISY /
- *      HEADSET_PLUG / HDMI_AUDIO_PLUG / SCO_* / MICROPHONE_MUTE_CHANGED 这些，没有
- *      ACTION_AUDIO_DEVICE_ADDED 之类。真正的通道是
- *      registerAudioDeviceCallback(AudioDeviceCallback, Handler)，所以这里同时用两条腿：
- *      回调管"增减"，广播管"静音/拔出耳机"，两条都往同一段刷新逻辑上汇。
+/* Enumerates audio inputs, reports RECORD_AUDIO permission, and observes route changes.
+ * AudioDeviceCallback reports device changes. Broadcasts cover microphone mute
+ * and noisy output transitions. The native frontend supplies the Context.
  */
 package com.obsproject.studio;
 
@@ -258,8 +245,7 @@ public final class ObsAudioHost {
         return sb.toString();
     }
 
-    /** 数值取自 javap android.media.AudioDeviceInfo（.qoder/a4-java-audio-api.log），
-     *  AAudio.h 的 AAudio_DeviceType 注释自述与这套值同源。 */
+    /** AudioDeviceInfo device type values, also used by AAudio_DeviceType. */
     private static String typeName(int t) {
         switch (t) {
             case 0: return "未知设备";
