@@ -395,6 +395,19 @@ struct external_image_slot {
 	uint32_t last_use;
 };
 
+enum egl_image_import_path {
+	IMPORT_UNKNOWN = -1,
+	IMPORT_WRAPPED_NO_CTX = 0,
+	IMPORT_DIRECT_NO_CTX,
+	IMPORT_WRAPPED_CTX,
+	IMPORT_DIRECT_CTX,
+};
+
+struct interop_log_throttle {
+	uint64_t last_ns;
+	uint32_t count;
+};
+
 struct external_texture {
 	GLuint external, program, vao, fbo;
 	GLint transform, image;
@@ -406,7 +419,8 @@ struct external_texture {
 	PFNEGLDESTROYIMAGEKHRPROC destroy_image;
 	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
 	pfn_ahardwarebuffer_get_id_t get_buffer_id;
-	bool get_buffer_id_probed;
+	bool buffer_entry_points_resolved;
+	enum egl_image_import_path import_path;
 	PFNEGLCREATESYNCKHRPROC create_sync;
 	PFNEGLDESTROYSYNCKHRPROC destroy_sync;
 	PFNEGLCLIENTWAITSYNCKHRPROC client_wait_sync;
@@ -415,6 +429,16 @@ struct external_texture {
 	bool native_fence_sync;
 	struct external_image_slot image_cache[EGL_IMAGE_CACHE_CAP];
 	uint32_t cache_tick;
+	struct interop_log_throttle fence_poll_log;
+	struct interop_log_throttle fence_wait_log;
+	struct interop_log_throttle fence_client_wait_log;
+	struct interop_log_throttle fence_create_log;
+	struct interop_log_throttle fence_dup_log;
+	struct interop_log_throttle render_skip_log;
+	struct interop_log_throttle render_gl_log;
+	struct interop_log_throttle image_probe_log;
+	struct interop_log_throttle image_import_log;
+	struct interop_log_throttle image_bind_log;
 };
 
 static bool has_egl_extension(const char *extensions, const char *name)
@@ -440,18 +464,19 @@ static void drain_gl_errors(void)
 	}
 }
 
-static bool should_log_throttled(uint64_t *last_ns, uint32_t *count)
+static bool should_log_throttled(struct interop_log_throttle *log)
 {
 	const uint64_t now = os_gettime_ns();
-	(*count)++;
-	if (*count <= 5 || *last_ns == 0 || now < *last_ns || (now - *last_ns) >= UINT64_C(5000000000)) {
-		*last_ns = now;
+	log->count++;
+	if (log->count <= 5 || log->last_ns == 0 || now < log->last_ns ||
+	    (now - log->last_ns) >= UINT64_C(5000000000)) {
+		log->last_ns = now;
 		return true;
 	}
 	return false;
 }
 
-static bool wait_and_close_fence_fd(int fence_fd)
+static bool wait_and_close_fence_fd(struct external_texture *t, int fence_fd)
 {
 	if (fence_fd < 0)
 		return true;
@@ -467,19 +492,17 @@ static bool wait_and_close_fence_fd(int fence_fd)
 	close(fence_fd);
 	if (ret > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL)))
 		return true;
-	static uint64_t last_log_ns;
-	static uint32_t fail_count;
-	if (should_log_throttled(&last_log_ns, &fail_count)) {
+	if (should_log_throttled(&t->fence_poll_log)) {
 		if (ret == 0) {
 			blog(LOG_WARNING,
-			     "Android interop: timed out waiting on acquire fence fd (count=%u)", fail_count);
+			     "Android interop: timed out waiting on acquire fence fd (count=%u)", t->fence_poll_log.count);
 		} else if (ret < 0) {
 			blog(LOG_WARNING,
-			     "Android interop: poll on acquire fence fd failed (errno=%d count=%u)", err, fail_count);
+			     "Android interop: poll on acquire fence fd failed (errno=%d count=%u)", err, t->fence_poll_log.count);
 		} else {
 			blog(LOG_WARNING,
 			     "Android interop: acquire fence fd abnormal revents=0x%x (count=%u)",
-			     (unsigned int)pfd.revents, fail_count);
+			     (unsigned int)pfd.revents, t->fence_poll_log.count);
 		}
 	}
 	return false;
@@ -511,12 +534,10 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 						ready = true;
 					} else {
 						const EGLint err = eglGetError();
-						static uint64_t last_wait_ns;
-						static uint32_t wait_fail_count;
-						if (should_log_throttled(&last_wait_ns, &wait_fail_count)) {
+						if (should_log_throttled(&t->fence_wait_log)) {
 							blog(LOG_WARNING,
 							     "Android interop: eglWaitSyncKHR failed (0x%x count=%u)%s",
-							     err, wait_fail_count,
+							     err, t->fence_wait_log.count,
 							     t->client_wait_sync
 								     ? "; falling back to eglClientWaitSyncKHR"
 								     : "");
@@ -530,12 +551,10 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 						ready = true;
 					} else {
 						const EGLint err = (status == EGL_FALSE) ? eglGetError() : EGL_SUCCESS;
-						static uint64_t last_cwait_ns;
-						static uint32_t cwait_fail_count;
-						if (should_log_throttled(&last_cwait_ns, &cwait_fail_count)) {
+						if (should_log_throttled(&t->fence_client_wait_log)) {
 							blog(LOG_WARNING,
 							     "Android interop: eglClientWaitSyncKHR failed (status=0x%x err=0x%x count=%u)",
-							     status, err, cwait_fail_count);
+							     status, err, t->fence_client_wait_log.count);
 						}
 					}
 				}
@@ -543,25 +562,21 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 				return ready;
 			}
 			const EGLint create_err = eglGetError();
-			static uint64_t last_create_ns;
-			static uint32_t create_fail_count;
-			if (should_log_throttled(&last_create_ns, &create_fail_count)) {
+			if (should_log_throttled(&t->fence_create_log)) {
 				blog(LOG_WARNING,
 				     "Android interop: eglCreateSyncKHR(acquire fence) failed (0x%x count=%u); falling back to poll",
-				     create_err, create_fail_count);
+				     create_err, t->fence_create_log.count);
 			}
 		} else {
 			const int dup_err = errno;
-			static uint64_t last_dup_ns;
-			static uint32_t dup_fail_count;
-			if (should_log_throttled(&last_dup_ns, &dup_fail_count)) {
+			if (should_log_throttled(&t->fence_dup_log)) {
 				blog(LOG_WARNING,
 				     "Android interop: dup(acquire fence fd) failed (errno=%d count=%u); falling back to poll",
-				     dup_err, dup_fail_count);
+				     dup_err, t->fence_dup_log.count);
 			}
 		}
 	}
-	return wait_and_close_fence_fd(acquire_fence_fd);
+	return wait_and_close_fence_fd(t, acquire_fence_fd);
 }
 
 static int create_release_fence(struct external_texture *t)
@@ -610,8 +625,7 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	t->egl_display = egl_display;
 	t->create_image = create_image;
 	t->destroy_image = destroy_image;
-	t->get_native_client_buffer =
-		(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+	t->import_path = IMPORT_UNKNOWN;
 
 	const char *egl_exts = eglQueryString(egl_display, EGL_EXTENSIONS);
 	const bool has_native_fence = has_egl_extension(egl_exts, "EGL_ANDROID_native_fence_sync") &&
@@ -628,18 +642,6 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 		has_native_fence ? (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID")
 				 : NULL;
 	t->native_fence_sync = has_native_fence && t->create_sync && t->destroy_sync && t->dup_native_fence_fd;
-	static bool logged_fence_mode;
-	if (!logged_fence_mode) {
-		logged_fence_mode = true;
-		if (t->native_fence_sync) {
-			blog(LOG_INFO,
-			     "Android interop: external texture sync using EGL_ANDROID_native_fence_sync (gpu_wait=%s)",
-			     t->wait_sync ? "yes" : "no");
-		} else {
-			blog(LOG_WARNING,
-			     "Android interop: EGL_ANDROID_native_fence_sync unavailable; falling back to glFinish() sync");
-		}
-	}
 
 	struct gl_state state;
 	save_state(&state);
@@ -664,6 +666,14 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	    glGetError() != GL_NO_ERROR)
 		goto fail;
 	restore_state(&state);
+	if (t->native_fence_sync) {
+		blog(LOG_INFO,
+		     "Android interop: external texture %ux%u sync using EGL_ANDROID_native_fence_sync (gpu_wait=%s)",
+		     t->width, t->height, t->wait_sync ? "yes" : "no");
+	} else {
+		blog(LOG_WARNING,
+		     "Android interop: EGL_ANDROID_native_fence_sync unavailable; falling back to glFinish() sync");
+	}
 	return t;
 fail:
 	device_android_external_texture_destroy(t);
@@ -682,12 +692,10 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	if (release_fence_fd)
 		*release_fence_fd = -1;
 	if (!wait_acquire_fence(t, acquire_fence_fd)) {
-		static uint64_t last_skip_ns;
-		static uint32_t skip_count;
-		if (should_log_throttled(&last_skip_ns, &skip_count)) {
+		if (should_log_throttled(&t->render_skip_log)) {
 			blog(LOG_WARNING,
 			     "Android interop: skipping OES->2D render (%ux%u) because acquire fence wait failed (count=%u)",
-			     t->width, t->height, skip_count);
+			     t->width, t->height, t->render_skip_log.count);
 		}
 		return NULL;
 	}
@@ -717,11 +725,9 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	const GLenum gl_err = glGetError();
 	const bool ok = gl_err == GL_NO_ERROR;
 	if (!ok) {
-		static uint64_t last_gl_ns;
-		static uint32_t gl_err_count;
-		if (should_log_throttled(&last_gl_ns, &gl_err_count)) {
+		if (should_log_throttled(&t->render_gl_log)) {
 			blog(LOG_WARNING, "Android interop: OES->2D render GL error 0x%x (size=%ux%u count=%u)",
-			     (unsigned int)gl_err, t->width, t->height, gl_err_count);
+			     (unsigned int)gl_err, t->width, t->height, t->render_gl_log.count);
 		}
 	}
 	if (release_fence_fd) {
@@ -762,29 +768,10 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 	if (!t || !t->external || !hardware_buffer)
 		return false;
 
-	if (t->egl_display == EGL_NO_DISPLAY)
-		t->egl_display = eglGetCurrentDisplay();
-	if (t->egl_display == EGL_NO_DISPLAY)
-		t->egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-	if (!t->create_image)
-		t->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
-	if (!t->destroy_image)
-		t->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
-	if (t->egl_display == EGL_NO_DISPLAY || !t->create_image || !t->destroy_image || !glEGLImageTargetTexture2DOES) {
-		static bool warned;
-		if (!warned) {
-			warned = true;
-			blog(LOG_ERROR, "Android interop: EGL image entry points unavailable (display=%p create=%p destroy=%p)",
-			     (void *)t->egl_display, (void *)t->create_image, (void *)t->destroy_image);
-		}
-		return false;
-	}
-
-	if (!t->get_native_client_buffer)
+	if (!t->buffer_entry_points_resolved) {
+		t->buffer_entry_points_resolved = true;
 		t->get_native_client_buffer =
 			(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
-	if (!t->get_buffer_id_probed) {
-		t->get_buffer_id_probed = true;
 		t->get_buffer_id = (pfn_ahardwarebuffer_get_id_t)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId");
 	}
 
@@ -812,21 +799,13 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 		 * AHardwareBuffer is wrapped via eglGetNativeClientBufferANDROID. Probe
 		 * spec-compliant paths first and only cache once a path succeeds so a
 		 * transient first-buffer failure never locks out subsequent imports. */
-		enum {
-			IMPORT_UNKNOWN = -1,
-			IMPORT_WRAPPED_NO_CTX = 0,
-			IMPORT_DIRECT_NO_CTX = 1,
-			IMPORT_WRAPPED_CTX = 2,
-			IMPORT_DIRECT_CTX = 3,
-		};
 		static const char *const import_names[4] = {
 			"wrapped",
 			"direct",
 			"wrapped+context",
 			"direct+context",
 		};
-		static int working = IMPORT_UNKNOWN;
-		if (working == IMPORT_UNKNOWN) {
+		if (t->import_path == IMPORT_UNKNOWN) {
 			EGLClientBuffer wrapped =
 				t->get_native_client_buffer ? t->get_native_client_buffer(hb) : NULL;
 			EGLContext ctx = eglGetCurrentContext();
@@ -847,17 +826,16 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 									EGL_NATIVE_BUFFER_ANDROID,
 									variants[i].buffer, NULL);
 				if (candidate != EGL_NO_IMAGE_KHR) {
-					working = i;
-					blog(LOG_INFO, "Android interop: EGL image via %s", import_names[i]);
+					t->import_path = (enum egl_image_import_path)i;
+					blog(LOG_INFO, "Android interop: EGL image via %s for texture %ux%u",
+					     import_names[i], t->width, t->height);
 					image = candidate;
 					break;
 				}
 				errors[i] = eglGetError();
 			}
-			if (working == IMPORT_UNKNOWN) {
-				static uint64_t last_probe_fail_ns;
-				static uint32_t probe_fail_count;
-				if (should_log_throttled(&last_probe_fail_ns, &probe_fail_count)) {
+			if (t->import_path == IMPORT_UNKNOWN) {
+				if (should_log_throttled(&t->image_probe_log)) {
 					AHardwareBuffer_Desc desc = {0};
 					AHardwareBuffer_describe(hb, &desc);
 					blog(LOG_ERROR,
@@ -865,13 +843,13 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 					     "(errs: wrapped=0x%x direct=0x%x wrapped+ctx=0x%x direct+ctx=0x%x count=%u)",
 					     desc.width, desc.height, desc.stride, desc.format,
 					     (unsigned long long)desc.usage, errors[0], errors[1], errors[2],
-					     errors[3], probe_fail_count);
+					     errors[3], t->image_probe_log.count);
 				}
 				return false;
 			}
 		} else {
-			const bool use_wrapped = (working == IMPORT_WRAPPED_NO_CTX || working == IMPORT_WRAPPED_CTX);
-			const bool use_ctx = (working == IMPORT_WRAPPED_CTX || working == IMPORT_DIRECT_CTX);
+			const bool use_wrapped = (t->import_path == IMPORT_WRAPPED_NO_CTX || t->import_path == IMPORT_WRAPPED_CTX);
+			const bool use_ctx = (t->import_path == IMPORT_WRAPPED_CTX || t->import_path == IMPORT_DIRECT_CTX);
 			EGLClientBuffer client =
 				(use_wrapped && t->get_native_client_buffer) ? t->get_native_client_buffer(hb)
 									     : (EGLClientBuffer)hb;
@@ -880,17 +858,15 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 				image = t->create_image(t->egl_display, ctx, EGL_NATIVE_BUFFER_ANDROID, client, NULL);
 			if (image == EGL_NO_IMAGE_KHR) {
 				const EGLint err = client ? eglGetError() : EGL_BAD_PARAMETER;
-				static uint64_t last_import_fail_ns;
-				static uint32_t import_fail_count;
-				if (should_log_throttled(&last_import_fail_ns, &import_fail_count)) {
+				if (should_log_throttled(&t->image_import_log)) {
 					AHardwareBuffer_Desc desc = {0};
 					AHardwareBuffer_describe(hb, &desc);
 					blog(LOG_WARNING,
 					     "Android interop: EGL image via %s failed (0x%x client=%p) for %ux%u "
 					     "stride=%u format=%u usage=0x%llx (count=%u)",
-					     import_names[working], err, (void *)client, desc.width, desc.height,
+					     import_names[t->import_path], err, (void *)client, desc.width, desc.height,
 					     desc.stride, desc.format, (unsigned long long)desc.usage,
-					     import_fail_count);
+					     t->image_import_log.count);
 				}
 				return false;
 			}
@@ -926,11 +902,9 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 	const bool ok = gl_err == GL_NO_ERROR;
 	restore_state(&state);
 	if (!ok) {
-		static uint64_t last_bind_ns;
-		static uint32_t bind_fail_count;
-		if (should_log_throttled(&last_bind_ns, &bind_fail_count)) {
+		if (should_log_throttled(&t->image_bind_log)) {
 			blog(LOG_ERROR, "Android interop: glEGLImageTargetTexture2DOES failed (0x%x count=%u)",
-			     (unsigned int)gl_err, bind_fail_count);
+			     (unsigned int)gl_err, t->image_bind_log.count);
 		}
 	}
 	return ok;
