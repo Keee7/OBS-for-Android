@@ -383,6 +383,10 @@ elseif(OS_MACOS)
   list(APPEND public_headers util/apple/cfstring-utils.h)
 endif()
 
+if(OS_ANDROID)
+  list(APPEND public_headers obs-android.h)
+endif()
+
 if(ENABLE_HEVC)
   list(APPEND public_headers obs-hevc.h)
 endif()
