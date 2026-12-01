@@ -662,6 +662,12 @@ protected:
 				return true;
 			}
 			break;
+		case QEvent::Polish: {
+			auto *pw = qobject_cast<QWidget *>(watched);
+			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
+				clampTopLevelToScreen(pw);
+			break;
+		}
 		case QEvent::Show:
 		case QEvent::Hide:
 		case QEvent::Close:
