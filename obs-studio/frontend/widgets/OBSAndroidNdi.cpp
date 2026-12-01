@@ -24,6 +24,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -201,7 +202,8 @@ static QString ndiUserRuntimeDir()
 	const char *root = std::getenv("OBS_ROOT_PATH");
 	if (root && root[0])
 		return QString::fromUtf8(root) + QStringLiteral("/ndi");
-	return QStringLiteral("/data/user/0/com.obsproject.studio/files/obsroot/ndi");
+	const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+	return appData.isEmpty() ? QString() : (appData + QStringLiteral("/obsroot/ndi"));
 }
 
 static bool ndiIsSupportedVersion(const char *version)
@@ -324,10 +326,10 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 	layout->addWidget(rtGroup);
 
 	const QString userDir = ndiUserRuntimeDir();
-	const QString userSo = userDir + QStringLiteral("/libndi.so");
+	const QString userSo = userDir.isEmpty() ? QString() : (userDir + QStringLiteral("/libndi.so"));
 
 	auto refreshRuntimeStatus = [rtStatus, removeBtn, userSo]() {
-		const bool hasUser = QFileInfo::exists(userSo);
+		const bool hasUser = !userSo.isEmpty() && QFileInfo::exists(userSo);
 		removeBtn->setEnabled(hasUser);
 		if (hasUser) {
 			const QString ver = probeNdiRuntimeVersion(userSo);
