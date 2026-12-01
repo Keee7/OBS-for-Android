@@ -124,6 +124,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
 * `-Action build`: Native C/C++ compilation only.
 * `-Action package`: Incremental native build, asset staging, Qt IME patching, Gradle packaging, 16 KB alignment and signing.
 * `-Action all`: Executes the entire end-to-end pipeline. Output APK is placed in `releases/`.
+* `-SkipVerify`: Optional switch for local iteration that skips Gradle `lintVitalRelease` and post-packaging `verify-android-apk.py` checks.
 
 ### Signing and Release Packaging
 
@@ -220,6 +221,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
 * `-Action build`：仅执行 C/C++ 原生模块编译；
 * `-Action package`：增量编译、资源暂存、Qt 补丁、Gradle 打包、16 KB 对齐与签名。
 * `-Action all`：一键执行完整流程。最终安装包输出至 `releases/` 目录。
+* `-SkipVerify`：可选开关，用于本地快速迭代，跳过 Gradle `lintVitalRelease` 与打包后的 `verify-android-apk.py` 校验。
 
 ### 签名与发布配置
 
