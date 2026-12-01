@@ -180,32 +180,7 @@ static void fitPopupToSafeArea(QWidget *popup, const QWidget *anchor, int paddin
 {
 	if (!popup || !popup->isVisible())
 		return;
-	const QWidget *ref = anchor ? anchor : popup;
-	const QScreen *scr = ref->screen() ? ref->screen()
-					   : (ref->window() ? ref->window()->screen() : QGuiApplication::primaryScreen());
-	if (!scr)
-		return;
-	QRect available = scr->availableGeometry();
-	const QWindow *host = nullptr;
-	if (anchor && anchor->window())
-		host = anchor->window()->windowHandle();
-	else if (popup->windowHandle() && popup->windowHandle()->transientParent())
-		host = popup->windowHandle()->transientParent();
-	else if (QWidget *active = QApplication::activeWindow())
-		host = active->windowHandle();
-	if (host) {
-		// Dialogs and menus can open near screen edges or in narrow multi-window bounds.
-		while (host->transientParent()) {
-			host = host->transientParent();
-		}
-		const QMargins safe = obsAndroidWindowSafeMargins(host, scr);
-		available = available.intersected(host->geometry().marginsRemoved(safe));
-	} else {
-		const QMargins safe = obsAndroidWindowSafeMargins(nullptr, scr);
-		available = available.marginsRemoved(safe);
-	}
-	if (paddingPx > 0)
-		available = available.marginsRemoved(QMargins(paddingPx, paddingPx, paddingPx, paddingPx));
+	const QRect available = androidAvailablePopupRect(popup, anchor, paddingPx);
 	if (available.isEmpty())
 		return;
 

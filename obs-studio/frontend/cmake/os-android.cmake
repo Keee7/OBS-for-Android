@@ -14,6 +14,7 @@ target_sources(
     utility/CrashHandler_Android.cpp
     utility/NativeEventFilter.cpp
     utility/OBSAndroidInput.cpp
+    utility/android-window-fit.cpp
     utility/platform-android.cpp
     utility/system-info-android.cpp
     widgets/OBSBasic_AndroidDocks.cpp

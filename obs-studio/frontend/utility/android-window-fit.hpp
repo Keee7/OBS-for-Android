@@ -3,88 +3,20 @@
 
 #ifdef __ANDROID__
 
-#include <QJniEnvironment>
-#include <QJniObject>
 #include <QMargins>
-#include <QPoint>
 #include <QRect>
-#include <QScreen>
 #include <QSize>
-#include <QWidget>
-#include <QWindow>
-#include <QtGlobal>
-#include <QtMath>
-#include "AndroidJniContext.hpp"
 #include "android-layout-policy.hpp"
 
-inline QMargins obsAndroidWindowSafeMargins(const QWindow *wh, const QScreen *fallbackScreen = nullptr)
-{
-	QMargins margins = wh ? wh->safeAreaMargins() : QMargins();
-	const qreal dpr = wh ? wh->devicePixelRatio()
-			     : (fallbackScreen ? fallbackScreen->devicePixelRatio() : 1.0);
-	if (dpr <= 0.0)
-		return margins;
+class QScreen;
+class QWidget;
+class QWindow;
 
-	const QJniObject activity = obsAndroidActivity();
-	if (!activity.isValid())
-		return margins;
+QMargins obsAndroidWindowSafeMargins(const QWindow *wh, const QScreen *fallbackScreen = nullptr);
+QMargins obsAndroidWindowSafeMargins(const QWidget *w);
 
-	jobject viewObj = (wh && wh->handle()) ? reinterpret_cast<jobject>(wh->winId()) : nullptr;
-	const QJniObject result = QJniObject::callStaticObjectMethod(
-		"com/obsproject/studio/ObsWindowInsetsHost", "getSafeInsetsPx",
-		"(Landroid/app/Activity;Landroid/view/View;)[I", activity.object(), viewObj);
-	if (!result.isValid())
-		return margins;
-
-	QJniEnvironment env;
-	const auto arr = result.object<jintArray>();
-	if (!arr || env->GetArrayLength(arr) < 4)
-		return margins;
-
-	jint px[4] = {0, 0, 0, 0};
-	env->GetIntArrayRegion(arr, 0, 4, px);
-	const auto toLogical = [dpr](jint val) -> int {
-		return val > 0 ? static_cast<int>(qCeil(val / dpr)) : 0;
-	};
-	margins.setLeft(qMax(margins.left(), toLogical(px[0])));
-	margins.setTop(qMax(margins.top(), toLogical(px[1])));
-	margins.setRight(qMax(margins.right(), toLogical(px[2])));
-	margins.setBottom(qMax(margins.bottom(), toLogical(px[3])));
-	return margins;
-}
-
-inline QMargins obsAndroidWindowSafeMargins(const QWidget *w)
-{
-	const QWidget *top = w ? w->window() : nullptr;
-	return obsAndroidWindowSafeMargins(top ? top->windowHandle() : nullptr,
-					   top ? top->screen() : nullptr);
-}
-
-inline QRect androidAvailableWindowRect(const QWidget *w)
-{
-	const QScreen *scr = w ? w->screen() : nullptr;
-	if (!scr)
-		return {};
-	QRect available = scr->availableGeometry();
-	// Dialogs must also fit the current app window in Android multi-window
-	// mode. QScreen alone may still describe the complete tablet display.
-	const QWidget *parent = w->parentWidget();
-	const QWidget *host = parent ? parent->window() : nullptr;
-	if (host) {
-		const QRect hostRect(host->mapToGlobal(QPoint()), host->size());
-		const QRect intersection = available.intersected(hostRect);
-		if (!intersection.isEmpty())
-			available = intersection;
-	}
-	const QMargins safe = host ? obsAndroidWindowSafeMargins(host)
-				   : obsAndroidWindowSafeMargins(nullptr, scr);
-	if (!safe.isNull()) {
-		const QRect safeRect = available.marginsRemoved(safe);
-		if (!safeRect.isEmpty())
-			available = safeRect;
-	}
-	return available;
-}
+QRect androidAvailableWindowRect(const QWidget *w);
+QRect androidAvailablePopupRect(const QWidget *popup, const QWidget *anchor = nullptr, int paddingPx = 0);
 
 /* 把一个顶层窗口缩进屏幕可用区并居中。
  *
@@ -109,79 +41,13 @@ struct AndroidFitResult {
 	QSize actual; /* 实际尺寸：被最小尺寸挡住时会不等于 target */
 };
 
-inline AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
-{
-	AndroidFitResult r;
-
-	if (!w || !w->isWindow())
-		return r;
-
-	/* 弹层/工具提示/正在拖动的 dock 不参与：弹层位置由 Qt 相对锚点算，dock 由 QMainWindowLayout 管理。 */
-	const Qt::WindowFlags flags = w->windowFlags();
-	if (flags.testFlag(Qt::Popup) || flags.testFlag(Qt::ToolTip) || w->inherits("QDockWidget") ||
-	    w->inherits("QDockWidgetGroupWindow"))
-		return r;
-
-	const QScreen *scr = w->screen();
-	if (!scr)
-		return r;
-
-	const QRect avail = androidAvailableWindowRect(w);
-	if (avail.isEmpty())
-		return r;
-	const int margin = 8;
-	const QSize maxSize(OBSAndroidLayout::fitLimit(avail.width(), margin),
-			    OBSAndroidLayout::fitLimit(avail.height(), margin));
-
-	const QSize before = w->size();
-	r.avail = avail;
-	r.before = before;
-
-	/* 满屏窗口（投影仪 / Multiview）不要压：它们本来就该铺满，压到 avail-16
-	 * 再居中的话四周会留一圈黑边。判据必须是"相等"而不是"不小于" —— 后者会把
-	 * 981x512 的设置对话框也当成满屏窗，导致它完全不被压。 */
-	if (w->isFullScreen() || before == scr->geometry().size())
-		return r;
-
-	QSize target = before;
-	if (target.width() > maxSize.width())
-		target.setWidth(maxSize.width());
-	if (target.height() > maxSize.height())
-		target.setHeight(maxSize.height());
-
-	if (target == before)
-		return r; /* 本来就装得下，不动 */
-
-	w->resize(target);
-	const QSize after = w->size();
-
-	/* 装不下时别居中：居中会算出负的 y，标题栏跑出屏外、底部依旧点不到。
-	 * 贴左上角至少标题栏和上半部分是可用的。 */
-	if (after.width() > avail.width() || after.height() > avail.height())
-		w->move(avail.topLeft());
-	else
-		w->move(avail.center() - QPoint(after.width() / 2, after.height() / 2));
-
-	r.resized = true;
-	r.target = target;
-	r.actual = after;
-	return r;
-}
+AndroidFitResult androidFitTopLevelToScreen(QWidget *w);
 
 /* 紧凑窗口的内嵌预览按可用高取 1/5，夹在 [60, 120]；宽大窗口保留 150。
  *
  * 不能写死 80 —— 那是按 393 高的手机挑的：在 800 高的平板上只占 10%，
  * 白白浪费；在 288 高的矮屏上又占 28%，属性区就没地方了。
  * 拿不到屏幕信息时退回 80（原来的经验值）。 */
-inline int androidPreviewMinHeight(const QWidget *w)
-{
-	const QRect available = androidAvailableWindowRect(w);
-	const int availH = available.height();
-	if (availH <= 0)
-		return 80;
-	if (!OBSAndroidLayout::compact(available.width(), availH))
-		return 150;
-	return qBound(60, availH / 5, 120);
-}
+int androidPreviewMinHeight(const QWidget *w);
 
 #endif
