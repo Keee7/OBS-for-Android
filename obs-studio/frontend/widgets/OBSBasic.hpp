@@ -514,6 +514,7 @@ private:
 	void InitAndroidResponsiveLayout();
 	void RestoreAndroidInitialDockLayout();
 	void UpdateAndroidSafeAreaMargins();
+	void ScheduleAndroidWindowRefresh();
 	void ConnectAndroidWindowSignals();
 	void ConnectAndroidScreenSignals(QScreen *scr);
 	void SetAndroidPhoneDockLayout(bool phone);
@@ -528,6 +529,7 @@ private:
 	bool androidRestoringDockLayout = false;
 	bool androidRestoredDockState = false;
 	bool androidRestoredPhoneDockState = false;
+	bool androidWindowRefreshPending = false;
 	QSize androidDockViewport;
 	QMargins androidDockMargins;
 	QPointer<QWindow> androidObservedWindow;
