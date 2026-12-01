@@ -58,13 +58,21 @@ static inline bool upload_texture_cube(struct gs_texture_cube *tex, const uint8_
 gs_texture_t *device_cubetexture_create(gs_device_t *device, uint32_t size, enum gs_color_format color_format,
 					uint32_t levels, const uint8_t **data, uint32_t flags)
 {
+	const GLenum internal_format = convert_gs_internal_format(color_format);
+#ifdef __ANDROID__
+	if (internal_format == GL_NONE) {
+		blog(LOG_ERROR, "device_cubetexture_create: unsupported GLES format %d", color_format);
+		return NULL;
+	}
+#endif
+
 	struct gs_texture_cube *tex = bzalloc(sizeof(struct gs_texture_cube));
 	tex->base.device = device;
 	tex->base.type = GS_TEXTURE_CUBE;
 	tex->base.format = color_format;
 	tex->base.levels = levels;
 	tex->base.gl_format = convert_gs_upload_format(color_format);
-	tex->base.gl_internal_format = convert_gs_internal_format(color_format);
+	tex->base.gl_internal_format = internal_format;
 	tex->base.gl_target = GL_TEXTURE_CUBE_MAP;
 	tex->base.is_render_target = (flags & GS_RENDER_TARGET) != 0;
 	tex->base.gen_mipmaps = (flags & GS_BUILD_MIPMAPS) != 0;

@@ -58,6 +58,14 @@ static bool create_pixel_pack_buffer(struct gs_stage_surface *surf)
 gs_stagesurf_t *device_stagesurface_create(gs_device_t *device, uint32_t width, uint32_t height,
 					   enum gs_color_format color_format)
 {
+	const GLenum internal_format = convert_gs_internal_format(color_format);
+#ifdef __ANDROID__
+	if (internal_format == GL_NONE) {
+		blog(LOG_ERROR, "device_stagesurface_create: unsupported GLES format %d", color_format);
+		return NULL;
+	}
+#endif
+
 	struct gs_stage_surface *surf;
 	surf = bzalloc(sizeof(struct gs_stage_surface));
 	surf->device = device;
@@ -67,7 +75,7 @@ gs_stagesurf_t *device_stagesurface_create(gs_device_t *device, uint32_t width, 
 	/* 只给 glReadPixels 用（见本文件 device_stage_texture），所以这里刻意与上传侧不对称：
 	 * 上传走 convert_gs_upload_format，回读保持 GL_BGRA_EXT 且不需要换序。理由见 gl-subsystem.h。 */
 	surf->gl_format = convert_gs_format(color_format);
-	surf->gl_internal_format = convert_gs_internal_format(color_format);
+	surf->gl_internal_format = internal_format;
 	surf->gl_type = get_gl_format_type(color_format);
 	surf->bytes_per_pixel = gs_get_format_bpp(color_format) / 8;
 #ifdef __ANDROID__
