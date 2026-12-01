@@ -61,7 +61,7 @@ public final class ObsBrowserHost {
     private static final String TAG = "OBS-browser";
     private static final String LOCAL_VIRTUAL_HOST = "obs-local.invalid";
     private static final int AUDIO_PACKET_FRAMES = 1024;
-    private static final int AUDIO_RATE = 48000;
+    private static final int PREFERRED_AUDIO_RATE = 48000;
     private static final int AUDIO_CHANNELS = 2;
     private static final String AUDIO_HOOK_JS =
             "(function(){" +
@@ -76,7 +76,7 @@ public final class ObsBrowserHost {
             "function getMixer(){" +
             "if(mixer)return mixer;" +
             "var ctx;" +
-            "try{ctx=new AC({sampleRate:" + AUDIO_RATE + "});}catch(e){ctx=new AC();}" +
+            "try{ctx=new AC({sampleRate:" + PREFERRED_AUDIO_RATE + "});}catch(e){ctx=new AC();}" +
             "var proc=ctx.createScriptProcessor(" + AUDIO_PACKET_FRAMES + ",2,2);" +
             "var silentTail=0;" +
             "proc.onaudioprocess=function(ev){" +
@@ -106,7 +106,7 @@ public final class ObsBrowserHost {
             "bin+=String.fromCharCode.apply(null,bytes.subarray(k,Math.min(k+1024,bytes.length)));" +
             "}" +
             "try{if(window.__obsAudio&&window.__obsAudio.pushPcm){" +
-            "window.__obsAudio.pushPcm(btoa(bin),Math.round(ctx.sampleRate)||" + AUDIO_RATE + ",2);" +
+            "window.__obsAudio.pushPcm(btoa(bin),Math.round(ctx.sampleRate),2);" +
             "}}catch(e){}" +
             "};" +
             "origConnect.call(proc,ctx.destination);" +
@@ -191,7 +191,7 @@ public final class ObsBrowserHost {
     private final Context context;
     private final Object audioLock = new Object();
     private short[] audioRing;
-    private int audioHead, audioTail, audioFilled;
+    private int audioHead, audioTail, audioFilled, audioSampleRate;
     private final boolean audioReroute;
 
     private final class AudioBridge {
@@ -235,34 +235,15 @@ public final class ObsBrowserHost {
             synchronized (audioLock) {
                 if (closed)
                     return;
-                if (audioRing == null)
-                    audioRing = new short[(AUDIO_RATE / 2) * AUDIO_CHANNELS];
-                if (sampleRate == AUDIO_RATE) {
-                    for (int f = 0; f < frames; f++) {
-                        short left = readPcmSample(bytes, f, 0, channels);
-                        short right = channels == 1 ? left : readPcmSample(bytes, f, 1, channels);
-                        pushFrameLocked(left, right);
-                    }
-                    return;
+                if (audioRing == null || audioSampleRate != sampleRate) {
+                    // Each drain reports one rate. Drop queued frames from the previous format.
+                    audioRing = new short[(sampleRate / 2) * AUDIO_CHANNELS];
+                    audioHead = audioTail = audioFilled = 0;
+                    audioSampleRate = sampleRate;
                 }
-                final int outFrames = Math.max(1, (int) Math.round((double) frames * AUDIO_RATE / sampleRate));
-                final double step = (double) frames / outFrames;
-                for (int o = 0; o < outFrames; o++) {
-                    double pos = Math.max(0.0, (o + 0.5) * step - 0.5);
-                    int i0 = Math.min((int) Math.floor(pos), frames - 1);
-                    int i1 = Math.min(i0 + 1, frames - 1);
-                    double t = pos - i0;
-                    short l0 = readPcmSample(bytes, i0, 0, channels);
-                    short l1 = readPcmSample(bytes, i1, 0, channels);
-                    short left = (short) Math.round(l0 + (l1 - l0) * t);
-                    short right;
-                    if (channels == 1) {
-                        right = left;
-                    } else {
-                        short r0 = readPcmSample(bytes, i0, 1, channels);
-                        short r1 = readPcmSample(bytes, i1, 1, channels);
-                        right = (short) Math.round(r0 + (r1 - r0) * t);
-                    }
+                for (int f = 0; f < frames; f++) {
+                    short left = readPcmSample(bytes, f, 0, channels);
+                    short right = channels == 1 ? left : readPcmSample(bytes, f, 1, channels);
                     pushFrameLocked(left, right);
                 }
             }
@@ -867,7 +848,7 @@ public final class ObsBrowserHost {
             audioTail = (audioTail + total) % audioRing.length;
             audioFilled -= total;
             if (outFormat != null && outFormat.length >= 2) {
-                outFormat[0] = AUDIO_RATE;
+                outFormat[0] = audioSampleRate;
                 outFormat[1] = AUDIO_CHANNELS;
             }
             return frames;
