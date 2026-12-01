@@ -1573,19 +1573,8 @@ void OBSBasic::OBSInit()
 		ResizeAndroidDocks();
 		setUpdatesEnabled(true);
 		update();
-		QTimer::singleShot(150, this, [this] {
-			UpdateAndroidSafeAreaMargins();
-			ResizeAndroidDocks();
-			if (isVisible())
-				update();
-		});
-		QTimer::singleShot(450, this, [this] {
-			if (isVisible()) {
-				UpdateAndroidSafeAreaMargins();
-				ResizeAndroidDocks();
-				update();
-			}
-		});
+		if (androidLayoutResizeTimer)
+			androidLayoutResizeTimer->start();
 		QTimer::singleShot(0, this, [this] {
 			const QRect available = screen()->availableGeometry();
 			blog(LOG_INFO, "Android main window: size=%dx%d available=%dx%d+%d+%d state=%d max=%dx%d dpr=%.2f",
