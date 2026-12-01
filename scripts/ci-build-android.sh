@@ -93,6 +93,9 @@ SDK="$(resolve_sdk || true)"
 NDK="$(resolve_ndk || true)"
 BUILD_DIR="$ROOT/build-fe-$ABI-ci"
 PREFIX="$ROOT/deps-android/prebuilt/$ABI"
+LIBDATACHANNEL_REF=v0.24.2
+LIBDATACHANNEL_COMMIT=4e4f4892dccb2a57fe3a490d0c9d958de4244e74
+LIBDATACHANNEL_SOURCE="$DL_ROOT/libdatachannel-$LIBDATACHANNEL_COMMIT"
 
 export ANDROID_SDK_ROOT="$SDK"
 export ANDROID_HOME="$SDK"
@@ -244,6 +247,7 @@ check_gradle() {
 verify_deps_complete() {
     [ -f "$PREFIX/.deps-complete" ] &&
     [ -f "$PREFIX/lib/libavcodec.a" ] &&
+    [ -f "$PREFIX/lib/cmake/OpenSSL/OpenSSLConfig.cmake" ] &&
     [ -f "$PREFIX/lib/libusb-1.0.a" ] &&
     [ -f "$PREFIX/lib/libturbojpeg.a" ] &&
     [ -f "$PREFIX/share/cmake/nlohmann_json/nlohmann_jsonConfig.cmake" ]
@@ -259,6 +263,19 @@ build_deps() {
     log "交叉编译依赖（含 FFmpeg/x264，最慢的一环）"
     ( cd "$ROOT/deps-android" && NDK="$NDK" API="$API" JOBS="$JOBS" USE_CCACHE=0 bash build.sh "$ABI" )
     verify_deps_complete || { echo "FATAL: 依赖产物不完整：$PREFIX" >&2; exit 1; }
+}
+
+fetch_libdatachannel() {
+    mkdir -p "$DL_ROOT"
+    if [ ! -e "$LIBDATACHANNEL_SOURCE/.git" ]; then
+        git clone --depth 1 --branch "$LIBDATACHANNEL_REF" \
+            https://github.com/paullouisageneau/libdatachannel.git "$LIBDATACHANNEL_SOURCE"
+    fi
+    if [ "$(git -C "$LIBDATACHANNEL_SOURCE" rev-parse HEAD)" != "$LIBDATACHANNEL_COMMIT" ]; then
+        echo "FATAL: libdatachannel checkout does not match $LIBDATACHANNEL_COMMIT" >&2
+        return 1
+    fi
+    git -C "$LIBDATACHANNEL_SOURCE" submodule update --init --recursive --depth 1
 }
 
 # ---------------------------------------------------------------- OBS
@@ -290,6 +307,9 @@ configure_obs() {
         -DENABLE_FRONTEND=ON \
         -DENABLE_SCRIPTING=OFF \
         -DENABLE_HEVC=ON \
+        -DENABLE_WEBRTC=ON \
+        -DOBS_ANDROID_LIBDATACHANNEL_SOURCE="$LIBDATACHANNEL_SOURCE" \
+        -DOpenSSL_DIR="$PREFIX/lib/cmake/OpenSSL" \
         -DANDROID_SDK_ROOT="$SDK" \
         -DOBS_ANDROID_COMPILE_SDK_VERSION="${PLATFORM#android-}" \
         -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" \
@@ -324,6 +344,8 @@ package_apk() {
         --clean-intermediates \
         --gradle-parallel \
         --verify-unsigned \
+        --require-whip \
+        --require-nondebuggable \
         --unsigned-apk-out "$BUILD_DIR/.unsigned-apk-path"
     local apk
     apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
@@ -393,6 +415,7 @@ check_gradle
 "$GRADLE_BIN" --version | awk '/^Gradle /{print $0; exit}'
 
 build_deps
+fetch_libdatachannel
 
 configure_obs
 [ "$STEP" = "configure" ] && { log "只配置，完成"; exit 0; }

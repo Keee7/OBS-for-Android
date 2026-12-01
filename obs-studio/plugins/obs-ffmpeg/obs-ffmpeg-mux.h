@@ -11,9 +11,18 @@
 
 typedef DARRAY(struct encoder_packet) mux_packets_t;
 
+#ifdef __ANDROID__
+struct android_inproc_mux;
+#endif
+
 struct ffmpeg_muxer {
 	obs_output_t *output;
 	os_process_pipe_t *pipe;
+#ifdef __ANDROID__
+	struct android_inproc_mux *inproc_mux;
+	pthread_mutex_t inproc_mux_mutex;
+	bool inproc_mux_mutex_init;
+#endif
 	int64_t stop_ts;
 	uint64_t total_bytes;
 	bool sent_headers;
@@ -63,6 +72,10 @@ struct ffmpeg_muxer {
 	int dropped_frames;
 	int min_priority;
 	int64_t last_dts_usec;
+#ifdef __ANDROID__
+	bool hls_draining;
+	int hls_stop_code;
+#endif
 
 	bool is_network;
 	bool split_file;
@@ -72,6 +85,10 @@ struct ffmpeg_muxer {
 bool stopping(struct ffmpeg_muxer *stream);
 bool active(struct ffmpeg_muxer *stream);
 void start_pipe(struct ffmpeg_muxer *stream, const char *path);
+#ifdef __ANDROID__
+bool start_inproc_mux(struct ffmpeg_muxer *stream, obs_data_t *settings, const char *path,
+		      bool owns_document);
+#endif
 bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet);
 bool send_headers(struct ffmpeg_muxer *stream);
 int deactivate(struct ffmpeg_muxer *stream, int code);

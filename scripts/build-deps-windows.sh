@@ -62,6 +62,7 @@ patch_files=(
   "$patch_dir/ffmpeg-8.0.3-mediacodec-android.patch"
   "$patch_dir/ffmpeg-8.0.3-android-tls.patch"
   "$patch_dir/ffmpeg-8.0.3-srt-rendezvous.patch"
+  "$patch_dir/ffmpeg-8.0.3-android-hls-upload.patch"
 )
 patch_digest=$(cat "${patch_files[@]}" | sha256sum)
 ffmpeg_work="$WORK_ROOT/src/ffmpeg-8.0.3-${patch_digest%% *}"

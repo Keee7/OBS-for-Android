@@ -54,11 +54,6 @@ extern volatile bool replaybuf_active;
 
 void OBSBasic::AutoRemux(QString input, bool no_show)
 {
-#ifdef __ANDROID__
-	// These recordings are already muxed directly into the destination document.
-	if (input.startsWith(QStringLiteral("content://")))
-		return;
-#endif
 	auto config = Config();
 
 	bool autoRemux = config_get_bool(config, "Video", "AutoRemux");
@@ -90,6 +85,32 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 		return;
 	}
 
+	const char *format = config_get_string(config, isSimpleMode ? "SimpleOutput" : "AdvOut", "RecFormat2");
+
+#ifdef __ANDROID__
+	if (input.startsWith(QStringLiteral("content://"))) {
+		if (strcmp(format, "mp4") != 0 && strcmp(format, "mkv") != 0)
+			return;
+		const QString directory = QString::fromUtf8(GetCurrentOutputPath());
+		if (!obsAndroidStorageManaged(directory))
+			return;
+		const obs_encoder_t *encoder = obs_output_get_video_encoder(outputHandler->fileOutput);
+		const char *codec = obs_encoder_get_codec(encoder);
+		const QString extension = codec && strcmp(codec, "prores") == 0 ? QStringLiteral(".mov")
+									 : QStringLiteral(".mp4");
+		const QString name = QFileInfo(input).completeBaseName();
+		if (name.isEmpty())
+			return;
+		OBSRemux *remux = new OBSRemux(nullptr, this, true);
+		if (!no_show)
+			remux->show();
+		remux->AutoRemux(input, directory, name + extension);
+		return;
+	}
+	if (strcmp(format, "hls") == 0)
+		return;
+#endif
+
 	QFileInfo fi(input);
 	QString suffix = fi.suffix();
 
@@ -105,7 +126,6 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 
 	const obs_encoder_t *videoEncoder = obs_output_get_video_encoder(outputHandler->fileOutput);
 	const char *vCodecName = obs_encoder_get_codec(videoEncoder);
-	const char *format = config_get_string(config, isSimpleMode ? "SimpleOutput" : "AdvOut", "RecFormat2");
 
 	/* Retain original container for fMP4/fMOV */
 	if (strncmp(format, "fragmented", 10) == 0) {
@@ -145,16 +165,19 @@ void OBSBasic::StartRecording()
 #ifdef __ANDROID__
 	if (obsAndroidStorageManaged(QString::fromUtf8(GetCurrentOutputPath()))) {
 		const bool advanced = strcmp(config_get_string(Config(), "Output", "Mode"), "Advanced") == 0;
-		const char *section = advanced ? "AdvOut" : "SimpleOutput";
-		const char *format = config_get_string(Config(), section, "RecFormat2");
-		const bool nativeMuxer = strcmp(format, "hybrid_mp4") == 0 || strcmp(format, "hybrid_mov") == 0;
-		const bool custom = advanced ? strcmp(config_get_string(Config(), "AdvOut", "RecType"), "FFmpeg") == 0
-					     : strcmp(config_get_string(Config(), "SimpleOutput", "RecQuality"), "Lossless") == 0;
-		if (!nativeMuxer || custom) {
-			OBSMessageBox::warning(this, QTStr("Output.StartRecordingFailed"),
-				QStringLiteral("共享文件夹录像请选择混合 MP4 或混合 MOV。"
-					       "此测试版尚不支持将 FFmpeg 自定义输出直接写入 Android 文档目录。"));
-			return;
+		const bool customFFmpeg = advanced && strcmp(config_get_string(Config(), "AdvOut", "RecType"), "FFmpeg") == 0;
+		if (!customFFmpeg) {
+			const char *section = advanced ? "AdvOut" : "SimpleOutput";
+			const char *format = config_get_string(Config(), section, "RecFormat2");
+			const bool supportedFormat = obsAndroidRecFormatSupported(format);
+			const bool lossless = !advanced &&
+					      strcmp(config_get_string(Config(), "SimpleOutput", "RecQuality"), "Lossless") == 0;
+			if (!supportedFormat || lossless) {
+				OBSMessageBox::warning(this, QTStr("Output.StartRecordingFailed"),
+					QStringLiteral("当前录像格式不支持写入 Android 共享目录。"
+						       "请选择常规单文件录像格式（如混合 MP4/MOV、MKV、MP4、MOV、FLV 或 TS）。"));
+				return;
+			}
 		}
 	}
 #endif
@@ -163,6 +186,9 @@ void OBSBasic::StartRecording()
 
 	SaveProject();
 
+#ifdef __ANDROID__
+	++outputHandler->recordingSession;
+#endif
 	if (outputHandler->StartRecording()) {
 #ifdef __ANDROID__
 		NotifyAndroidSoftwareEncoderFallback(false, true);
@@ -192,6 +218,35 @@ void OBSBasic::StopRecording()
 
 	OnDeactivate();
 }
+
+#ifdef __ANDROID__
+void OBSBasic::RecordingStartWithPath(uint64_t handlerId, uint64_t session, QString resolvedPath)
+{
+	if (!outputHandler || outputHandler->handlerId != handlerId || outputHandler->recordingSession != session)
+		return;
+	if (outputHandler->lastRecordingPath.empty() && !resolvedPath.isEmpty())
+		outputHandler->lastRecordingPath = resolvedPath.toStdString();
+	RecordingStart();
+}
+
+void OBSBasic::RecordingStopForSession(uint64_t handlerId, uint64_t session, int code, QString lastError)
+{
+	if (outputHandler && outputHandler->handlerId == handlerId && outputHandler->recordingSession == session)
+		RecordingStop(code, lastError);
+}
+
+void OBSBasic::RecordingFileChangedForSession(uint64_t handlerId, uint64_t session, QString lastFile, QString nextFile)
+{
+	if (!outputHandler || outputHandler->handlerId != handlerId || outputHandler->recordingSession != session ||
+	    nextFile.isEmpty())
+		return;
+	if (lastFile.isEmpty())
+		lastFile = QString::fromStdString(outputHandler->lastRecordingPath);
+	outputHandler->lastRecordingPath = nextFile.toStdString();
+	if (!lastFile.isEmpty())
+		RecordingFileChanged(lastFile);
+}
+#endif
 
 void OBSBasic::RecordingStart()
 {
@@ -283,7 +338,8 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 		diskFullTimer->stop();
 	}
 
-	AutoRemux(outputHandler->lastRecordingPath.c_str());
+	if (code == OBS_OUTPUT_SUCCESS)
+		AutoRemux(outputHandler->lastRecordingPath.c_str());
 
 	OnDeactivate();
 }

@@ -916,10 +916,10 @@ bool OBSBasic::InitBasicConfigDefaults()
 	 * ⇒ 在 profile 刚落地成内存配置的这一步纠正（`SetCurrentProfile` 末尾原有的 `SaveSafe("tmp")` 负责写盘）。 */
 	auto clampContainer = [this](const char *section) {
 		const char *cur = config_get_string(activeConfiguration, section, "RecFormat2");
-		if (strcmp(cur, "hybrid_mp4") == 0 || strcmp(cur, "hybrid_mov") == 0) {
+		if (obsAndroidRecFormatSupported(cur) || (strcmp(section, "AdvOut") == 0 && strcmp(cur, "hls") == 0)) {
 			return;
 		}
-		blog(LOG_WARNING, "Android 配置修正：[%s] RecFormat2='%s' 在 Android 上不可用（未包含 ffmpeg_muxer），已重置为 '%s'",
+		blog(LOG_WARNING, "Android 配置修正：[%s] RecFormat2='%s' 在 Android 上暂不可用，已重置为 '%s'",
 		     section, cur, DEFAULT_CONTAINER);
 		config_set_string(activeConfiguration, section, "RecFormat2", DEFAULT_CONTAINER);
 	};
@@ -931,18 +931,6 @@ bool OBSBasic::InitBasicConfigDefaults()
 		blog(LOG_WARNING, "Android 配置修正：SimpleOutput RecQuality='Lossless' 在 Android 上不可用"
 				  "（该档位强制输出 avi），已重置为 'Stream'");
 		config_set_string(activeConfiguration, "SimpleOutput", "RecQuality", "Stream");
-	}
-
-	/* P-12：另一条独立入口 —— 高级输出的「录制 → 类型」选「自定义输出 (FFmpeg)」时，`AdvOut/RecType`
-	 * 一旦落成 "FFmpeg"，`AdvancedOutput::CreateStreaming` 之外的整条录制管线（`AdvancedOutput.cpp:62`、
-	 * `OBSBasic_Recording.cpp:37/386`）都会改走 `ffmpeg_muxer`，绕开上面那两张裁过的容器表。设置页里
-	 * 这一档已经从下拉收掉（`OBSBasicSettings.cpp` 构造函数的 `#ifdef`），但下拉只挡得住在这台机器上点的人，
-	 * 挡不住从桌面拷来的 profile ⇒ 与 `clampContainer` 同一层纠正。 */
-	const char *recType = config_get_string(activeConfiguration, "AdvOut", "RecType");
-	if (strcmp(recType, "Standard") != 0) {
-		blog(LOG_WARNING, "Android 配置修正：AdvOut RecType='%s' 在 Android 上不可用（未包含 ffmpeg_muxer），已重置为 'Standard'",
-		     recType);
-		config_set_string(activeConfiguration, "AdvOut", "RecType", "Standard");
 	}
 
 	const QString legacyPrivateVideoPath =

@@ -173,7 +173,12 @@ void RemuxEntryPathItemDelegate::handleBrowse(QWidget *container)
 
 	bool isSet = false;
 	if (isOutput) {
+#ifdef __ANDROID__
+		/* Document provider URIs do not expose an extension to libavformat. */
+		QString newPath = SaveFile(container, QTStr("Remux.SelectTarget"), currentPath, "(*.mp4)");
+#else
 		QString newPath = SaveFile(container, QTStr("Remux.SelectTarget"), currentPath, ExtensionPattern);
+#endif
 
 		if (!newPath.isEmpty()) {
 			container->setProperty(PATH_LIST_PROP, QStringList() << newPath);

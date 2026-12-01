@@ -127,6 +127,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
 
 ### Signing and Release Packaging
 
+The Android APK CI builds and verifies WHIP by default. To enable WHIP in a manual Android CMake build, check out libdatachannel v0.24.2 with its submodules and set `OBS_ANDROID_LIBDATACHANNEL_SOURCE` to that checkout when configuring the Android build. Set `OPENSSL_ROOT_DIR` to the Android OpenSSL 3 static installation, with DTLS and SRTP enabled. The plugin links the WebRTC libraries statically and is included in the APK by the Android plugin staging step. Clear the CMake cache entry to build without WHIP.
+
 The Windows script accepts `-DebugSigning` for local testing with the repository’s public development key. The WSL script uses that key when signing is needed. PR artifacts also use the public development key.
 
 For release signing:

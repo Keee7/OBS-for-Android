@@ -23,6 +23,7 @@
 #endif
 #ifdef __ANDROID__
 #include "../obs-outputs/mp4-mux.h"
+#include "android-inproc-mux.h"
 #include <obs-android.h>
 #endif
 
@@ -82,6 +83,21 @@ static void ffmpeg_mux_destroy(void *data)
 	deque_free(&stream->packets);
 
 	os_process_pipe_destroy(stream->pipe);
+#ifdef __ANDROID__
+	if (stream->inproc_mux_mutex_init) {
+		pthread_mutex_lock(&stream->inproc_mux_mutex);
+		struct android_inproc_mux *mux = stream->inproc_mux;
+		stream->inproc_mux = NULL;
+		pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		if (mux)
+			android_inproc_mux_destroy(mux, NULL, 0, NULL);
+		pthread_mutex_destroy(&stream->inproc_mux_mutex);
+		stream->inproc_mux_mutex_init = false;
+	} else if (stream->inproc_mux) {
+		android_inproc_mux_destroy(stream->inproc_mux, NULL, 0, NULL);
+		stream->inproc_mux = NULL;
+	}
+#endif
 	dstr_free(&stream->path);
 	dstr_free(&stream->printable_path);
 	dstr_free(&stream->stream_key);
@@ -104,6 +120,10 @@ static void *ffmpeg_mux_create(obs_data_t *settings, obs_output_t *output)
 {
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
 	stream->output = output;
+#ifdef __ANDROID__
+	pthread_mutex_init(&stream->inproc_mux_mutex, NULL);
+	stream->inproc_mux_mutex_init = true;
+#endif
 
 	if (obs_output_get_flags(output) & OBS_OUTPUT_SERVICE)
 		stream->is_network = true;
@@ -319,6 +339,175 @@ void start_pipe(struct ffmpeg_muxer *stream, const char *path)
 	os_process_args_destroy(args);
 }
 
+#ifdef __ANDROID__
+static bool generate_android_split_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool overwrite,
+					    bool *owns_doc);
+
+static void fill_inproc_video_params(struct ffmpeg_muxer *stream, struct android_inproc_video_params *vp,
+				     obs_encoder_t *vencoder)
+{
+	obs_data_t *settings = obs_encoder_get_settings(vencoder);
+	int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	video_t *video = obs_get_video();
+	const struct video_output_info *info = video_output_get_info(video);
+
+	int codec_tag = (int)obs_data_get_int(settings, "codec_type");
+#if __BYTE_ORDER == __LITTLE_ENDIAN
+	codec_tag = ((codec_tag >> 24) & 0x000000FF) | ((codec_tag << 8) & 0x00FF0000) |
+		    ((codec_tag >> 8) & 0x0000FF00) | ((codec_tag << 24) & 0xFF000000);
+#endif
+	obs_data_release(settings);
+
+	enum AVColorPrimaries pri = AVCOL_PRI_UNSPECIFIED;
+	enum AVColorTransferCharacteristic trc = AVCOL_TRC_UNSPECIFIED;
+	enum AVColorSpace spc = AVCOL_SPC_UNSPECIFIED;
+	switch (info->colorspace) {
+	case VIDEO_CS_601:
+		pri = AVCOL_PRI_SMPTE170M;
+		trc = AVCOL_TRC_SMPTE170M;
+		spc = AVCOL_SPC_SMPTE170M;
+		break;
+	case VIDEO_CS_DEFAULT:
+	case VIDEO_CS_709:
+		pri = AVCOL_PRI_BT709;
+		trc = AVCOL_TRC_BT709;
+		spc = AVCOL_SPC_BT709;
+		break;
+	case VIDEO_CS_SRGB:
+		pri = AVCOL_PRI_BT709;
+		trc = AVCOL_TRC_IEC61966_2_1;
+		spc = AVCOL_SPC_BT709;
+		break;
+	case VIDEO_CS_2100_PQ:
+		pri = AVCOL_PRI_BT2020;
+		trc = AVCOL_TRC_SMPTE2084;
+		spc = AVCOL_SPC_BT2020_NCL;
+		break;
+	case VIDEO_CS_2100_HLG:
+		pri = AVCOL_PRI_BT2020;
+		trc = AVCOL_TRC_ARIB_STD_B67;
+		spc = AVCOL_SPC_BT2020_NCL;
+		break;
+	}
+
+	const enum AVColorRange range = (info->range == VIDEO_RANGE_FULL) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+	const enum AVChromaLocation chroma_location =
+		determine_chroma_location(obs_to_ffmpeg_video_format(info->format), spc);
+	const int max_luminance = (trc == AVCOL_TRC_SMPTE2084) ? (int)obs_get_video_hdr_nominal_peak_level()
+							       : ((trc == AVCOL_TRC_ARIB_STD_B67) ? 1000 : 0);
+
+	vp->codec = obs_encoder_get_codec(vencoder);
+	vp->bitrate = bitrate;
+	vp->width = (int)obs_output_get_width(stream->output);
+	vp->height = (int)obs_output_get_height(stream->output);
+	vp->color_primaries = (int)pri;
+	vp->color_trc = (int)trc;
+	vp->colorspace = (int)spc;
+	vp->color_range = (int)range;
+	vp->chroma_sample_location = (int)chroma_location;
+	vp->max_luminance = max_luminance;
+	vp->fps_num = (int)info->fps_num;
+	vp->fps_den = (int)info->fps_den;
+	vp->codec_tag = codec_tag;
+}
+
+static void signal_android_file_changes(struct ffmpeg_muxer *stream, struct android_mux_file_change *changes)
+{
+	if (!changes)
+		return;
+	signal_handler_t *sh = obs_output_get_signal_handler(stream->output);
+	for (const struct android_mux_file_change *change = changes; change; change = change->next) {
+		calldata_t cd = {0};
+		calldata_set_string(&cd, "last_file", change->completed_path);
+		calldata_set_string(&cd, "next_file", change->next_path);
+		signal_handler_signal(sh, "file_changed", &cd);
+		calldata_free(&cd);
+	}
+	android_inproc_mux_free_file_changes(changes);
+}
+
+static struct android_inproc_mux *create_inproc_mux(struct ffmpeg_muxer *stream, obs_data_t *settings,
+						   const char *path, bool owns_document)
+{
+	struct android_inproc_mux_params params = {0};
+	struct dstr mux_opts = {0};
+
+	if (dstr_is_empty(&stream->muxer_settings)) {
+		if (settings)
+			dstr_copy(&mux_opts, obs_data_get_string(settings, "muxer_settings"));
+	} else {
+		dstr_copy(&mux_opts, stream->muxer_settings.array);
+	}
+	if (!dstr_is_empty(&mux_opts))
+		log_muxer_params(stream, mux_opts.array);
+
+	params.output_name = obs_output_get_name(stream->output);
+	params.path = path;
+	params.printable_path = dstr_is_empty(&stream->printable_path) ? NULL : stream->printable_path.array;
+	params.extension = stream->is_hls ? "m3u8" : (settings ? obs_data_get_string(settings, "extension") : NULL);
+	params.muxer_settings = mux_opts.array ? mux_opts.array : "";
+	params.is_network = stream->is_network || stream->is_hls;
+	params.owns_document = owns_document;
+
+	obs_encoder_t *vencoder = obs_output_get_video_encoder(stream->output);
+	if (vencoder) {
+		params.has_video = true;
+		fill_inproc_video_params(stream, &params.video, vencoder);
+	}
+
+	audio_t *audio = obs_get_audio();
+	int channels = audio ? (int)audio_output_get_channels(audio) : 2;
+	for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
+		obs_encoder_t *aencoder = obs_output_get_audio_encoder(stream->output, i);
+		if (!aencoder)
+			break;
+		obs_data_t *asettings = obs_encoder_get_settings(aencoder);
+		int abitrate = (int)obs_data_get_int(asettings, "bitrate");
+		obs_data_release(asettings);
+
+		struct android_inproc_audio_params *ap = &params.audio[params.num_audio_tracks++];
+		ap->codec = obs_encoder_get_codec(aencoder);
+		ap->name = obs_encoder_get_name(aencoder);
+		ap->bitrate = abitrate;
+		ap->sample_rate = (int)obs_encoder_get_sample_rate(aencoder);
+		ap->frame_size = (int)obs_encoder_get_frame_size(aencoder);
+		ap->initial_padding = (int)obs_encoder_get_priming_samples(aencoder);
+		ap->channels = channels;
+	}
+
+	char err[512] = {0};
+	int err_code = FFM_ERROR;
+	obs_data_t *service_settings = NULL;
+	if (stream->is_hls) {
+		obs_service_t *service = obs_output_get_service(stream->output);
+		if (service) {
+			service_settings = obs_service_get_settings(service);
+			params.tls_ca_file = obs_data_get_string(service_settings, "ca_file");
+		}
+	}
+	struct android_inproc_mux *mux = android_inproc_mux_start(&params, err, sizeof(err), &err_code);
+	obs_data_release(service_settings);
+	dstr_free(&mux_opts);
+
+	if (!mux) {
+		warn("Failed to start Android in-process muxer for '%s': %s",
+		     params.is_network ? "network output" : path, err);
+		obs_output_set_last_error(stream->output, err[0] ? err : obs_module_text("HelperProcessFailed"));
+	}
+	return mux;
+}
+
+bool start_inproc_mux(struct ffmpeg_muxer *stream, obs_data_t *settings, const char *path, bool owns_document)
+{
+	dstr_copy(&stream->path, path);
+	struct android_inproc_mux *mux = create_inproc_mux(stream, settings, path, owns_document);
+	pthread_mutex_lock(&stream->inproc_mux_mutex);
+	stream->inproc_mux = mux;
+	pthread_mutex_unlock(&stream->inproc_mux_mutex);
+	return mux != NULL;
+}
+#endif
+
 static void set_file_not_readable_error(struct ffmpeg_muxer *stream, obs_data_t *settings, const char *path)
 {
 	struct dstr error_message;
@@ -385,6 +574,15 @@ static inline void update_encoder_settings(struct ffmpeg_muxer *stream, const ch
 	}
 }
 
+static void clear_split_state(struct ffmpeg_muxer *stream)
+{
+	for (size_t i = 0; i < stream->mux_packets.num; i++)
+		obs_encoder_packet_release(&stream->mux_packets.array[i]);
+	da_free(stream->mux_packets);
+	stream->split_file_ready = false;
+	os_atomic_set_bool(&stream->manual_split, false);
+}
+
 static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_data_t *settings)
 {
 	const char *path = obs_data_get_string(settings, "path");
@@ -414,7 +612,38 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 	}
 
 	ts_offset_clear(stream);
+	clear_split_state(stream);
 
+#ifdef __ANDROID__
+	if (!stream->is_network) {
+		struct dstr generated_path = {0};
+		bool owns_doc = false;
+		if (!path || !*path) {
+			if (!generate_android_split_filename(stream, &generated_path, stream->allow_overwrite,
+							     &owns_doc)) {
+				warn("Unable to generate initial Android output path");
+				obs_output_set_last_error(stream->output,
+							  "无法在所选文件夹创建录像。请重新选择并授权目录，确认存储空间充足。");
+				dstr_free(&generated_path);
+				return false;
+			}
+			path = generated_path.array;
+			obs_data_set_string(settings, "path", path);
+		}
+
+		bool started = start_inproc_mux(stream, settings, path, owns_doc);
+		dstr_free(&generated_path);
+		if (!started)
+			return false;
+	} else {
+		start_pipe(stream, path);
+		if (!stream->pipe) {
+			obs_output_set_last_error(stream->output, obs_module_text("HelperProcessFailed"));
+			warn("Failed to create process pipe");
+			return false;
+		}
+	}
+#else
 	if (!stream->is_network) {
 		/* ensure output path is writable to avoid generic error
 		 * message.
@@ -438,13 +667,30 @@ static inline bool ffmpeg_mux_start_internal(struct ffmpeg_muxer *stream, obs_da
 		warn("Failed to create process pipe");
 		return false;
 	}
+#endif
 
 	/* write headers and start capture */
 	os_atomic_set_bool(&stream->active, true);
 	os_atomic_set_bool(&stream->capturing, true);
 	os_atomic_set_bool(&stream->stopping, false);
 	stream->total_bytes = 0;
-	obs_output_begin_data_capture(stream->output, 0);
+	if (!obs_output_begin_data_capture(stream->output, 0)) {
+		os_atomic_set_bool(&stream->active, false);
+		os_atomic_set_bool(&stream->capturing, false);
+#ifdef __ANDROID__
+		pthread_mutex_lock(&stream->inproc_mux_mutex);
+		struct android_inproc_mux *mux = stream->inproc_mux;
+		stream->inproc_mux = NULL;
+		pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		if (mux)
+			android_inproc_mux_destroy(mux, NULL, 0, NULL);
+#endif
+		if (stream->pipe) {
+			os_process_pipe_destroy(stream->pipe);
+			stream->pipe = NULL;
+		}
+		return false;
+	}
 
 	info("Writing file '%s'...", stream->path.array);
 	return true;
@@ -467,16 +713,49 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 
 	if (stream->is_hls) {
 		if (stream->mux_thread_joinable) {
-			os_event_signal(stream->stop_event);
-			os_sem_post(stream->write_sem);
-			pthread_join(stream->mux_thread, NULL);
+			if (!pthread_equal(pthread_self(), stream->mux_thread)) {
+				os_event_signal(stream->stop_event);
+				os_sem_post(stream->write_sem);
+				pthread_join(stream->mux_thread, NULL);
+			} else {
+				pthread_detach(stream->mux_thread);
+			}
 			stream->mux_thread_joinable = false;
 		}
 	}
 
 	if (active(stream)) {
-		ret = os_process_pipe_destroy(stream->pipe);
-		stream->pipe = NULL;
+#ifdef __ANDROID__
+		struct android_inproc_mux *mux = NULL;
+		if (stream->inproc_mux_mutex_init) {
+			pthread_mutex_lock(&stream->inproc_mux_mutex);
+			mux = stream->inproc_mux;
+			stream->inproc_mux = NULL;
+			pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		} else {
+			mux = stream->inproc_mux;
+			stream->inproc_mux = NULL;
+		}
+		if (mux) {
+			char err[512] = {0};
+			struct android_mux_file_change *changes;
+			ret = android_inproc_mux_destroy(mux, err, sizeof(err), &changes);
+			signal_android_file_changes(stream, changes);
+			if (ret != FFM_SUCCESS && err[0]) {
+				warn("android-inproc-mux: %s", err);
+				obs_output_set_last_error(stream->output, err);
+			}
+			if (code == 0 && stopping(stream) && ret != FFM_SUCCESS) {
+				code = (ret == FFM_NO_SPACE) ? OBS_OUTPUT_NO_SPACE
+				       : (ret == FFM_UNSUPPORTED) ? OBS_OUTPUT_UNSUPPORTED
+				       : OBS_OUTPUT_ENCODE_ERROR;
+			}
+		} else
+#endif
+		{
+			ret = os_process_pipe_destroy(stream->pipe);
+			stream->pipe = NULL;
+		}
 
 		os_atomic_set_bool(&stream->active, false);
 		os_atomic_set_bool(&stream->sent_headers, false);
@@ -485,12 +764,7 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 		     dstr_is_empty(&stream->printable_path) ? stream->path.array : stream->printable_path.array);
 	}
 
-	if (code) {
-		obs_output_signal_stop(stream->output, code);
-	} else if (stopping(stream)) {
-		obs_output_end_data_capture(stream->output);
-	}
-
+	const bool was_stopping = stopping(stream);
 	if (stream->is_hls) {
 		pthread_mutex_lock(&stream->write_mutex);
 
@@ -501,9 +775,15 @@ int deactivate(struct ffmpeg_muxer *stream, int code)
 		}
 
 		pthread_mutex_unlock(&stream->write_mutex);
+	} else {
+		clear_split_state(stream);
 	}
 
 	os_atomic_set_bool(&stream->stopping, false);
+	if (code)
+		obs_output_signal_stop(stream->output, code);
+	else if (was_stopping)
+		obs_output_end_data_capture(stream->output);
 	return ret;
 }
 
@@ -515,6 +795,14 @@ void ffmpeg_mux_stop(void *data, uint64_t ts)
 		stream->stop_ts = (int64_t)ts / 1000LL;
 		os_atomic_set_bool(&stream->stopping, true);
 		os_atomic_set_bool(&stream->capturing, false);
+#ifdef __ANDROID__
+		if (stream->inproc_mux_mutex_init) {
+			pthread_mutex_lock(&stream->inproc_mux_mutex);
+			if (stream->inproc_mux)
+				android_inproc_mux_request_stop(stream->inproc_mux, ts == 0);
+			pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		}
+#endif
 	}
 }
 
@@ -523,6 +811,36 @@ static void signal_failure(struct ffmpeg_muxer *stream)
 	char error[1024];
 	int ret;
 	int code;
+
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		int err_code = FFM_ERROR;
+		if (android_inproc_mux_get_error(stream->inproc_mux, &err_code, error, sizeof(error)) && error[0]) {
+			warn("android-inproc-mux: %s", error);
+			obs_output_set_last_error(stream->output, error);
+		}
+		os_atomic_set_bool(&stream->stopping, false);
+		ret = deactivate(stream, 0);
+		if (ret == FFM_SUCCESS)
+			ret = err_code;
+
+		switch (ret) {
+		case FFM_NO_SPACE:
+			code = OBS_OUTPUT_NO_SPACE;
+			break;
+		case FFM_UNSUPPORTED:
+			code = OBS_OUTPUT_UNSUPPORTED;
+			break;
+		default:
+			code = stream->is_network ? OBS_OUTPUT_DISCONNECTED : OBS_OUTPUT_ENCODE_ERROR;
+			break;
+		}
+
+		os_atomic_set_bool(&stream->capturing, false);
+		obs_output_signal_stop(stream->output, code);
+		return;
+	}
+#endif
 
 	size_t len;
 
@@ -634,6 +952,22 @@ bool write_packet(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 		}
 	}
 
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		if (!android_inproc_mux_send_packet(stream->inproc_mux, &info, packet->timebase_den, packet->data)) {
+			warn("android_inproc_mux_send_packet failed");
+			if (!stream->is_hls)
+				signal_failure(stream);
+			return false;
+		}
+
+		stream->total_bytes += packet->size;
+		if (stream->split_file)
+			stream->cur_size += packet->size;
+		return true;
+	}
+#endif
+
 	ret = os_process_pipe_write(stream->pipe, (const uint8_t *)&info, sizeof(info));
 	if (ret != sizeof(info)) {
 		warn("os_process_pipe_write for info structure failed");
@@ -662,6 +996,18 @@ static bool send_audio_headers(struct ffmpeg_muxer *stream, obs_encoder_t *aenco
 
 	if (!obs_encoder_get_extra_data(aencoder, &packet.data, &packet.size))
 		return false;
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		if (!android_inproc_mux_send_header(stream->inproc_mux, FFM_PACKET_AUDIO, (uint32_t)idx,
+						    packet.data, packet.size)) {
+			warn("android_inproc_mux_send_header (audio %zu) failed", idx);
+			if (!stream->is_hls)
+				signal_failure(stream);
+			return false;
+		}
+		return true;
+	}
+#endif
 	return write_packet(stream, &packet);
 }
 
@@ -673,6 +1019,18 @@ static bool send_video_headers(struct ffmpeg_muxer *stream)
 
 	if (!obs_encoder_get_extra_data(vencoder, &packet.data, &packet.size))
 		return false;
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		if (!android_inproc_mux_send_header(stream->inproc_mux, FFM_PACKET_VIDEO, 0,
+						    packet.data, packet.size)) {
+			warn("android_inproc_mux_send_header (video) failed");
+			if (!stream->is_hls)
+				signal_failure(stream);
+			return false;
+		}
+		return true;
+	}
+#endif
 	return write_packet(stream, &packet);
 }
 
@@ -744,8 +1102,87 @@ static bool send_new_filename(struct ffmpeg_muxer *stream, const char *filename)
 	return true;
 }
 
+#ifdef __ANDROID__
+static bool generate_android_split_filename(struct ffmpeg_muxer *stream, struct dstr *dst, bool overwrite,
+					    bool *owns_doc)
+{
+	obs_data_t *settings = obs_output_get_settings(stream->output);
+	const char *dir = obs_data_get_string(settings, "directory");
+	const char *fmt = obs_data_get_string(settings, "format");
+	const char *ext = obs_data_get_string(settings, "extension");
+	bool space = obs_data_get_bool(settings, "allow_spaces");
+
+	*owns_doc = false;
+	char *filename = os_generate_formatted_filename(ext, space, fmt);
+	bool ok = filename && *filename;
+
+	if (ok && dir && *dir) {
+		char *uri = NULL;
+		ok = obs_android_create_replay_document(dir, filename, &uri);
+		if (!ok) {
+			warn("Unable to create split recording document '%s' in '%s'", filename, dir);
+			bfree(filename);
+			obs_data_release(settings);
+			return false;
+		}
+		if (uri) {
+			dstr_copy(dst, uri);
+			bfree(uri);
+			*owns_doc = true;
+			bfree(filename);
+			obs_data_release(settings);
+			return true;
+		}
+		if (strncmp(dir, "content://", 10) == 0) {
+			warn("Unable to resolve Android document directory '%s'", dir);
+			bfree(filename);
+			obs_data_release(settings);
+			return false;
+		}
+	}
+
+	if (ok) {
+		prepare_output_path(dst, dir, filename);
+		if (!overwrite)
+			find_best_filename(dst, space);
+	}
+
+	bfree(filename);
+	obs_data_release(settings);
+	return ok;
+}
+#endif
+
 static bool prepare_split_file(struct ffmpeg_muxer *stream, struct encoder_packet *packet)
 {
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		bool owns_doc = false;
+		if (!generate_android_split_filename(stream, &stream->path, stream->allow_overwrite, &owns_doc)) {
+			warn("Failed to generate next split file name");
+			signal_failure(stream);
+			return false;
+		}
+		info("Changing output file to '%s'", stream->path.array);
+
+		if (!android_inproc_mux_change_file(stream->inproc_mux, stream->path.array, owns_doc)) {
+			warn("Failed to switch to next split file");
+			signal_failure(stream);
+			return false;
+		}
+
+		/* The writer reports completed segments after trailer, close, and publication. */
+
+		if (!send_headers(stream))
+			return false;
+
+		stream->cur_size = 0;
+		stream->cur_time = packet->dts_usec;
+		ts_offset_clear(stream);
+		return true;
+	}
+#endif
+
 	generate_filename(stream, &stream->path, stream->allow_overwrite);
 	info("Changing output file to '%s'", stream->path.array);
 
@@ -789,13 +1226,29 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 	if (!active(stream))
 		return;
 
+#ifdef __ANDROID__
+	if (stream->split_file) {
+		pthread_mutex_lock(&stream->inproc_mux_mutex);
+		struct android_mux_file_change *changes = android_inproc_mux_take_file_changes(stream->inproc_mux);
+		pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		signal_android_file_changes(stream, changes);
+	}
+#endif
+
 	/* encoder failure */
 	if (!packet) {
 		deactivate(stream, OBS_OUTPUT_ENCODE_ERROR);
 		return;
 	}
 
-	if (stream->split_file && stream->mux_packets.num) {
+	if (stopping(stream)) {
+		if (packet->sys_dts_usec >= stream->stop_ts) {
+			deactivate(stream, 0);
+			return;
+		}
+	}
+
+	if (!stopping(stream) && stream->split_file && stream->mux_packets.num) {
 		int64_t pts_usec = packet_pts_usec(packet);
 		struct encoder_packet *first_pkt = stream->mux_packets.array;
 		int64_t first_pts_usec = packet_pts_usec(first_pkt);
@@ -810,7 +1263,7 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 				return;
 			stream->split_file_ready = true;
 		}
-	} else if (stream->split_file && should_split(stream, packet)) {
+	} else if (!stopping(stream) && stream->split_file && should_split(stream, packet)) {
 		if (has_audio(stream)) {
 			push_back_packet(&stream->mux_packets, packet);
 			return;
@@ -831,23 +1284,25 @@ static void ffmpeg_mux_data(void *data, struct encoder_packet *packet)
 			stream->cur_time = packet->dts_usec;
 	}
 
-	if (stopping(stream)) {
-		if (packet->sys_dts_usec >= stream->stop_ts) {
-			deactivate(stream, 0);
-			return;
-		}
-	}
-
 	if (stream->split_file && stream->split_file_ready) {
-		for (size_t i = 0; i < stream->mux_packets.num; i++) {
-			struct encoder_packet *pkt = &stream->mux_packets.array[i];
-			ts_offset_update(stream, pkt);
-			write_packet(stream, pkt);
-			obs_encoder_packet_release(pkt);
-		}
-		da_free(stream->mux_packets);
+		mux_packets_t pending = stream->mux_packets;
+		da_init(stream->mux_packets);
 		stream->split_file_ready = false;
 		os_atomic_set_bool(&stream->manual_split, false);
+
+		bool ok = true;
+		for (size_t i = 0; i < pending.num; i++) {
+			struct encoder_packet *pkt = &pending.array[i];
+			if (ok) {
+				ts_offset_update(stream, pkt);
+				if (!write_packet(stream, pkt))
+					ok = false;
+			}
+			obs_encoder_packet_release(pkt);
+		}
+		da_free(pending);
+		if (!ok)
+			return;
 	}
 
 	if (stream->split_file)
@@ -1155,6 +1610,41 @@ static void replay_save_failed(struct ffmpeg_muxer *stream)
 	calldata_free(&cd);
 }
 
+static bool write_replay_container(struct ffmpeg_muxer *stream, obs_data_t *settings, const char *path,
+				   bool owns_document)
+{
+	struct android_inproc_mux *mux = create_inproc_mux(stream, settings, path, owns_document);
+	if (!mux)
+		return false;
+
+	uint8_t *header = NULL;
+	size_t size = 0;
+	obs_encoder_t *video = obs_output_get_video_encoder(stream->output);
+	bool ok = video && obs_encoder_get_extra_data(video, &header, &size) &&
+		  android_inproc_mux_send_header(mux, FFM_PACKET_VIDEO, 0, header, size);
+	for (size_t i = 0; ok && i < MAX_AUDIO_MIXES; i++) {
+		obs_encoder_t *audio = obs_output_get_audio_encoder(stream->output, i);
+		if (!audio)
+			break;
+		ok = obs_encoder_get_extra_data(audio, &header, &size) &&
+		     android_inproc_mux_send_header(mux, FFM_PACKET_AUDIO, (uint32_t)i, header, size);
+	}
+	for (size_t i = 0; ok && i < stream->mux_packets.num; i++) {
+		const struct encoder_packet *packet = &stream->mux_packets.array[i];
+		const struct ffm_packet_info info = {
+			.pts = packet->pts,
+			.dts = packet->dts,
+			.size = (uint32_t)packet->size,
+			.index = (uint32_t)packet->track_idx,
+			.type = packet->type == OBS_ENCODER_VIDEO ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO,
+			.keyframe = packet->keyframe,
+		};
+		ok = android_inproc_mux_send_packet(mux, &info, packet->timebase_den, packet->data);
+	}
+	int result = android_inproc_mux_destroy(mux, NULL, 0, NULL);
+	return ok && result == FFM_SUCCESS;
+}
+
 static void *replay_buffer_mux_thread(void *data)
 {
 	struct ffmpeg_muxer *stream = data;
@@ -1162,8 +1652,11 @@ static void *replay_buffer_mux_thread(void *data)
 	const char *dir = obs_data_get_string(settings, "directory");
 	const char *format = obs_data_get_string(settings, "format");
 	const bool spaces = obs_data_get_bool(settings, "allow_spaces");
-	const bool mov = strcmp(obs_data_get_string(settings, "extension"), "mov") == 0;
-	char *filename = os_generate_formatted_filename(mov ? "mov" : "mp4", spaces, format);
+	const char *extension = obs_data_get_string(settings, "extension");
+	const bool mov = strcmp(extension, "mov") == 0;
+	const bool use_ffmpeg = strcmp(extension, "mkv") == 0 || strcmp(extension, "ts") == 0 ||
+				strcmp(extension, "flv") == 0;
+	char *filename = os_generate_formatted_filename(use_ffmpeg ? extension : mov ? "mov" : "mp4", spaces, format);
 	char *uri = NULL;
 	struct dstr local_path = {0};
 	const bool destination_ready = *dir && filename && obs_android_create_replay_document(dir, filename, &uri);
@@ -1171,27 +1664,29 @@ static void *replay_buffer_mux_thread(void *data)
 		prepare_output_path(&local_path, dir, filename);
 		find_best_filename(&local_path, spaces);
 	}
-	obs_data_release(settings);
 	bfree(filename);
 
 	const char *path = uri ? uri : local_path.array;
-	FILE *file = destination_ready ? os_fopen(path, uri ? "wb" : "wbx") : NULL;
 	bool ok = false;
-	if (file) {
-		ok = write_replay_file(stream, file, mov ? FLAVOR_MOV : FLAVOR_MP4);
-		if (fclose(file) != 0)
-			ok = false;
-		if (!uri && !ok)
-			os_unlink(path);
-	} else {
-		warn("Could not open replay destination");
+	if (destination_ready && use_ffmpeg) {
+		ok = write_replay_container(stream, settings, path, uri != NULL);
+	} else if (destination_ready) {
+		FILE *file = os_fopen(path, uri ? "wb" : "wbx");
+		if (file) {
+			ok = write_replay_file(stream, file, mov ? FLAVOR_MOV : FLAVOR_MP4);
+			if (fclose(file) != 0)
+				ok = false;
+			if (!uri && !ok)
+				os_unlink(path);
+		}
+		if (uri) {
+			if (ok)
+				ok = obs_android_finish_replay_document(uri, true);
+			if (!ok && !obs_android_finish_replay_document(uri, false))
+				warn("Could not remove unfinished replay document '%s'", uri);
+		}
 	}
-	if (uri) {
-		if (ok)
-			ok = obs_android_finish_replay_document(uri, true);
-		if (!ok && !obs_android_finish_replay_document(uri, false))
-			warn("Could not remove unfinished replay document '%s'", uri);
-	}
+	obs_data_release(settings);
 
 	for (size_t i = 0; i < stream->mux_packets.num; i++)
 		obs_encoder_packet_release(&stream->mux_packets.array[i]);
@@ -1304,6 +1799,12 @@ static void *replay_buffer_mux_thread(void *data)
 
 error:
 	os_process_pipe_destroy(stream->pipe);
+#ifdef __ANDROID__
+	if (stream->inproc_mux) {
+		android_inproc_mux_destroy(stream->inproc_mux, NULL, 0, NULL);
+		stream->inproc_mux = NULL;
+	}
+#endif
 	stream->pipe = NULL;
 	if (error) {
 		for (size_t i = 0; i < stream->mux_packets.num; i++)

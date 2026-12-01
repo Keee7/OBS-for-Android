@@ -37,7 +37,7 @@ def _find_obs_plugins_dir(rundir: Path) -> Path:
     raise FileNotFoundError(f"No non-empty obs-plugins directory found under: {rundir}")
 
 
-def stage_plugins(build_dir: Path, package_source: Path, ndk: Path, scripts_dir: Path) -> Path:
+def stage_plugins(build_dir: Path, package_source: Path, ndk: Path, scripts_dir: Path, require_whip: bool) -> Path:
     plug_src = _find_obs_plugins_dir(build_dir / "rundir")
     modules = sorted(p for p in plug_src.glob("*.so") if p.is_file())
     if not modules:
@@ -48,7 +48,8 @@ def stage_plugins(build_dir: Path, package_source: Path, ndk: Path, scripts_dir:
             raise RuntimeError(f"Non-plugin library leaked into obs-plugins: {mod.name}")
 
     module_names = {m.name for m in modules}
-    missing = [req for req in REQUIRED_PLUGINS if req not in module_names]
+    required_plugins = (*REQUIRED_PLUGINS, "obs-webrtc.so") if require_whip else REQUIRED_PLUGINS
+    missing = [req for req in required_plugins if req not in module_names]
     if missing:
         raise RuntimeError(f"Required built plugin(s) missing: {', '.join(missing)}")
 
@@ -145,7 +146,7 @@ def package_apk(args: argparse.Namespace) -> Path:
     if not deploy_json.is_file():
         raise FileNotFoundError(f"Deployment settings JSON missing: {deploy_json}")
 
-    stage_plugins(build_dir, args.package_source.resolve(), args.ndk.resolve(), scripts_dir)
+    stage_plugins(build_dir, args.package_source.resolve(), args.ndk.resolve(), scripts_dir, args.require_whip)
 
     if args.clean_intermediates:
         clean_android_intermediates(frontend_dir, android_build, args.abi)
@@ -226,7 +227,7 @@ def package_apk(args: argparse.Namespace) -> Path:
     _run(gradle_cmd)
 
     unsigned_apk = locate_unsigned_apk(android_build, apk_placeholder)
-    if args.verify_unsigned:
+    if args.verify_unsigned or args.require_whip or args.require_nondebuggable:
         _run([sys.executable, str(scripts_dir / "qt-android-ime" / "verify-runtime-apk.py"), str(unsigned_apk)])
         _run([sys.executable, str(scripts_dir / "android-plugin-bundle.py"), "verify", str(unsigned_apk)])
         verify_cmd = [
@@ -248,6 +249,10 @@ def package_apk(args: argparse.Namespace) -> Path:
         ]
         if args.expected_package:
             verify_cmd.extend(["--expected-package", args.expected_package])
+        if args.require_whip:
+            verify_cmd.append("--require-whip")
+        if args.require_nondebuggable:
+            verify_cmd.append("--require-nondebuggable")
         _run(verify_cmd)
 
     if args.unsigned_apk_out:
@@ -279,6 +284,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gradle-parallel", action="store_true")
     parser.add_argument("--skip-lint", action="store_true")
     parser.add_argument("--verify-unsigned", action="store_true")
+    parser.add_argument("--require-whip", action="store_true")
+    parser.add_argument("--require-nondebuggable", action="store_true")
     return parser.parse_args()
 
 

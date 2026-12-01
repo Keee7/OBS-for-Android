@@ -23,6 +23,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /** Scoped-storage recording destinations. No all-files-access permission. */
 public final class ObsStorageHost {
@@ -42,7 +43,7 @@ public final class ObsStorageHost {
         if (p.startsWith("/sdcard/")) p = p.substring(8);
         if (p.endsWith("/")) p = p.substring(0, p.length() - 1);
         if (p.contains("..") || p.contains("\\")) return null;
-        for (String folder : new String[]{Environment.DIRECTORY_DOWNLOADS, Environment.DIRECTORY_MOVIES, Environment.DIRECTORY_DCIM})
+        for (String folder : new String[]{Environment.DIRECTORY_DOWNLOADS, Environment.DIRECTORY_MOVIES, Environment.DIRECTORY_DCIM, Environment.DIRECTORY_MUSIC})
             if (p.equals(folder) || p.startsWith(folder + "/")) return p + "/";
         return null;
     }
@@ -167,10 +168,31 @@ public final class ObsStorageHost {
         try {
             if (name.isEmpty() || name.contains("/") || name.contains("\\"))
                 throw new IllegalArgumentException("Filename subdirectories are unsupported for document destinations");
-            boolean image = name.endsWith(".png");
-            String mime = image ? "image/png" : name.endsWith(".mov") ? "video/quicktime" :
-                    name.endsWith(".flv") ? "video/x-flv" :
-                    name.endsWith(".mkv") ? "video/x-matroska" : "video/mp4";
+            String lowerName = name.toLowerCase(Locale.ROOT);
+            int dot = lowerName.lastIndexOf('.');
+            String ext = dot >= 0 ? lowerName.substring(dot + 1) : "";
+            String mime;
+            switch (ext) {
+                case "png": mime = "image/png"; break;
+                case "mov": mime = "video/quicktime"; break;
+                case "flv": mime = "video/x-flv"; break;
+                case "mkv": mime = "video/x-matroska"; break;
+                case "webm": mime = "video/webm"; break;
+                case "avi": mime = "video/x-msvideo"; break;
+                case "ts": mime = "video/mp2t"; break;
+                case "m4a": mime = "audio/mp4"; break;
+                case "aac": mime = "audio/aac"; break;
+                case "wav": mime = "audio/wav"; break;
+                case "flac": mime = "audio/flac"; break;
+                case "mp3": mime = "audio/mpeg"; break;
+                case "opus": case "oga": mime = "audio/ogg"; break;
+                default:
+                    String detected = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    mime = detected != null ? detected : "application/octet-stream";
+                    break;
+            }
+            boolean image = mime.startsWith("image/");
+            boolean audio = mime.startsWith("audio/");
             Uri result;
             if (path.startsWith("content://")) {
                 Uri tree = resolveContentUri(context, path, true);
@@ -196,8 +218,12 @@ public final class ObsStorageHost {
                     collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
                 else if (image)
                     collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-                else
+                else if (audio && rel.startsWith(Environment.DIRECTORY_MUSIC + "/"))
+                    collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                else if (mime.startsWith("video/") && !rel.startsWith(Environment.DIRECTORY_MUSIC + "/"))
                     collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                else
+                    throw new IllegalArgumentException("Use Music, Download or a document directory for audio output");
                 result = context.getContentResolver().insert(collection, values);
             }
             if (result == null) throw new IllegalStateException("Provider could not create output document");

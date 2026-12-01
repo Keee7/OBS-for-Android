@@ -261,7 +261,8 @@ build_ffmpeg() {
   local patch_file
   for patch_file in "$HERE/../scripts/android-native-deps/ffmpeg-8.0.3-mediacodec-android.patch" \
     "$HERE/../scripts/android-native-deps/ffmpeg-8.0.3-android-tls.patch" \
-    "$HERE/../scripts/android-native-deps/ffmpeg-8.0.3-srt-rendezvous.patch"; do
+    "$HERE/../scripts/android-native-deps/ffmpeg-8.0.3-srt-rendezvous.patch" \
+    "$HERE/../scripts/android-native-deps/ffmpeg-8.0.3-android-hls-upload.patch"; do
     if patch -d "$s" -p1 -R --force --dry-run --silent < "$patch_file" > /dev/null 2>&1; then
       echo "Already applied: $(basename "$patch_file")"
     elif patch -d "$s" -p1 --force --dry-run --silent < "$patch_file" > /dev/null 2>&1; then
@@ -301,6 +302,24 @@ build_ffmpeg() {
       $extra || exit 1
     make -j"$JOBS" || exit 1
     make install || exit 1
+  )
+}
+
+build_openssl() {
+  local target
+  case "$ABI" in
+    arm64-v8a) target=android-arm64 ;;
+    armeabi-v7a) target=android-arm ;;
+    x86_64) target=android-x86_64 ;;
+  esac
+  (
+    export ANDROID_NDK_ROOT="$NDK"
+    export PATH="$TOOLCHAIN/bin:$PATH"
+    unset CC CXX AR AS LD RANLIB
+    perl ./Configure "$target" "-D__ANDROID_API__=$API" --prefix="$PREFIX" \
+      --libdir=lib no-shared no-tests no-apps no-module no-asm &&
+    make -j"$JOBS" build_libs &&
+    make install_dev
   )
 }
 

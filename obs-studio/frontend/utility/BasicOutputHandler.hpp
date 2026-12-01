@@ -9,6 +9,7 @@
 #include <obs.hpp>
 #include <util/dstr.hpp>
 
+#include <atomic>
 #include <functional>
 #include <future>
 
@@ -53,6 +54,10 @@ struct BasicOutputHandler {
 	std::string lastError;
 
 	std::string lastRecordingPath;
+#ifdef __ANDROID__
+	uint64_t handlerId = 0;
+	std::atomic<uint64_t> recordingSession{0};
+#endif
 
 	OBSSignal startRecording;
 	OBSSignal stopRecording;

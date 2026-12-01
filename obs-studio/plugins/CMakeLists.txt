@@ -160,6 +160,12 @@ if(OS_ANDROID)
   #                       （mkv/flv/mov/mpegts/hls…）在 Android 上仍不可选 —— 归 P-6 前端清单。
   add_subdirectory(obs-ffmpeg)
 
+  set(OBS_ANDROID_LIBDATACHANNEL_SOURCE "$ENV{OBS_ANDROID_LIBDATACHANNEL_SOURCE}" CACHE PATH
+    "Android WHIP dependency: libdatachannel checkout with its submodules")
+  if(OBS_ANDROID_LIBDATACHANNEL_SOURCE)
+    add_subdirectory(obs-webrtc)
+  endif()
+
   # 可选采集插件不进 core 清单：core 模块会被 PluginManager 跳过（不进插件管理器）、
   # 且不受用户 disabled 配置影响；而 android-* / nikon 这些是可选项，应该让用户看到并
   # 能禁用。剔出后由 PluginModuleLoader_Android.cpp 以 PLUGIN 装载 → 出现在管理器里。

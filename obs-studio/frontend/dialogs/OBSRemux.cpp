@@ -232,19 +232,17 @@ void OBSRemux::beginRemux()
 	remuxNextEntry();
 }
 
-void OBSRemux::AutoRemux(QString inFile, QString outFile)
+void OBSRemux::AutoRemux(QString inFile, QString outFile, const QString &documentName)
 {
 	if (inFile != "" && outFile != "" && autoRemux) {
 		ui->progressBar->setVisible(true);
-		emit remux(inFile, outFile);
-		autoRemuxFile = outFile;
+		autoRemuxFile = documentName.isEmpty() ? outFile : documentName;
+		emit remux(inFile, outFile, documentName);
 	}
 }
 
 void OBSRemux::remuxNextEntry()
 {
-	worker->lastProgress = 0.f;
-
 	QString inputPath, outputPath;
 	if (queueModel->beginNextEntry(inputPath, outputPath)) {
 		emit remux(inputPath, outputPath);
@@ -299,7 +297,8 @@ void OBSRemux::remuxFinished(bool success)
 		QTimer::singleShot(3000, this, &OBSRemux::close);
 
 		OBSBasic *main = OBSBasic::Get();
-		main->ShowStatusBarMessage(QTStr("Basic.StatusBar.AutoRemuxedTo").arg(autoRemuxFile));
+		main->ShowStatusBarMessage(success ? QTStr("Basic.StatusBar.AutoRemuxedTo").arg(autoRemuxFile)
+						   : QTStr("Remux.FinishedError"));
 	}
 
 	remuxNextEntry();

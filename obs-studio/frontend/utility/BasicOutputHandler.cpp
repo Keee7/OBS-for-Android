@@ -11,6 +11,7 @@
 
 #include <QThreadPool>
 #ifdef __ANDROID__
+#include <atomic>
 #include <widgets/OBSAndroidPath.hpp>
 #endif
 
@@ -78,9 +79,26 @@ void OBSStartRecording(void *data, calldata_t * /* params */)
 {
 	BasicOutputHandler *output = static_cast<BasicOutputHandler *>(data);
 
+#ifdef __ANDROID__
+	QString resolvedPath;
+	if (output->fileOutput) {
+		OBSDataAutoRelease settings = obs_output_get_settings(output->fileOutput);
+		const char *actualPath = obs_data_get_string(settings, "url");
+		if (!actualPath || !*actualPath)
+			actualPath = obs_data_get_string(settings, "path");
+		if (actualPath && *actualPath)
+			resolvedPath = QString::fromUtf8(actualPath);
+	}
+#endif
 	output->recordingActive = true;
 	os_atomic_set_bool(&recording_active, true);
+#ifdef __ANDROID__
+	const uint64_t handlerId = output->handlerId;
+	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingStartWithPath, Qt::QueuedConnection, handlerId,
+				  output->recordingSession.load(), resolvedPath);
+#else
 	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingStart);
+#endif
 }
 
 void OBSStopRecording(void *data, calldata_t *params)
@@ -94,7 +112,12 @@ void OBSStopRecording(void *data, calldata_t *params)
 	output->recordingActive = false;
 	os_atomic_set_bool(&recording_active, false);
 	os_atomic_set_bool(&recording_paused, false);
+#ifdef __ANDROID__
+	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingStopForSession, Qt::QueuedConnection,
+				  output->handlerId, output->recordingSession.load(), code, arg_last_error);
+#else
 	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingStop, code, arg_last_error);
+#endif
 }
 
 void OBSRecordStopping(void *data, calldata_t * /* params */)
@@ -107,12 +130,18 @@ void OBSRecordFileChanged(void *data, calldata_t *params)
 {
 	BasicOutputHandler *output = static_cast<BasicOutputHandler *>(data);
 	const char *next_file = calldata_string(params, "next_file");
-
+#ifdef __ANDROID__
+	const char *last_file = calldata_string(params, "last_file");
+	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingFileChangedForSession, Qt::QueuedConnection,
+				  output->handlerId, output->recordingSession.load(), QString::fromUtf8(last_file),
+				  QString::fromUtf8(next_file));
+#else
 	QString arg_last_file = QString::fromUtf8(output->lastRecordingPath.c_str());
 
 	QMetaObject::invokeMethod(output->main, &OBSBasic::RecordingFileChanged, arg_last_file);
 
 	output->lastRecordingPath = next_file;
+#endif
 }
 
 void OBSStartReplayBuffer(void *data, calldata_t * /* params */)
@@ -235,6 +264,10 @@ const char *GetStreamOutputType(const obs_service_t *service)
 
 BasicOutputHandler::BasicOutputHandler(OBSBasic *main_) : main(main_)
 {
+#ifdef __ANDROID__
+	static std::atomic<uint64_t> nextHandlerId{1};
+	handlerId = nextHandlerId.fetch_add(1, std::memory_order_relaxed);
+#endif
 	if (main->vcamEnabled) {
 		virtualCam = obs_output_create(VIRTUAL_CAM_ID, "virtualcam_output", nullptr, nullptr);
 

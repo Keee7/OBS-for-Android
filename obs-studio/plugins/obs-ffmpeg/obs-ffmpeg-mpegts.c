@@ -654,6 +654,7 @@ static const char *ffmpeg_mpegts_getname(void *unused)
 	return obs_module_text("FFmpegMpegts");
 }
 
+#ifndef __ANDROID__
 static void ffmpeg_mpegts_log_callback(void *param, int level, const char *format, va_list args)
 {
 	if (level <= AV_LOG_INFO)
@@ -661,6 +662,7 @@ static void ffmpeg_mpegts_log_callback(void *param, int level, const char *forma
 
 	UNUSED_PARAMETER(param);
 }
+#endif
 
 static void *ffmpeg_mpegts_create(obs_data_t *settings, obs_output_t *output)
 {
@@ -677,7 +679,9 @@ static void *ffmpeg_mpegts_create(obs_data_t *settings, obs_output_t *output)
 	if (pthread_mutex_init(&data->start_stop_mutex, NULL) != 0)
 		goto fail;
 
+#ifndef __ANDROID__
 	av_log_set_callback(ffmpeg_mpegts_log_callback);
+#endif
 
 	UNUSED_PARAMETER(settings);
 	return data;

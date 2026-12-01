@@ -2,6 +2,7 @@
 
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
+#include <widgets/OBSAndroidPath.hpp>
 #endif
 #include <utility/audio-encoders.hpp>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
@@ -871,14 +872,55 @@ bool AdvancedOutput::StartRecording()
 					  ffmpegRecording ? "FFFileNameWithoutSpace" : "RecFileNameWithoutSpace");
 		splitFile = config_get_bool(main->Config(), "AdvOut", "RecSplitFile");
 
-		string strPath = GetRecordingFilename(path, recFormat, noSpace, overwriteIfExists, filenameFormat,
-						      ffmpegRecording);
-		if (strPath.empty())
-			return false;
-
 		OBSDataAutoRelease settings = obs_data_create();
-		obs_data_set_string(settings, ffmpegRecording ? "url" : "path", strPath.c_str());
+		const char *actualRecFormat = recFormat;
+#ifdef __ANDROID__
+		const bool isAndroidMuxerOrCustom =
+			fileOutput &&
+			(strcmp(obs_output_get_id(fileOutput), "ffmpeg_muxer") == 0 ||
+			 (ffmpegRecording && strcmp(obs_output_get_id(fileOutput), "ffmpeg_output") == 0));
+		const bool useAndroidPendingDoc = isAndroidMuxerOrCustom && path &&
+						  obsAndroidStorageManaged(QString::fromUtf8(path));
+		if (useAndroidPendingDoc) {
+			if (!ffmpegRecording)
+				SetupAutoRemux(actualRecFormat);
+			string ext = ffmpegRecording ? (actualRecFormat && *actualRecFormat ? actualRecFormat : "mkv")
+						     : GetFormatExt(actualRecFormat);
+			obs_data_set_string(settings, ffmpegRecording ? "url" : "path", "");
+			obs_data_set_string(settings, "directory", path);
+			obs_data_set_string(settings, "format", filenameFormat);
+			obs_data_set_string(settings, "extension", ext.c_str());
+			obs_data_set_bool(settings, "allow_spaces", !noSpace);
+			obs_data_set_bool(settings, "allow_overwrite", overwriteIfExists);
+			lastRecordingPath.clear();
+		} else
+#endif
+		{
+#ifdef __ANDROID__
+			const bool remux = !ffmpegRecording && (!path || !obsAndroidStorageManaged(QString::fromUtf8(path)));
+#else
+			const bool remux = !ffmpegRecording;
+#endif
+			if (remux)
+				SetupAutoRemux(actualRecFormat);
 
+			string strPath = GetRecordingFilename(path, actualRecFormat, noSpace, overwriteIfExists,
+							      filenameFormat, ffmpegRecording);
+			if (strPath.empty())
+				return false;
+
+			obs_data_set_string(settings, ffmpegRecording ? "url" : "path", strPath.c_str());
+			if (!ffmpegRecording) {
+				string ext = GetFormatExt(actualRecFormat);
+				obs_data_set_string(settings, "extension", ext.c_str());
+			}
+		}
+
+#ifdef __ANDROID__
+		if (!ffmpegRecording && strcmp(recFormat, "hls") == 0)
+			splitFile = false;
+		obs_data_set_bool(settings, "split_file", splitFile);
+#endif
 		if (splitFile) {
 			splitFileType = config_get_string(main->Config(), "AdvOut", "RecSplitFileType");
 			splitFileTime = (astrcmpi(splitFileType, "Time") == 0)
@@ -887,7 +929,7 @@ bool AdvancedOutput::StartRecording()
 			splitFileSize = (astrcmpi(splitFileType, "Size") == 0)
 						? config_get_int(main->Config(), "AdvOut", "RecSplitFileSize")
 						: 0;
-			string ext = GetFormatExt(recFormat);
+			string ext = GetFormatExt(actualRecFormat);
 			obs_data_set_string(settings, "directory", path);
 			obs_data_set_string(settings, "format", filenameFormat);
 			obs_data_set_string(settings, "extension", ext.c_str());

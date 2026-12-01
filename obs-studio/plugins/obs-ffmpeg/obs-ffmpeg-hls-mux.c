@@ -1,4 +1,7 @@
 #include "obs-ffmpeg-mux.h"
+#ifdef __ANDROID__
+#include "android-inproc-mux.h"
+#endif
 #include <obs-avc.h>
 #ifdef ENABLE_HEVC
 #include <obs-hevc.h>
@@ -37,6 +40,18 @@ void ffmpeg_hls_mux_destroy(void *data)
 		deque_free(&stream->packets);
 
 		os_process_pipe_destroy(stream->pipe);
+#ifdef __ANDROID__
+		if (stream->inproc_mux_mutex_init) {
+			pthread_mutex_lock(&stream->inproc_mux_mutex);
+			struct android_inproc_mux *mux = stream->inproc_mux;
+			stream->inproc_mux = NULL;
+			pthread_mutex_unlock(&stream->inproc_mux_mutex);
+			if (mux)
+				android_inproc_mux_destroy(mux, NULL, 0, NULL);
+			pthread_mutex_destroy(&stream->inproc_mux_mutex);
+			stream->inproc_mux_mutex_init = false;
+		}
+#endif
 		dstr_free(&stream->path);
 		dstr_free(&stream->printable_path);
 		dstr_free(&stream->stream_key);
@@ -50,6 +65,12 @@ void *ffmpeg_hls_mux_create(obs_data_t *settings, obs_output_t *output)
 	struct ffmpeg_muxer *stream = bzalloc(sizeof(*stream));
 	pthread_mutex_init_value(&stream->write_mutex);
 	stream->output = output;
+	stream->is_network = true;
+	stream->is_hls = true;
+#ifdef __ANDROID__
+	pthread_mutex_init(&stream->inproc_mux_mutex, NULL);
+	stream->inproc_mux_mutex_init = true;
+#endif
 
 	/* init mutex, semaphore and event */
 	if (pthread_mutex_init(&stream->write_mutex, NULL) != 0)
@@ -83,11 +104,45 @@ static bool process_packet(struct ffmpeg_muxer *stream)
 	pthread_mutex_unlock(&stream->write_mutex);
 
 	if (has_packet) {
-		ret = write_packet(stream, &packet);
+#ifdef __ANDROID__
+		if (!stream->sent_headers) {
+			ret = send_headers(stream);
+			stream->sent_headers = ret;
+		}
+#endif
+		if (ret)
+			ret = write_packet(stream, &packet);
 		obs_encoder_packet_release(&packet);
 	}
 	return ret;
 }
+
+#ifdef __ANDROID__
+static void hls_finish_after_queue(struct ffmpeg_muxer *stream, int code)
+{
+	pthread_mutex_lock(&stream->write_mutex);
+	if (active(stream)) {
+		stream->hls_draining = true;
+		if (code)
+			stream->hls_stop_code = code;
+		os_sem_post(stream->write_sem);
+	}
+	pthread_mutex_unlock(&stream->write_mutex);
+}
+
+static void ffmpeg_hls_mux_stop(void *data, uint64_t ts)
+{
+	struct ffmpeg_muxer *stream = data;
+	if (ts == 0) {
+		ffmpeg_mux_stop(data, ts);
+		hls_finish_after_queue(stream, 0);
+	} else if (os_atomic_load_bool(&stream->capturing)) {
+		stream->stop_ts = (int64_t)ts / 1000LL;
+		os_atomic_set_bool(&stream->stopping, true);
+		os_atomic_set_bool(&stream->capturing, false);
+	}
+}
+#endif
 
 static void *write_thread(void *data)
 {
@@ -99,10 +154,25 @@ static void *write_thread(void *data)
 
 		if (!process_packet(stream))
 			break;
+#ifdef __ANDROID__
+		pthread_mutex_lock(&stream->write_mutex);
+		bool drained = stream->hls_draining && stream->packets.size == 0;
+		int code = stream->hls_stop_code;
+		pthread_mutex_unlock(&stream->write_mutex);
+		if (drained) {
+			deactivate(stream, code);
+			return NULL;
+		}
+#endif
 	}
 
-	obs_output_signal_stop(stream->output, OBS_OUTPUT_ERROR);
-	deactivate(stream, 0);
+	if (!active(stream))
+		return NULL;
+#ifdef __ANDROID__
+	deactivate(stream, stopping(stream) ? 0 : OBS_OUTPUT_DISCONNECTED);
+#else
+	deactivate(stream, OBS_OUTPUT_DISCONNECTED);
+#endif
 	return NULL;
 }
 
@@ -119,6 +189,22 @@ bool ffmpeg_hls_mux_start(void *data)
 
 	if (!obs_output_can_begin_data_capture(stream->output, 0))
 		return false;
+
+	/* A previous session may have left wake-ups for packets it discarded. */
+	os_sem_t *write_sem = NULL;
+	if (os_sem_init(&write_sem, 0) != 0)
+		return false;
+	pthread_mutex_lock(&stream->write_mutex);
+	os_sem_destroy(stream->write_sem);
+	stream->write_sem = write_sem;
+#ifdef __ANDROID__
+	stream->hls_draining = false;
+	stream->hls_stop_code = 0;
+#endif
+	pthread_mutex_unlock(&stream->write_mutex);
+	os_event_reset(stream->stop_event);
+	stream->last_dts_usec = 0;
+	stream->sent_headers = false;
 	if (!obs_output_initialize_encoders(stream->output, 0))
 		return false;
 
@@ -130,19 +216,35 @@ bool ffmpeg_hls_mux_start(void *data)
 	dstr_copy(&stream->stream_key, stream_key);
 	dstr_copy(&path, path_str);
 	dstr_replace(&path, "{stream_key}", stream_key);
+#ifdef __ANDROID__
+	/* Surface failed uploads so OBS can report the error and reconnect. */
+	dstr_copy(&stream->muxer_settings, "method=PUT http_persistent=0 timeout=4s ");
+#else
 	dstr_copy(&stream->muxer_settings, "method=PUT http_persistent=1 ignore_io_errors=1 ");
+#endif
 	dstr_catf(&stream->muxer_settings, "http_user_agent=libobs/%s", obs_get_version_string());
 
 	vencoder = obs_output_get_video_encoder(stream->output);
 	settings = obs_encoder_get_settings(vencoder);
 	keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
+	stream->keyint_sec = keyint_sec;
 	if (keyint_sec) {
 		dstr_catf(&stream->muxer_settings, " hls_time=%d", keyint_sec);
-		stream->keyint_sec = keyint_sec;
 	}
 
 	obs_data_release(settings);
 
+
+#ifdef __ANDROID__
+	dstr_copy(&stream->printable_path, "HLS endpoint");
+	stream->is_hls = true;
+	stream->is_network = true;
+	bool started = start_inproc_mux(stream, NULL, path.array, false);
+	dstr_free(&path);
+	if (!started)
+		return false;
+#else
+	dstr_copy(&stream->printable_path, path_str);
 	start_pipe(stream, path.array);
 	dstr_free(&path);
 
@@ -151,21 +253,34 @@ bool ffmpeg_hls_mux_start(void *data)
 		warn("Failed to create process pipe");
 		return false;
 	}
+#endif
 	stream->mux_thread_joinable = pthread_create(&stream->mux_thread, NULL, write_thread, stream) == 0;
-	if (!stream->mux_thread_joinable)
+	if (!stream->mux_thread_joinable) {
+#ifdef __ANDROID__
+		pthread_mutex_lock(&stream->inproc_mux_mutex);
+		struct android_inproc_mux *mux = stream->inproc_mux;
+		stream->inproc_mux = NULL;
+		pthread_mutex_unlock(&stream->inproc_mux_mutex);
+		if (mux)
+			android_inproc_mux_destroy(mux, NULL, 0, NULL);
+#endif
 		return false;
+	}
 
 	/* write headers and start capture */
 	os_atomic_set_bool(&stream->active, true);
 	os_atomic_set_bool(&stream->capturing, true);
+	os_atomic_set_bool(&stream->stopping, false);
 	stream->is_hls = true;
 	stream->total_bytes = 0;
 	stream->dropped_frames = 0;
 	stream->min_priority = 0;
 
-	obs_output_begin_data_capture(stream->output, 0);
+	if (!obs_output_begin_data_capture(stream->output, 0)) {
+		deactivate(stream, 0);
+		return false;
+	}
 
-	dstr_copy(&stream->printable_path, path_str);
 	info("Writing to path '%s'...", stream->printable_path.array);
 	return true;
 }
@@ -265,21 +380,29 @@ void ffmpeg_hls_mux_data(void *data, struct encoder_packet *packet)
 
 	/* encoder failure */
 	if (!packet) {
+#ifdef __ANDROID__
+		hls_finish_after_queue(stream, OBS_OUTPUT_ENCODE_ERROR);
+#else
 		deactivate(stream, OBS_OUTPUT_ENCODE_ERROR);
+#endif
 		return;
 	}
 
+#ifndef __ANDROID__
 	if (!stream->sent_headers) {
 		if (!send_headers(stream))
 			return;
 		stream->sent_headers = true;
 	}
+#endif
 
-	if (stopping(stream)) {
-		if (packet->sys_dts_usec >= stream->stop_ts) {
-			deactivate(stream, 0);
-			return;
-		}
+	if (stopping(stream) && packet->sys_dts_usec >= stream->stop_ts) {
+#ifdef __ANDROID__
+		hls_finish_after_queue(stream, 0);
+#else
+		deactivate(stream, 0);
+#endif
+		return;
 	}
 
 	if (packet->type == OBS_ENCODER_VIDEO) {
@@ -296,17 +419,19 @@ void ffmpeg_hls_mux_data(void *data, struct encoder_packet *packet)
 	obs_encoder_packet_ref(&new_packet, packet);
 
 	pthread_mutex_lock(&stream->write_mutex);
-
-	if (active(stream)) {
+	bool accepting = active(stream);
+#ifdef __ANDROID__
+	accepting = accepting && !stream->hls_draining;
+#endif
+	if (accepting) {
 		added_packet = (packet->type == OBS_ENCODER_VIDEO) ? add_video_packet(stream, &new_packet)
 								   : write_packet_to_buf(stream, &new_packet);
+		if (added_packet)
+			os_sem_post(stream->write_sem);
 	}
-
 	pthread_mutex_unlock(&stream->write_mutex);
 
-	if (added_packet)
-		os_sem_post(stream->write_sem);
-	else
+	if (!added_packet)
 		obs_encoder_packet_release(&new_packet);
 }
 
@@ -324,7 +449,11 @@ struct obs_output_info ffmpeg_hls_muxer = {
 	.create = ffmpeg_hls_mux_create,
 	.destroy = ffmpeg_hls_mux_destroy,
 	.start = ffmpeg_hls_mux_start,
+#ifdef __ANDROID__
+	.stop = ffmpeg_hls_mux_stop,
+#else
 	.stop = ffmpeg_mux_stop,
+#endif
 	.encoded_packet = ffmpeg_hls_mux_data,
 	.get_total_bytes = ffmpeg_mux_total_bytes,
 	.get_dropped_frames = hls_stream_dropped_frames,

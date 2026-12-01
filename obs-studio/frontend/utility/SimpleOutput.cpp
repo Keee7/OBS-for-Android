@@ -2,6 +2,7 @@
 
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
+#include <widgets/OBSAndroidPath.hpp>
 #endif
 #include <utility/audio-encoders.hpp>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
@@ -943,13 +944,44 @@ bool SimpleOutput::ConfigureRecording(bool updateReplayBuffer)
 		obs_data_set_int(settings, "max_size_mb", usingRecordingPreset ? rbSize : 0);
 	} else {
 		f = GetFormatString(filenameFormat, nullptr, nullptr);
-		string strPath = GetRecordingFilename(path, ffmpegOutput ? "avi" : format, noSpace, overwriteIfExists,
-						      f.c_str(), ffmpegOutput);
-		if (strPath.empty())
-			return false;
-		obs_data_set_string(settings, ffmpegOutput ? "url" : "path", strPath.c_str());
-		if (ffmpegOutput) {
-			obs_output_set_mixers(fileOutput, tracks);
+#ifdef __ANDROID__
+		const bool useAndroidPendingDoc = !ffmpegOutput && fileOutput &&
+						  strcmp(obs_output_get_id(fileOutput), "ffmpeg_muxer") == 0 &&
+						  path && obsAndroidStorageManaged(QString::fromUtf8(path));
+		if (useAndroidPendingDoc) {
+			const char *actualFormat = format;
+			SetupAutoRemux(actualFormat);
+			string ext = GetFormatExt(actualFormat);
+			obs_data_set_string(settings, "path", "");
+			obs_data_set_string(settings, "directory", path);
+			obs_data_set_string(settings, "format", f.c_str());
+			obs_data_set_string(settings, "extension", ext.c_str());
+			obs_data_set_bool(settings, "allow_spaces", !noSpace);
+			obs_data_set_bool(settings, "allow_overwrite", overwriteIfExists);
+			lastRecordingPath.clear();
+		} else
+#endif
+		{
+			const char *actualFormat = ffmpegOutput ? "avi" : format;
+#ifdef __ANDROID__
+			const bool remux = !ffmpegOutput && (!path || !obsAndroidStorageManaged(QString::fromUtf8(path)));
+#else
+			const bool remux = !ffmpegOutput;
+#endif
+			if (remux)
+				SetupAutoRemux(actualFormat);
+
+			string strPath = GetRecordingFilename(path, actualFormat, noSpace,
+							      overwriteIfExists, f.c_str(), ffmpegOutput);
+			if (strPath.empty())
+				return false;
+			obs_data_set_string(settings, ffmpegOutput ? "url" : "path", strPath.c_str());
+			if (ffmpegOutput) {
+				obs_output_set_mixers(fileOutput, tracks);
+			} else {
+				string ext = GetFormatExt(actualFormat);
+				obs_data_set_string(settings, "extension", ext.c_str());
+			}
 		}
 	}
 

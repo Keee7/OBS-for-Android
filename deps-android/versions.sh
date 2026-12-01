@@ -33,6 +33,7 @@ dep_version() {
     rnnoise)  echo master ;;
     freetype) echo 2.13.3 ;;
     mbedtls)  echo 3.6.4 ;;
+    openssl)  echo 3.5.9 ;;
     curl)     echo 8.15.0 ;;
     *)        echo "" ;;
   esac
@@ -60,6 +61,7 @@ dep_url() {
     rnnoise)  echo "https://github.com/xiph/rnnoise/archive/refs/heads/${v}.tar.gz" ;;
     freetype) echo "https://downloads.sourceforge.net/project/freetype/freetype2/${v}/freetype-${v}.tar.gz" ;;
     mbedtls)  echo "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${v}/mbedtls-${v}.tar.bz2" ;;
+    openssl)  echo "https://github.com/openssl/openssl/releases/download/openssl-${v}/openssl-${v}.tar.gz" ;;
     curl)     echo "https://github.com/curl/curl/archive/refs/tags/curl-$(echo "$v" | tr '.' '_').tar.gz" ;;
     *)        echo "" ;;
   esac
@@ -71,7 +73,7 @@ dep_batch() {
     simde|uthash|nlohmann-json|jansson|x264|x265|aom|mbedtls|srt|cjson|librist|libxml2|ffmpeg) echo core ;;
     libusb|libjpeg-turbo)            echo usb ;;
     speexdsp|rnnoise|freetype)       echo filters ;;
-    curl)                           echo output ;;
+    curl|openssl)                   echo output ;;
     *)                               echo unknown ;;
   esac
 }
@@ -82,7 +84,7 @@ batch_deps() {
     core)    echo "simde uthash nlohmann-json jansson x264 x265 aom mbedtls srt cjson librist libxml2 ffmpeg" ;;
     usb)     echo "libusb libjpeg-turbo" ;;
     filters) echo "speexdsp rnnoise freetype" ;;
-    output)  echo "curl" ;;
+    output)  echo "curl openssl" ;;
     *)       echo "" ;;
   esac
 }

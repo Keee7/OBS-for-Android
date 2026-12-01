@@ -29,6 +29,10 @@ extern "C" {
 #endif
 
 EXPORT bool media_remux_job_create(media_remux_job_t *job, const char *in_filename, const char *out_filename);
+#ifdef __ANDROID__
+EXPORT bool media_remux_job_create_document(media_remux_job_t *job, const char *in_filename, const char *directory,
+					     const char *name);
+#endif
 EXPORT bool media_remux_job_process(media_remux_job_t job, media_remux_progress_callback callback, void *data);
 EXPORT void media_remux_job_destroy(media_remux_job_t job);
 

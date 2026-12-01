@@ -984,15 +984,6 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	UpdateAudioWarnings();
 	UpdateAdvNetworkGroup();
 
-#ifdef __ANDROID__
-	/* Android（P-12，与上面 LoadFormats() 的容器裁表同源）：「录制 → 类型 = 自定义输出 (FFmpeg)」整页走
-	 * `ffmpeg_muxer`，那是伴生进程式 muxer（`obs-ffmpeg-mux.c:282` 要 `obs-ffmpeg-mux` 可执行文件），
-	 * 决策 8 在本平台不编 ⇒ P-6④ 实测 0.8 秒静默失败、无文件、UI 无提示；而且选它之后下面换成
-	 * FFmpeg 那套控件（`advOutFFFormat`），连裁过的容器表都会被绕过。配置里残留值的纠正见
-	 * `OBSBasic::InitBasicConfigDefaults()` 里同一条 `#ifdef`。 */
-	ui->advOutRecType->removeItem(1);
-#endif
-
 	ui->audioMsg->setVisible(false);
 	ui->advancedMsg->setVisible(false);
 	ui->advancedMsg2->setVisible(false);
@@ -1149,7 +1140,6 @@ void OBSBasicSettings::LoadColorFormats()
 void OBSBasicSettings::LoadFormats()
 {
 #define FORMAT_STR(str) QTStr("Basic.Settings.Output.Format." str)
-#ifndef __ANDROID__
 	ui->advOutFFFormat->blockSignals(true);
 
 	formats = GetSupportedFormats();
@@ -1173,7 +1163,6 @@ void OBSBasicSettings::LoadFormats()
 	ui->advOutFFFormat->insertItem(0, AV_FORMAT_DEFAULT_STR);
 
 	ui->advOutFFFormat->blockSignals(false);
-#endif
 
 	/* Android（P-7 实测 + 决策 7「裁剪归口」）：`SimpleOutput.cpp:248-252` 与 `AdvancedOutput.cpp:112-116`
 	 * 那两处映射一模一样 —— `hybrid_mp4 → mp4_output`、`hybrid_mov → mov_output`、**其余全部**
@@ -1184,34 +1173,26 @@ void OBSBasicSettings::LoadFormats()
 	 * ⇒ 这一族在本平台只有 hybrid 两档能用，别的档不给选。开箱默认本来就是 hybrid_mp4
 	 *   （`OBSBasic.cpp:700-702` 的 `DEFAULT_CONTAINER`），所以这条是"把坑收起来"、不改默认行为。
 	 * 非 hybrid 那几档原样保留在 `#ifndef` 里 ⇒ **桌面端的下拉顺序一字不动**。 */
-#ifndef __ANDROID__
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
-#endif
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
-#ifndef __ANDROID__
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
-#endif
 
-#ifndef __ANDROID__
 	ui->advOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
 	ui->advOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
 	ui->advOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
 	ui->advOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
-#endif
 	ui->advOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
 	ui->advOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
-#ifndef __ANDROID__
 	ui->advOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
 	ui->advOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
 	ui->advOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
 	ui->advOutRecFormat->addItem(FORMAT_STR("HLS"), "hls");
-#endif
 
 #undef FORMAT_STR
 }
@@ -1929,7 +1910,9 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 	 * 空白又被 SaveComboData 写回配置，录像重新掉进未随包的 ffmpeg_muxer 分支（P-7 实测 0.8 秒静默失败）。
 	 * ⇒ 本机找不到就回落到第一档（hybrid_mp4），顺手把坏配置修回来。桌面端的表没裁，不加这层回落。 */
 	if (idx == -1) {
-		idx = 0;
+		idx = ui->simpleOutRecFormat->findData("hybrid_mp4");
+		if (idx == -1)
+			idx = 0;
 	}
 #endif
 	ui->simpleOutRecFormat->setCurrentIndex(idx);
@@ -2167,7 +2150,9 @@ void OBSBasicSettings::LoadAdvOutputRecordingSettings()
 #ifdef __ANDROID__
 	/* 同 simpleOutRecFormat：裁表后旧配置里的非 hybrid 容器会选空，回落第一档。 */
 	if (idx == -1) {
-		idx = 0;
+		idx = ui->advOutRecFormat->findData("hybrid_mp4");
+		if (idx == -1)
+			idx = 0;
 	}
 #endif
 	ui->advOutRecFormat->setCurrentIndex(idx);
@@ -2408,9 +2393,7 @@ void OBSBasicSettings::LoadOutputSettings()
 	if (!SetComboByValue(ui->advOutRecAEncoder, type)) {
 		ui->advOutRecAEncoder->setCurrentIndex(-1);
 	}
-#ifndef __ANDROID__
 	LoadAdvOutputFFmpegSettings();
-#endif
 	LoadAdvOutputAudioSettings();
 
 	if (obs_video_active()) {
@@ -3734,7 +3717,6 @@ void OBSBasicSettings::SaveOutputSettings()
 
 	config_set_int(main->Config(), "AdvOut", "FLVTrack", CurrentFLVTrack());
 
-#ifndef __ANDROID__
 	config_set_bool(main->Config(), "AdvOut", "FFOutputToFile",
 			ui->advOutFFType->currentIndex() == 0 ? true : false);
 	SaveEdit(ui->advOutFFRecPath, "AdvOut", "FFFilePath");
@@ -3759,7 +3741,6 @@ void OBSBasicSettings::SaveOutputSettings()
 			       (ui->advOutFFTrack4->isChecked() ? (1 << 3) : 0) |
 			       (ui->advOutFFTrack5->isChecked() ? (1 << 4) : 0) |
 			       (ui->advOutFFTrack6->isChecked() ? (1 << 5) : 0));
-#endif
 	SaveCombo(ui->advOutTrack1Bitrate, "AdvOut", "Track1Bitrate");
 	SaveCombo(ui->advOutTrack2Bitrate, "AdvOut", "Track2Bitrate");
 	SaveCombo(ui->advOutTrack3Bitrate, "AdvOut", "Track3Bitrate");

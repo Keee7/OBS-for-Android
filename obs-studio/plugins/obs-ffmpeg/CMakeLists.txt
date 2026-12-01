@@ -21,7 +21,7 @@ endif()
 target_sources(
   obs-ffmpeg
   PRIVATE
-    $<$<BOOL:${ENABLE_FFMPEG_LOGGING}>:obs-ffmpeg-logging.c>
+    $<$<OR:$<BOOL:${ENABLE_FFMPEG_LOGGING}>,$<BOOL:${OS_ANDROID}>>:obs-ffmpeg-logging.c>
     $<$<BOOL:${ENABLE_FFMPEG_NVENC}>:obs-ffmpeg-nvenc.c>
     $<$<BOOL:${ENABLE_NEW_MPEGTS_OUTPUT}>:obs-ffmpeg-mpegts.c>
     $<$<BOOL:${ENABLE_NEW_MPEGTS_OUTPUT}>:obs-ffmpeg-rist.h>
@@ -30,6 +30,8 @@ target_sources(
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:obs-ffmpeg-vaapi.c>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:vaapi-utils.c>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:vaapi-utils.h>
+    $<$<BOOL:${OS_ANDROID}>:android-inproc-mux.c>
+    $<$<BOOL:${OS_ANDROID}>:android-inproc-mux.h>
     obs-ffmpeg-audio-encoders.c
     obs-ffmpeg-av1.c
     obs-ffmpeg-x265.c
@@ -51,7 +53,7 @@ target_compile_options(obs-ffmpeg PRIVATE $<$<COMPILE_LANG_AND_ID:C,AppleClang,C
 target_compile_definitions(
   obs-ffmpeg
   PRIVATE
-    $<$<BOOL:${ENABLE_FFMPEG_LOGGING}>:ENABLE_FFMPEG_LOGGING>
+    $<$<OR:$<BOOL:${ENABLE_FFMPEG_LOGGING}>,$<BOOL:${OS_ANDROID}>>:ENABLE_FFMPEG_LOGGING>
     $<$<BOOL:${ENABLE_FFMPEG_NVENC}>:ENABLE_FFMPEG_NVENC>
     $<$<BOOL:${ENABLE_NEW_MPEGTS_OUTPUT}>:NEW_MPEGTS_OUTPUT>
 )

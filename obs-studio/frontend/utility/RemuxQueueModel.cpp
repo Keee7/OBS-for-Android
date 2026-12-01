@@ -20,6 +20,9 @@
 #include <OBSApp.hpp>
 
 #include <QDir>
+#ifdef __ANDROID__
+#include <QStandardPaths>
+#endif
 #include <QStyle>
 
 #include "moc_RemuxQueueModel.cpp"
@@ -232,6 +235,13 @@ void RemuxQueueModel::checkInputPath(int row)
 		}
 
 		if (entry.state == RemuxEntryState::Ready) {
+#ifdef __ANDROID__
+			if (entry.sourcePath.startsWith(QStringLiteral("content://"))) {
+				const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+				QDir().mkpath(directory);
+				entry.targetPath = QDir(directory).filePath(fileInfo.completeBaseName() + newExt);
+			} else
+#endif
 			entry.targetPath = QDir::toNativeSeparators(fileInfo.path() + QDir::separator() +
 								    fileInfo.completeBaseName() + newExt);
 		}

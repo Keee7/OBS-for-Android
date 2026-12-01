@@ -25,10 +25,17 @@
 #include <libavcodec/version.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include "../obs-android.h"
+#include <unistd.h>
+#endif
 
 struct media_remux_job {
 	int64_t in_size;
 	AVFormatContext *ifmt_ctx, *ofmt_ctx;
+#ifdef __ANDROID__
+	char *pending_uri;
+#endif
 };
 
 static inline void init_size(media_remux_job_t job, const char *in_filename)
@@ -43,9 +50,34 @@ static inline void init_size(media_remux_job_t job, const char *in_filename)
 	job->in_size = st.st_size;
 }
 
+#ifdef __ANDROID__
+static bool document_uri(const char *path)
+{
+	return strncmp(path, "content://", 10) == 0;
+}
+#endif
+
 static inline bool init_input(media_remux_job_t job, const char *in_filename)
 {
-	int ret = avformat_open_input(&job->ifmt_ctx, in_filename, NULL, NULL);
+	int ret;
+#ifdef __ANDROID__
+	if (document_uri(in_filename)) {
+		int fd = obs_android_storage_open(in_filename, "rb");
+		if (fd < 0)
+			return false;
+		AVDictionary *options = NULL;
+		av_dict_set_int(&options, "fd", fd, 0);
+		av_dict_set(&options, "protocol_whitelist", "fd", 0);
+		ret = avformat_open_input(&job->ifmt_ctx, "fd:", NULL, &options);
+		av_dict_free(&options);
+		close(fd); /* FFmpeg's fd protocol duplicates the descriptor. */
+		if (ret >= 0)
+			job->in_size = avio_size(job->ifmt_ctx->pb);
+	} else
+#endif
+	{
+		ret = avformat_open_input(&job->ifmt_ctx, in_filename, NULL, NULL);
+	}
 	if (ret < 0) {
 		blog(LOG_ERROR, "media_remux: Could not open input file '%s'", in_filename);
 		return false;
@@ -64,11 +96,11 @@ static inline bool init_input(media_remux_job_t job, const char *in_filename)
 	return true;
 }
 
-static inline bool init_output(media_remux_job_t job, const char *out_filename)
+static inline bool init_output(media_remux_job_t job, const char *out_filename, const char *format_hint)
 {
 	int ret;
 
-	avformat_alloc_output_context2(&job->ofmt_ctx, NULL, NULL, out_filename);
+	avformat_alloc_output_context2(&job->ofmt_ctx, NULL, NULL, format_hint ? format_hint : out_filename);
 	if (!job->ofmt_ctx) {
 		blog(LOG_ERROR, "media_remux: Could not create output context");
 		return false;
@@ -120,7 +152,21 @@ static inline bool init_output(media_remux_job_t job, const char *out_filename)
 #endif
 
 	if (!(job->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-		ret = avio_open(&job->ofmt_ctx->pb, out_filename, AVIO_FLAG_WRITE);
+#ifdef __ANDROID__
+		if (document_uri(out_filename)) {
+			int fd = obs_android_storage_open(out_filename, "wb");
+			if (fd < 0)
+				return false;
+			AVDictionary *options = NULL;
+			av_dict_set_int(&options, "fd", fd, 0);
+			ret = avio_open2(&job->ofmt_ctx->pb, "fd:", AVIO_FLAG_WRITE, NULL, &options);
+			av_dict_free(&options);
+			close(fd);
+		} else
+#endif
+		{
+			ret = avio_open(&job->ofmt_ctx->pb, out_filename, AVIO_FLAG_WRITE);
+		}
 		if (ret < 0) {
 			blog(LOG_ERROR,
 			     "media_remux: Failed to open output"
@@ -133,13 +179,18 @@ static inline bool init_output(media_remux_job_t job, const char *out_filename)
 	return true;
 }
 
-bool media_remux_job_create(media_remux_job_t *job, const char *in_filename, const char *out_filename)
+static bool create_job(media_remux_job_t *job, const char *in_filename, const char *out_filename,
+		       const char *format_hint)
 {
 	if (!job)
 		return false;
 
 	*job = NULL;
-	if (!os_file_exists(in_filename))
+	if (
+#ifdef __ANDROID__
+	    !document_uri(in_filename) &&
+#endif
+	    !os_file_exists(in_filename))
 		return false;
 
 	if (strcmp(in_filename, out_filename) == 0)
@@ -154,15 +205,45 @@ bool media_remux_job_create(media_remux_job_t *job, const char *in_filename, con
 	if (!init_input(*job, in_filename))
 		goto fail;
 
-	if (!init_output(*job, out_filename))
+	if (!init_output(*job, out_filename, format_hint))
 		goto fail;
 
 	return true;
 
 fail:
 	media_remux_job_destroy(*job);
+	*job = NULL;
 	return false;
 }
+
+bool media_remux_job_create(media_remux_job_t *job, const char *in_filename, const char *out_filename)
+{
+#ifdef __ANDROID__
+	if (document_uri(out_filename))
+		return create_job(job, in_filename, out_filename, "output.mp4");
+#endif
+	return create_job(job, in_filename, out_filename, NULL);
+}
+
+#ifdef __ANDROID__
+bool media_remux_job_create_document(media_remux_job_t *job, const char *in_filename, const char *directory,
+				     const char *name)
+{
+	char *uri = NULL;
+	if (!job)
+		return false;
+	*job = NULL;
+	if (!obs_android_create_replay_document(directory, name, &uri) || !uri)
+		return false;
+	if (!create_job(job, in_filename, uri, name)) {
+		obs_android_finish_replay_document(uri, false);
+		bfree(uri);
+		return false;
+	}
+	(*job)->pending_uri = uri;
+	return true;
+}
+#endif
 
 static inline void process_packet(AVPacket *pkt, AVStream *in_stream, AVStream *out_stream)
 {
@@ -191,9 +272,11 @@ static inline int process_packets(media_remux_job_t job, media_remux_progress_ca
 		}
 
 		if (callback != NULL && throttle++ > 10) {
-			float progress = pkt.pos / (float)job->in_size * 100.f;
-			if (!callback(data, progress))
-				break;
+			float progress = (pkt.pos >= 0 && job->in_size > 0) ? pkt.pos / (float)job->in_size * 100.f : 0.f;
+			if (!callback(data, progress)) {
+				av_packet_unref(&pkt);
+				return AVERROR_EXIT;
+			}
 			throttle = 0;
 		}
 
@@ -223,17 +306,14 @@ bool media_remux_job_process(media_remux_job_t job, media_remux_progress_callbac
 	int ret;
 	bool success = false;
 
-	if (!job)
-		return success;
+	if (!job || (callback != NULL && !callback(data, 0.f)))
+		return false;
 
 	ret = avformat_write_header(job->ofmt_ctx, NULL);
 	if (ret < 0) {
 		blog(LOG_ERROR, "media_remux: Error opening output file: %s", av_err2str(ret));
 		return success;
 	}
-
-	if (callback != NULL)
-		callback(data, 0.f);
 
 	ret = process_packets(job, callback, data);
 	success = ret >= 0 || ret == AVERROR_EOF;
@@ -243,6 +323,18 @@ bool media_remux_job_process(media_remux_job_t job, media_remux_progress_callbac
 		blog(LOG_ERROR, "media_remux: av_write_trailer: %s", av_err2str(ret));
 		success = false;
 	}
+
+	if (!(job->ofmt_ctx->oformat->flags & AVFMT_NOFILE) && avio_closep(&job->ofmt_ctx->pb) < 0)
+		success = false;
+
+#ifdef __ANDROID__
+	if (job->pending_uri) {
+		if (!obs_android_finish_replay_document(job->pending_uri, success))
+			success = false;
+		bfree(job->pending_uri);
+		job->pending_uri = NULL;
+	}
+#endif
 
 	if (callback != NULL)
 		callback(data, 100.f);
@@ -261,6 +353,12 @@ void media_remux_job_destroy(media_remux_job_t job)
 		avio_close(job->ofmt_ctx->pb);
 
 	avformat_free_context(job->ofmt_ctx);
+#ifdef __ANDROID__
+	if (job->pending_uri) {
+		obs_android_finish_replay_document(job->pending_uri, false);
+		bfree(job->pending_uri);
+	}
+#endif
 
 	bfree(job);
 }

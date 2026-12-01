@@ -30,8 +30,9 @@ void RemuxWorker::UpdateProgress(float percent)
 	lastProgress = percent;
 }
 
-void RemuxWorker::remux(const QString &source, const QString &target)
+void RemuxWorker::remux(const QString &source, const QString &target, const QString &documentName)
 {
+	lastProgress = 0.f;
 	isWorking = true;
 
 	auto callback = [](void *data, float percent) {
@@ -41,14 +42,25 @@ void RemuxWorker::remux(const QString &source, const QString &target)
 
 		rw->UpdateProgress(percent);
 
-		return rw->isWorking;
+		return rw->isWorking.load();
 	};
 
 	bool stopped = false;
 	bool success = false;
 
 	media_remux_job_t mr_job = nullptr;
-	if (media_remux_job_create(&mr_job, QT_TO_UTF8(source), QT_TO_UTF8(target))) {
+	bool created;
+#ifdef __ANDROID__
+	if (!documentName.isEmpty())
+		created = media_remux_job_create_document(&mr_job, QT_TO_UTF8(source), QT_TO_UTF8(target),
+							  QT_TO_UTF8(documentName));
+	else
+#endif
+	{
+		UNUSED_PARAMETER(documentName);
+		created = media_remux_job_create(&mr_job, QT_TO_UTF8(source), QT_TO_UTF8(target));
+	}
+	if (created) {
 
 		success = media_remux_job_process(mr_job, callback, this);
 

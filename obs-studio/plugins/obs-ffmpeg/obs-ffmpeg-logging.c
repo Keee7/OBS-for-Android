@@ -9,7 +9,7 @@ static DARRAY(struct log_context {
 	int print_prefix;
 } *) active_log_contexts;
 static DARRAY(struct log_context *) cached_log_contexts;
-pthread_mutex_t log_contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t log_contexts_mutex;
 
 static struct log_context *create_or_fetch_log_context(void *context)
 {
@@ -51,8 +51,22 @@ static void destroy_log_context(struct log_context *log_context)
 	pthread_mutex_unlock(&log_contexts_mutex);
 }
 
+#ifdef __ANDROID__
+static _Thread_local bool private_network_io;
+
+void obs_ffmpeg_set_private_network_io(bool enabled)
+{
+	private_network_io = enabled;
+}
+#endif
+
 static void ffmpeg_log_callback(void *context, int level, const char *format, va_list args)
 {
+#ifdef __ANDROID__
+	/* libavformat includes full request URLs and headers in its messages. */
+	if (private_network_io)
+		return;
+#endif
 	if (format == NULL)
 		return;
 

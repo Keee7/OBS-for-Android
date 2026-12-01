@@ -113,6 +113,17 @@ void obsAndroidStorageInit()
 	obs_android_set_replay_storage(createReplayDocument, finishReplayDocument);
 }
 
+bool obsAndroidRecFormatSupported(const char *format)
+{
+	if (!format || !*format)
+		return false;
+	return strcmp(format, "hybrid_mp4") == 0 || strcmp(format, "hybrid_mov") == 0 ||
+	       strcmp(format, "mkv") == 0 || strcmp(format, "mp4") == 0 ||
+	       strcmp(format, "mov") == 0 || strcmp(format, "fragmented_mp4") == 0 ||
+	       strcmp(format, "fragmented_mov") == 0 || strcmp(format, "flv") == 0 ||
+	       strcmp(format, "mpegts") == 0;
+}
+
 qint64 obsAndroidStorageSpace(const QString &path)
 {
 	auto context = obsAndroidContext();

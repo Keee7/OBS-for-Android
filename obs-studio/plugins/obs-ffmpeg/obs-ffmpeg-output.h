@@ -46,6 +46,10 @@ struct ffmpeg_cfg {
 	bool is_srt;
 	bool is_rist;
 	int srt_pkt_size;
+#ifdef __ANDROID__
+	const char *extension;
+	bool android_owns_document;
+#endif
 };
 
 struct ffmpeg_audio_info {
@@ -86,6 +90,20 @@ struct ffmpeg_data {
 	bool initialized;
 
 	char *last_error;
+#ifdef __ANDROID__
+	int android_fd;
+	bool android_custom_avio;
+	bool android_owns_document;
+	bool android_write_failed;
+	bool android_finalize_failed;
+	int android_last_errno;
+	char *android_owned_uri;
+	int (*android_orig_io_open)(AVFormatContext *s, AVIOContext **pb, const char *url, int flags,
+				    AVDictionary **options);
+	/* These can still be accessed by the stop caller during I/O cleanup. */
+	volatile bool android_abort;
+	volatile long android_publish_state;
+#endif
 };
 
 struct ffmpeg_output {
@@ -110,6 +128,10 @@ struct ffmpeg_output {
 	os_event_t *stop_event;
 
 	DARRAY(AVPacket *) packets;
+#ifdef __ANDROID__
+	pthread_mutex_t android_session_mutex;
+	struct android_ffout_session *android_session;
+#endif
 #ifdef NEW_MPEGTS_OUTPUT
 	/* used for SRT & RIST */
 	URLContext *h;

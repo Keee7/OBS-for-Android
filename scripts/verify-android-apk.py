@@ -164,6 +164,8 @@ def main():
     parser.add_argument('--expected-package', help='expected application ID; defaults to the source manifest package')
     parser.add_argument('--aapt', type=Path, help='path to the Android SDK aapt executable')
     parser.add_argument('--readelf', type=Path, help='path to the NDK llvm-readelf executable')
+    parser.add_argument('--require-whip', action='store_true')
+    parser.add_argument('--require-nondebuggable', action='store_true')
     args = parser.parse_args()
     versions = load_toolchain_versions()
     build_tools = versions.get('BUILD_TOOLS_VERSION', '36.0.0')
@@ -175,6 +177,8 @@ def main():
     try:
         print('APK SHA-256:', hashlib.sha256(args.apk.read_bytes()).hexdigest())
         badging = run_tool([aapt, 'dump', 'badging', args.apk])
+        if args.require_nondebuggable and re.search(r'^application-debuggable\b', badging, re.MULTILINE):
+            errors.append('APK sets android:debuggable=true')
         package = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging)
         android_source = Path(__file__).resolve().parents[1] / 'obs-studio/frontend/cmake/android'
         manifest = ET.parse(android_source / 'AndroidManifest.xml').getroot()
@@ -196,6 +200,8 @@ def main():
                 errors.append('missing permission ' + permission)
         with ZipFile(args.apk) as apk, tempfile.TemporaryDirectory(prefix='obs-apk-check-') as tmp:
             names = apk.namelist()
+            if args.require_whip and 'assets/obs-plugins/obs-webrtc.so' not in names:
+                errors.append('missing bundled WHIP plugin (obs-webrtc.so)')
             if len(names) != len(set(names)):
                 errors.append('APK contains duplicate ZIP entry names')
             dex = [apk.read(n) for n in names if re.fullmatch(r'classes\d*\.dex', n)]

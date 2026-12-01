@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <QMutex>
 #include <QObject>
 
@@ -25,16 +27,16 @@ class RemuxWorker : public QObject {
 
 	QMutex updateMutex;
 
-	bool isWorking;
+	std::atomic_bool isWorking{false};
 
-	float lastProgress;
+	float lastProgress = 0.f;
 	void UpdateProgress(float percent);
 
-	explicit RemuxWorker() : isWorking(false) {}
+	explicit RemuxWorker() = default;
 	virtual ~RemuxWorker() {};
 
 private slots:
-	void remux(const QString &source, const QString &target);
+	void remux(const QString &source, const QString &target, const QString &documentName);
 
 signals:
 	void updateProgress(float percent);

@@ -48,7 +48,7 @@ public:
 
 	using job_t = std::shared_ptr<struct media_remux_job>;
 
-	void AutoRemux(QString inFile, QString outFile);
+	void AutoRemux(QString inFile, QString outFile, const QString &documentName = {});
 
 protected:
 	virtual void dropEvent(QDropEvent *ev) override;
@@ -68,5 +68,5 @@ public slots:
 	void clearAll();
 
 signals:
-	void remux(const QString &source, const QString &target);
+	void remux(const QString &source, const QString &target, const QString &documentName = {});
 };

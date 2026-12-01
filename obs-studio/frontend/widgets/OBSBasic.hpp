@@ -1114,6 +1114,11 @@ public slots:
 	void StopRecording();
 
 	void RecordingStart();
+#ifdef __ANDROID__
+	void RecordingStartWithPath(uint64_t handlerId, uint64_t session, QString resolvedPath);
+	void RecordingStopForSession(uint64_t handlerId, uint64_t session, int code, QString lastError);
+	void RecordingFileChangedForSession(uint64_t handlerId, uint64_t session, QString lastFile, QString nextFile);
+#endif
 	void RecordStopping();
 	void RecordingStop(int code, QString last_error);
 	void RecordingFileChanged(QString lastRecordingPath);
