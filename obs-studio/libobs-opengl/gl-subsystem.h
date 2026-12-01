@@ -30,13 +30,7 @@
 struct gl_platform;
 struct gl_windowinfo;
 
-/* ========================================================================== *
- * OpenGL ES 3.1 兼容层（Android）
- *
- * 桌面 GL 有、GLES 没有的常量，在这里集中给出替代值。刻意不分散到下面的 switch 里
- * 加 #ifdef —— 那样既难读，也容易漏。每条都标明是"等价替换"还是"降级/不支持"：
- * 语义差异不会编译报错，只会运行时出问题，所以必须写下来。
- * ========================================================================== */
+/* OpenGL ES names and enum values used by the Android backend. */
 #if defined(__ANDROID__)
 
 /* 等价替换：GL_BGRA_EXT 来自 GL_EXT_texture_format_BGRA8888（已由 glad 生成）。
@@ -53,31 +47,6 @@ struct gl_windowinfo;
 #define GL_RGBA16 0x805B
 #define GL_RG16 0x822C
 #define GL_R16 0x822A
-
-/* 不支持：S3TC/DXT 是桌面扩展，ES 侧的压缩纹理是 ASTC / ETC2 / ETC1。
- * OBS 的 GS_DXT1/3/5 只出现在桌面预压缩资源里，Android 上不走这条路径。 */
-#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0
-#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0
-#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0
-
-/* 降级：ES 没有边框寻址（GL_CLAMP_TO_BORDER + GL_TEXTURE_BORDER_COLOR）。
- * 退到 CLAMP_TO_EDGE —— 区别是越界采样会读到**边缘像素**而不是边框颜色。
- * 受影响的是 device->raw_load_sampler（GS_ADDRESS_BORDER + border_color=0，
- * 用于 raw/unorm 直采），越界时桌面读到的是纯黑、Android 会读到边缘值。
- * 阶段 1 可接受，若 M3 之后发现 raw 路径边缘异常，从这里查。 */
-#define GL_CLAMP_TO_BORDER GL_CLAMP_TO_EDGE
-#define GL_MIRROR_CLAMP_EXT GL_MIRRORED_REPEAT
-
-/* 不支持：ES 没有矩形纹理（GL_TEXTURE_RECTANGLE）。唯一使用处是 gs_texture_is_rect()
- * 拿 gl_target 比较，定义为 0 即恒为 false —— Android 上没有任何路径能创建矩形纹理，
- * 所以这不是"假装支持"，而是如实反映。 */
-#define GL_TEXTURE_RECTANGLE 0
-
-/* 因为上面把 GL_CLAMP_TO_BORDER 换成了 GL_CLAMP_TO_EDGE，原先的
- * `if (address == GL_CLAMP_TO_BORDER)` 会误判（真 CLAMP 也会命中），
- * 而且 GL_TEXTURE_BORDER_COLOR 这个枚举 GLES 根本没有。所以能力判断一律改用这个宏，
- * 不要再比较常量。 */
-#define OBS_GL_HAS_BORDER_CLAMP 0
 
 /* 只是改名（不是降级）：glad2 把 GLES 侧 KHR_debug 的符号统一加了 _KHR 后缀，
  * 而桌面 OBS 用的是裸名。逐个 define 回来，好让 gl-subsystem.c 里那套
@@ -107,10 +76,6 @@ struct gl_windowinfo;
 
 /* ES 只有浮点版的 glClearDepthf，没有桌面那个 double 重载。 */
 #define glClearDepth glClearDepthf
-
-#else /* !__ANDROID__ */
-
-#define OBS_GL_HAS_BORDER_CLAMP 1
 
 #endif /* __ANDROID__ */
 
@@ -265,11 +230,17 @@ static inline GLenum convert_gs_internal_format(enum gs_color_format format)
 	case GS_R32F:
 		return GL_R32F;
 	case GS_DXT1:
+#ifdef __ANDROID__
+	case GS_DXT3:
+	case GS_DXT5:
+		return GL_NONE;
+#else
 		return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
 	case GS_DXT3:
 		return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
 	case GS_DXT5:
 		return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+#endif
 	case GS_RGBA_UNORM:
 		return GL_RGBA;
 	case GS_BGRX_UNORM:
@@ -534,9 +505,17 @@ static inline GLint convert_address_mode(enum gs_address_mode mode)
 	case GS_ADDRESS_MIRROR:
 		return GL_MIRRORED_REPEAT;
 	case GS_ADDRESS_BORDER:
+#ifdef __ANDROID__
+		return GL_CLAMP_TO_EDGE;
+#else
 		return GL_CLAMP_TO_BORDER;
+#endif
 	case GS_ADDRESS_MIRRORONCE:
+#ifdef __ANDROID__
+		return GL_MIRRORED_REPEAT;
+#else
 		return GL_MIRROR_CLAMP_EXT;
+#endif
 	}
 
 	return GL_REPEAT;
