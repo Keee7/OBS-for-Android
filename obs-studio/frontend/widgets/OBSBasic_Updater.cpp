@@ -341,7 +341,6 @@ void ShowAndroidUpdateResultDialog(QWidget *parent, bool manualUpdate, const QSt
 	} else {
 		dlg.resize(520, 320);
 	}
-	androidFitTopLevelToScreen(&dlg);
 	if (!avail.isEmpty()) {
 		dlg.move(avail.center() - QPoint(dlg.width() / 2, dlg.height() / 2));
 	}

@@ -204,7 +204,6 @@ OBSAbout::OBSAbout(QWidget *parent) : QDialog(parent), ui(new Ui::OBSAbout)
 				      : std::min(520, std::max(320, avail.height() - 48));
 		resize(w, h);
 	}
-	androidFitTopLevelToScreen(this);
 	if (!avail.isEmpty() && width() <= avail.width() && height() <= avail.height()) {
 		move(avail.center() - QPoint(width() / 2, height() / 2));
 	}

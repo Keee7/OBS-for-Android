@@ -210,6 +210,17 @@ static void fitComboBoxPopup(QWidget *popup, const QComboBox *combo)
 	view->scrollTo(view->currentIndex());
 }
 
+static void fitAndroidPopup(QWidget *pw)
+{
+	if (!pw || !pw->isVisible())
+		return;
+	if (const auto *combo = comboBoxForPopup(pw)) {
+		fitComboBoxPopup(pw, combo);
+	} else if (qobject_cast<QMenu *>(pw)) {
+		fitPopupToSafeArea(pw, pw->parentWidget(), 0, false);
+	}
+}
+
 class AndroidTouchScrollGuard : public QObject {
 public:
 	static AndroidTouchScrollGuard *&globalSlot()
@@ -662,6 +673,12 @@ protected:
 				return true;
 			}
 			break;
+		case QEvent::Polish: {
+			auto *pw = qobject_cast<QWidget *>(watched);
+			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
+				clampTopLevelToScreen(pw);
+			break;
+		}
 		case QEvent::Show:
 		case QEvent::Hide:
 		case QEvent::Close:
@@ -687,14 +704,11 @@ protected:
 
 			/* 等 Qt 完成布局后，约束下拉框、上下文菜单和普通对话框的位置。 */
 			if (ev->type() == QEvent::Show) {
+				if (pw->windowType() == Qt::Popup)
+					fitAndroidPopup(pw);
 				QTimer::singleShot(0, pw, [pw] {
 					if (pw->windowType() == Qt::Popup) {
-						const auto *combo = comboBoxForPopup(pw);
-						if (combo && pw->isVisible()) {
-							fitComboBoxPopup(pw, combo);
-						} else if (qobject_cast<QMenu *>(pw) && pw->isVisible()) {
-							fitPopupToSafeArea(pw, pw->parentWidget(), 0, false);
-						}
+						fitAndroidPopup(pw);
 						return;
 					}
 					clampTopLevelToScreen(pw);
