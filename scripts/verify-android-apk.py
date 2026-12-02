@@ -23,17 +23,22 @@ REQUIRED = {
                      'obs_android_storage_open', 'obs_android_set_storage_open',
                      'obs_android_screen_capture_error',
                      'obs_android_browser_touch', 'gs_android_encoder_surface_create',
-                     'gs_android_encoder_surface_submit', 'gs_android_external_texture_create'},
+                     'gs_android_encoder_surface_submit', 'gs_android_external_texture_create',
+                     'obs_android_camera_high_speed_ready', 'obs_android_camera_start_high_speed',
+                     'obs_android_camera_stop_high_speed', 'obs_android_camera_get_high_speed_configs'},
     'libobs-opengl.so': {'device_android_encoder_surface_create', 'device_android_encoder_surface_submit',
                          'device_android_external_texture_create', 'device_android_external_texture_render'},
     'android-mediacodec.so': {'obs_module_load'},
     'android-browser.so': {'obs_module_load'},
     'android-screen.so': {'obs_module_load'},
     'android-capture.so': {'obs_module_load'},
+    'android-camera.so': {'obs_module_load'},
     'obs-ffmpeg.so': {'obs_module_load'},
 }
 IMPORTED = {
     'android-capture.so': {'obs_source_output_video', 'obs_source_set_async_unbuffered'},
+    'android-camera.so': {'obs_android_camera_high_speed_ready', 'obs_android_camera_start_high_speed',
+                          'obs_android_camera_stop_high_speed', 'obs_android_camera_get_high_speed_configs'},
     'obs-ffmpeg.so': {'obs_android_get_java_vm', 'obs_android_storage_open'},
     'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_storage_open',
                            'obs_android_set_browser_audio_factory'},
@@ -49,6 +54,7 @@ CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/st
            b'Lcom/obsproject/studio/ObsStorageHost;', b'Lcom/obsproject/studio/ObsProjectionHost;',
            b'Lcom/obsproject/studio/ObsProjectionConsentActivity;', b'Lcom/obsproject/studio/ObsProjectionAudio;',
            b'Lcom/obsproject/studio/ObsProjectionSession;', b'Lcom/obsproject/studio/ObsScreenGpuHost;',
+           b'Lcom/obsproject/studio/ObsCameraHighSpeedHost;',
            b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
 
 

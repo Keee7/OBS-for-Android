@@ -640,6 +640,35 @@ static bool caps_has_high_speed(const struct camera2_caps *caps, int32_t w, int3
 	return false;
 }
 
+static bool caps_pick_auto_high_speed(const struct camera2_caps *caps, int32_t w, int32_t h, int32_t target_fps,
+				      int32_t *out_lo, int32_t *out_hi)
+{
+	int best = -1;
+	for (int i = 0; i < caps->num_hs; i++) {
+		if (caps->hs[i].w != w || caps->hs[i].h != h)
+			continue;
+		if (caps->hs[i].fps_hi < target_fps)
+			continue;
+		if (best < 0 || caps->hs[i].fps_hi < caps->hs[best].fps_hi ||
+		    (caps->hs[i].fps_hi == caps->hs[best].fps_hi && caps->hs[i].fps_lo > caps->hs[best].fps_lo))
+			best = i;
+	}
+	if (best < 0)
+		return false;
+	*out_lo = caps->hs[best].fps_lo;
+	*out_hi = caps->hs[best].fps_hi;
+	return true;
+}
+
+static int32_t obs_canvas_target_fps(void)
+{
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi) || ovi.fps_den == 0)
+		return 30;
+	const uint32_t fps = (ovi.fps_num + ovi.fps_den / 2) / ovi.fps_den;
+	return fps > 0 ? (int32_t)fps : 30;
+}
+
 /* 把"用户想要哪档"落成"这次真下发哪档"。两处的退回理由是同一条：偏好是磁盘上的值、
  * 也可能上一台相机留下的，而这张表是此刻这台相机的 —— 对不上时"开起来"比"开不起来"好，
  * 但一定要留一条 WARNING，否则用户只会觉得"我明明选了 4K"。 */
@@ -1271,9 +1300,26 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	}
 
 	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
-	const bool want_hs = want_gpu && obs_android_camera_high_speed_ready() && c->fps_lo_pref > 0 &&
-			     c->fps_hi_pref > 0 && !caps_has_fps(&caps, c->fps_lo_pref, c->fps_hi_pref) &&
-			     caps_has_high_speed(&caps, w, h, c->fps_lo_pref, c->fps_hi_pref);
+	int32_t hs_lo = 0, hs_hi = 0;
+	bool want_hs = false;
+	if (want_gpu && obs_android_camera_high_speed_ready()) {
+		if (c->fps_lo_pref > 0 && c->fps_hi_pref > 0) {
+			if (!caps_has_fps(&caps, c->fps_lo_pref, c->fps_hi_pref) &&
+			    caps_has_high_speed(&caps, w, h, c->fps_lo_pref, c->fps_hi_pref)) {
+				hs_lo = c->fps_lo_pref;
+				hs_hi = c->fps_hi_pref;
+				want_hs = true;
+			}
+		} else {
+			int32_t norm_lo = 0, norm_hi = 0;
+			const int32_t canvas_fps = obs_canvas_target_fps();
+			caps_pick_auto_fps(&caps, &norm_lo, &norm_hi);
+			if (canvas_fps > norm_hi &&
+			    caps_pick_auto_high_speed(&caps, w, h, canvas_fps, &hs_lo, &hs_hi)) {
+				want_hs = true;
+			}
+		}
+	}
 
 	if (want_hs) {
 		AImageReader *reader = NULL;
@@ -1292,12 +1338,12 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			c->gpu_last_render_ns = os_gettime_ns();
 			pthread_mutex_unlock(&c->gpu_mx);
 
-			if (obs_android_camera_start_high_speed(cam.raw, win, c->fps_lo_pref, c->fps_hi_pref)) {
+			if (obs_android_camera_start_high_speed(cam.raw, win, hs_lo, hs_hi)) {
 				s->high_speed_active = true;
 				s->width = w;
 				s->height = h;
-				s->fps_lo = c->fps_lo_pref;
-				s->fps_hi = c->fps_hi_pref;
+				s->fps_lo = hs_lo;
+				s->fps_hi = hs_hi;
 				c->frames_out = 0;
 				c->frames_dropped = 0;
 				os_atomic_set_long(&c->gpu_fallback_pending, 0);
@@ -1326,7 +1372,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			}
 			blog(LOG_WARNING,
 			     "android-camera: 高速会话（%dx%d @ %d-%d fps）启动失败，回退普通采集会话", (int)w,
-			     (int)h, (int)c->fps_lo_pref, (int)c->fps_hi_pref);
+			     (int)h, (int)hs_lo, (int)hs_hi);
 			close_capture_locked(c, "高速会话失败回退");
 		} else {
 			if (reader)
@@ -2225,6 +2271,137 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 	return false;
 }
 
+static bool choose_camera_for_props(ACameraManager *manager, const char *camera_id, int facing_pref,
+				    struct camera2_info *out)
+{
+	if (!manager)
+		return false;
+	struct camera2_info cams[MAX_CAMERAS];
+	const int n = enum_cameras(manager, cams, MAX_CAMERAS);
+	if (n <= 0)
+		return false;
+	if (camera_id && camera_id[0]) {
+		for (int i = 0; i < n; i++) {
+			if (strcmp(cams[i].id, camera_id) == 0) {
+				*out = cams[i];
+				return true;
+			}
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		if (facing_pref < 0 || cams[i].facing == facing_pref) {
+			*out = cams[i];
+			return true;
+		}
+	}
+	*out = cams[0];
+	return true;
+}
+
+static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *manager, const char *camera_id,
+				      int facing_pref, int32_t want_w, int32_t want_h, bool gpu_enabled)
+{
+	obs_property_t *sizes = obs_properties_get(props, "cap_size");
+	obs_property_t *fpsl = obs_properties_get(props, "fps");
+	if (!sizes || !fpsl)
+		return;
+
+	obs_property_list_clear(sizes);
+	obs_property_list_clear(fpsl);
+
+	struct camera2_caps caps;
+	struct camera2_info sel;
+	bool have_caps = false;
+	int32_t eff_w = 0, eff_h = 0;
+	if (manager && choose_camera_for_props(manager, camera_id, facing_pref, &sel)) {
+		have_caps = read_camera_caps(manager, &sel, &caps);
+		if (have_caps)
+			resolve_capture_size(&sel, &caps, want_w, want_h, &eff_w, &eff_h);
+	}
+
+	char auto_size[128];
+	{
+		char mw[16], mh[16];
+		snprintf(mw, sizeof(mw), "%d", CAP_MAX_WIDTH);
+		snprintf(mh, sizeof(mh), "%d", CAP_MAX_HEIGHT);
+		const char *args[] = {mw, mh};
+		format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoMax", args, 2);
+	}
+
+	if (have_caps && caps.num_sizes > 0) {
+		obs_property_list_add_string(sizes, auto_size, "");
+		for (int i = 0; i < caps.num_sizes; i++) {
+			char label[128];
+			char val[32];
+			char mp[16];
+			snprintf(val, sizeof(val), "%dx%d", (int)caps.w[i], (int)caps.h[i]);
+			snprintf(mp, sizeof(mp), "%.1f", (double)caps.w[i] * (double)caps.h[i] / 1000000.0);
+			const char *args[] = {val, mp};
+			format_locale_args(label, sizeof(label), "Resolution.ItemFormat", args, 2);
+			obs_property_list_add_string(sizes, label, val);
+		}
+	} else {
+		obs_property_list_add_string(sizes, obs_module_text("Resolution.AutoNoTable"), "");
+	}
+
+	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
+		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
+		for (int i = 0; i < caps.num_fps; i++) {
+			char label[128];
+			char val[24];
+			snprintf(val, sizeof(val), "%d-%d", (int)caps.fps_lo[i], (int)caps.fps_hi[i]);
+			const char *args[] = {val};
+			format_locale_args(label, sizeof(label),
+					   (caps.fps_lo[i] == caps.fps_hi[i]) ? "FrameRate.Fixed" : "FrameRate.Range",
+					   args, 1);
+			obs_property_list_add_string(fpsl, label, val);
+		}
+		if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0) {
+			for (int i = 0; i < caps.num_hs; i++) {
+				if (caps.hs[i].w != eff_w || caps.hs[i].h != eff_h)
+					continue;
+				if (caps_has_fps(&caps, caps.hs[i].fps_lo, caps.hs[i].fps_hi))
+					continue;
+				char label[128];
+				char val[24];
+				snprintf(val, sizeof(val), "%d-%d", (int)caps.hs[i].fps_lo, (int)caps.hs[i].fps_hi);
+				const char *args[] = {val};
+				format_locale_args(label, sizeof(label),
+						   (caps.hs[i].fps_lo == caps.hs[i].fps_hi)
+							   ? "FrameRate.HighSpeedFixed"
+							   : "FrameRate.HighSpeedRange",
+						   args, 1);
+				obs_property_list_add_string(fpsl, label, val);
+			}
+		}
+	} else {
+		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoNoTable"), "");
+	}
+}
+
+static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	struct camera2_source *c = priv;
+	ACameraManager *manager = c ? c->manager : ACameraManager_create();
+	const bool own_manager = c ? false : true;
+
+	char cam_id[CAMERA_ID_LEN];
+	scrub_id(cam_id, sizeof(cam_id), obs_data_get_string(settings, "camera_id"));
+	const long long f = obs_data_get_int(settings, "facing");
+	const int facing_pref = (f == ACAMERA_LENS_FACING_FRONT || f == ACAMERA_LENS_FACING_BACK) ? (int)f : -1;
+	int cw = 0, ch = 0;
+	if (sscanf(obs_data_get_string(settings, "cap_size"), "%dx%d", &cw, &ch) != 2 || cw <= 0 || ch <= 0)
+		cw = ch = 0;
+	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
+
+	populate_camera_cap_props(props, manager, cam_id, facing_pref, cw, ch, gpu_enabled);
+
+	if (own_manager && manager)
+		ACameraManager_delete(manager);
+	return true;
+}
+
 static obs_properties_t *camera2_properties(void *data)
 {
 	obs_properties_t *props = obs_properties_create();
@@ -2261,12 +2438,14 @@ static obs_properties_t *camera2_properties(void *data)
 		obs_property_list_add_string(list, obs_module_text("Camera.Auto"), "");
 	}
 	obs_property_set_long_description(list, obs_module_text("Camera.Description"));
+	obs_property_set_modified_callback2(list, on_camera_prop_modified, c);
 
 	obs_property_t *facing = obs_properties_add_list(props, "facing", obs_module_text("Facing"),
 							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(facing, obs_module_text("Facing.Any"), -1);
 	obs_property_list_add_int(facing, obs_module_text("Facing.Back"), ACAMERA_LENS_FACING_BACK);
 	obs_property_list_add_int(facing, obs_module_text("Facing.Front"), ACAMERA_LENS_FACING_FRONT);
+	obs_property_set_modified_callback2(facing, on_camera_prop_modified, c);
 
 	/* 画面旋转：设备侧 ACAMERA_SENSOR_ORIENTATION 只说"传感器装歪多少度"，真正该转多少
 	 * 还要叠加当前显示旋转与前置镜像，而本插件没有一条腿去读 Display.getRotation ——
@@ -2279,89 +2458,22 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_list_add_int(rot, obs_module_text("Rotation.180"), 180);
 	obs_property_list_add_int(rot, obs_module_text("Rotation.270"), 270);
 
-	/* d 腿的两张下拉只列设备表里的档 —— 用的就是开采集时那同一把尺子（choose_camera +
-	 * read_camera_caps），所以"属性里列得出来的"和"开采集开得出来的"必然是同一批。读表只要
-	 * getCameraCharacteristics，它不碰设备（b98 在 MuMu 上量过：开着属性页不会把相机占住）。
-	 * c==NULL 时（属性页先于建源被打开）没有偏好可解析，也就不知道读哪一台的表 —— 那只能给自动档。 */
-	struct camera2_caps caps;
-	struct camera2_info sel;
-	bool have_caps = false;
-	int32_t eff_w = 0, eff_h = 0;
-	if (c && manager) {
-		if (choose_camera(c, &sel)) {
-			have_caps = read_camera_caps(manager, &sel, &caps);
-			if (have_caps)
-				resolve_capture_size(&sel, &caps, c->cap_w_pref, c->cap_h_pref, &eff_w, &eff_h);
-		}
-	}
-
-	char auto_size[128];
-	{
-		char mw[16], mh[16];
-		snprintf(mw, sizeof(mw), "%d", CAP_MAX_WIDTH);
-		snprintf(mh, sizeof(mh), "%d", CAP_MAX_HEIGHT);
-		const char *args[] = {mw, mh};
-		format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoMax", args, 2);
-	}
-
 	obs_property_t *sizes = obs_properties_add_list(props, "cap_size", obs_module_text("Resolution"),
 							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	if (have_caps && caps.num_sizes > 0) {
-		obs_property_list_add_string(sizes, auto_size, "");
-		for (int i = 0; i < caps.num_sizes; i++) {
-			char label[128];
-			char val[32];
-			char mp[16];
-			snprintf(val, sizeof(val), "%dx%d", (int) caps.w[i], (int) caps.h[i]);
-			snprintf(mp, sizeof(mp), "%.1f", (double) caps.w[i] * (double) caps.h[i] / 1000000.0);
-			const char *args[] = {val, mp};
-			format_locale_args(label, sizeof(label), "Resolution.ItemFormat", args, 2);
-			obs_property_list_add_string(sizes, label, val);
-		}
-	} else {
-		obs_property_list_add_string(sizes, obs_module_text("Resolution.AutoNoTable"), "");
-	}
 	obs_property_set_long_description(sizes, obs_module_text("Resolution.Description"));
+	obs_property_set_modified_callback2(sizes, on_camera_prop_modified, c);
 
 	obs_property_t *fpsl = obs_properties_add_list(props, "fps", obs_module_text("FrameRate"), OBS_COMBO_TYPE_LIST,
 						       OBS_COMBO_FORMAT_STRING);
-	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
-		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
-		for (int i = 0; i < caps.num_fps; i++) {
-			char label[128];
-			char val[24];
-			snprintf(val, sizeof(val), "%d-%d", (int) caps.fps_lo[i], (int) caps.fps_hi[i]);
-			const char *args[] = {val};
-			format_locale_args(label, sizeof(label),
-					   (caps.fps_lo[i] == caps.fps_hi[i]) ? "FrameRate.Fixed" : "FrameRate.Range",
-					   args, 1);
-			obs_property_list_add_string(fpsl, label, val);
-		}
-		if (obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0) {
-			for (int i = 0; i < caps.num_hs; i++) {
-				if (caps.hs[i].w != eff_w || caps.hs[i].h != eff_h)
-					continue;
-				if (caps_has_fps(&caps, caps.hs[i].fps_lo, caps.hs[i].fps_hi))
-					continue;
-				char label[128];
-				char val[24];
-				snprintf(val, sizeof(val), "%d-%d", (int)caps.hs[i].fps_lo, (int)caps.hs[i].fps_hi);
-				const char *args[] = {val};
-				format_locale_args(label, sizeof(label),
-						   (caps.hs[i].fps_lo == caps.hs[i].fps_hi)
-							   ? "FrameRate.HighSpeedFixed"
-							   : "FrameRate.HighSpeedRange",
-						   args, 1);
-				obs_property_list_add_string(fpsl, label, val);
-			}
-		}
-	} else {
-		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoNoTable"), "");
-	}
 	obs_property_set_long_description(fpsl, obs_module_text("FrameRate.Description"));
 
 	obs_property_t *gpu = obs_properties_add_bool(props, "gpu_passthrough", obs_module_text("GpuPassthrough"));
 	obs_property_set_long_description(gpu, obs_module_text("GpuPassthrough.Description"));
+	obs_property_set_modified_callback2(gpu, on_camera_prop_modified, c);
+
+	populate_camera_cap_props(props, manager, c ? c->camera_id : "", c ? c->facing_pref : -1,
+				  c ? c->cap_w_pref : 0, c ? c->cap_h_pref : 0,
+				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true);
 
 	obs_property_t *cs = obs_properties_add_list(props, "colorspace", obs_module_text("ColorSpace"),
 						     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
