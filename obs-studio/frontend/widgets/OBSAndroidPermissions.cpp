@@ -132,6 +132,89 @@ static void onAndroidApplicationChanged(Qt::ApplicationState state)
 	     (int)allowed);
 }
 
+static const char kCameraHighSpeedClass[] = "com/obsproject/studio/ObsCameraHighSpeedHost";
+
+static bool cameraStartHighSpeed(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
+				 int32_t fps_hi)
+{
+	(void)param;
+	if (!camera_id || !*camera_id || !native_window)
+		return false;
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid()) {
+		blog(LOG_WARNING, "OBSAndroidPermissions: 启动高速相机失败：QtNative.getContext() 返回空");
+		return false;
+	}
+
+	QJniEnvironment env;
+	ANativeWindow *window = static_cast<ANativeWindow *>(native_window);
+	jobject surface = ANativeWindow_toSurface(env.jniEnv(), window);
+	if (!surface) {
+		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 ANativeWindow_toSurface 返回空（window=%p）",
+		     native_window);
+		return false;
+	}
+
+	const QJniObject jid = QJniObject::fromString(QString::fromUtf8(camera_id));
+	const jboolean ok = QJniObject::callStaticMethod<jboolean>(
+		kCameraHighSpeedClass, "start",
+		"(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;II)Z", ctx.object<jobject>(),
+		jid.object<jstring>(), surface, (jint)fps_lo, (jint)fps_hi);
+
+	if (!ok) {
+		const QJniObject err = QJniObject::callStaticObjectMethod(kCameraHighSpeedClass, "lastError",
+									  "()Ljava/lang/String;");
+		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机启动失败（id='%s' fps=%d-%d）：%s", camera_id,
+		     (int)fps_lo, (int)fps_hi,
+		     err.isValid() ? err.toString().toUtf8().constData() : "(无详情)");
+		QJniObject(surface).callMethod<void>("release", "()V");
+	}
+
+	if (env->GetObjectRefType(surface) == JNILocalRefType)
+		env->DeleteLocalRef(surface);
+	return ok != 0;
+}
+
+static void cameraStopHighSpeed(void *param, const char *reason)
+{
+	(void)param;
+	const QJniObject why = QJniObject::fromString(QString::fromUtf8(reason ? reason : ""));
+	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "stop", "(Ljava/lang/String;)V",
+					   why.object<jstring>());
+}
+
+static int cameraGetHighSpeedConfigs(void *param, const char *camera_id, int32_t *out_quads, int max_configs)
+{
+	(void)param;
+	if (!camera_id || !*camera_id || !out_quads || max_configs <= 0)
+		return 0;
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return 0;
+
+	const QJniObject jid = QJniObject::fromString(QString::fromUtf8(camera_id));
+	const QJniObject arr = QJniObject::callStaticObjectMethod(
+		kCameraHighSpeedClass, "getHighSpeedConfigs", "(Landroid/content/Context;Ljava/lang/String;)[I",
+		ctx.object<jobject>(), jid.object<jstring>());
+	if (!arr.isValid())
+		return 0;
+
+	QJniEnvironment env;
+	const jintArray ja = arr.object<jintArray>();
+	const jsize n = env->GetArrayLength(ja);
+	const int count = (int)(n / 4) < max_configs ? (int)(n / 4) : max_configs;
+	if (count <= 0)
+		return 0;
+
+	jint *els = env->GetIntArrayElements(ja, nullptr);
+	if (!els)
+		return 0;
+	for (int i = 0; i < count * 4; i++)
+		out_quads[i] = (int32_t)els[i];
+	env->ReleaseIntArrayElements(ja, els, JNI_ABORT);
+	return count;
+}
+
 static const struct obs_android_camera_host kCameraHost = {
 	nullptr,
 	cameraHasPermission,
@@ -141,6 +224,9 @@ static const struct obs_android_camera_host kCameraHost = {
 	 * （返回 true）—— 忘了接的后果不是编不过，是"退后台不交还设备"，
 	 * 而那要到真机上才看得见。 */
 	cameraCaptureAllowed,
+	cameraStartHighSpeed,
+	cameraStopHighSpeed,
+	cameraGetHighSpeedConfigs,
 };
 
 void obsAndroidPermissionsRegisterCameraBus()

@@ -184,6 +184,18 @@ struct obs_android_camera_host {
 	 * fail-closed 刻意相反：权限问不到时"当作没有"只是报不出人话，而这一格问不到时
 	 * "当作不能采集"会直接把相机判死 —— 两者后果不对称，所以默认值也不同。 */
 	bool (*capture_allowed)(void *param);
+
+	/** 启动 Camera2 Constrained High-Speed 会话（60/120/240 fps 等，仅 Java Camera2 API 提供）。
+	 *  native_window 是插件 AImageReader(PRIVATE + GPU_SAMPLED_IMAGE) 的 ANativeWindow*，
+	 *  由前端转为 Surface 后交给 Java 侧建高速会话并下发 repeating burst。 */
+	bool (*start_high_speed)(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
+				 int32_t fps_hi);
+
+	/** 停止并释放高速会话与相机设备（必须在删除 AImageReader 之前调用）。 */
+	void (*stop_high_speed)(void *param, const char *reason);
+
+	/** 查询指定相机支持的高速录像配置（每条 4 个 int32：w, h, fps_lo, fps_hi），返回条数。 */
+	int (*get_high_speed_configs)(void *param, const char *camera_id, int32_t *out_quads, int max_configs);
 };
 
 /** App 启动时调用；传 NULL 可注销。 */
@@ -198,6 +210,13 @@ EXPORT int obs_android_camera_request_permission(void);
 
 /** 总线未注册、或没填 capture_allowed 时返回 true —— 见结构体里那段"后果不对称"的说明。 */
 EXPORT bool obs_android_camera_capture_allowed(void);
+
+/** 高速相机桥接是否可用，以及起停包装。 */
+EXPORT bool obs_android_camera_high_speed_ready(void);
+EXPORT bool obs_android_camera_start_high_speed(const char *camera_id, void *native_window, int32_t fps_lo,
+						int32_t fps_hi);
+EXPORT void obs_android_camera_stop_high_speed(const char *reason);
+EXPORT int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs);
 
 /* ------------------------------------------------------------------------- */
 /* 屏幕采集（MediaProjection）总线：问、要、还、量、接、收          */
