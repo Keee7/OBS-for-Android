@@ -79,6 +79,10 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 	setAttribute(Qt::WA_NativeWindow);
 
 	auto windowVisible = [this](bool visible) {
+#ifdef __ANDROID__
+		if (androidExternalDisplayId >= 0)
+			return;
+#endif
 		if (!visible) {
 #ifdef __ANDROID__
 			if (display)
@@ -157,6 +161,20 @@ void OBSQTDisplay::UpdateDisplayBackgroundColor()
 	obs_display_set_background_color(display, backgroundColor);
 }
 
+#ifdef __ANDROID__
+void OBSQTDisplay::SetAndroidExternalDisplay(int displayId, QSize fallbackSize, std::function<void()> onDismissed)
+{
+	if (androidExternalDisplayId == displayId && androidDisplay)
+		return;
+	releaseDisplay();
+	androidExternalDisplayId = displayId;
+	androidExternalFallbackSize = fallbackSize;
+	androidExternalDismissed = std::move(onDismissed);
+	if (displayId >= 0)
+		CreateDisplay();
+}
+#endif
+
 void OBSQTDisplay::CreateDisplay()
 {
 	if (display) {
@@ -164,9 +182,18 @@ void OBSQTDisplay::CreateDisplay()
 	}
 
 	QWindow *window = windowHandle();
+#ifdef __ANDROID__
+	if (destroying) {
+		return;
+	}
+	if (androidExternalDisplayId < 0 && (!window || !window->isExposed())) {
+		return;
+	}
+#else
 	if (destroying || !window || !window->isExposed()) {
 		return;
 	}
+#endif
 
 #ifdef __ANDROID__
 	if (!androidDisplay) {
@@ -175,14 +202,21 @@ void OBSQTDisplay::CreateDisplay()
 			CreateDisplay();
 		});
 	}
-	if (!androidDisplay->attach(window))
-		return;
+	if (androidExternalDisplayId >= 0) {
+		if (!androidDisplay->attachExternalDisplay(androidExternalDisplayId, androidExternalDismissed))
+			return;
+	} else {
+		if (!androidDisplay->attach(window))
+			return;
+	}
 
 	auto *nativeWindow = static_cast<ANativeWindow *>(androidDisplay->acquireWindow());
 	if (!nativeWindow)
 		return; // TextureView signals availability asynchronously.
 
-	const QSize size = GetPixelSize(this);
+	QSize size = androidExternalDisplayId >= 0 ? androidDisplay->surfaceSize() : GetPixelSize(this);
+	if (size.isEmpty() && androidExternalDisplayId >= 0)
+		size = androidExternalFallbackSize;
 	if (size.isEmpty()) {
 		ANativeWindow_release(nativeWindow);
 		return;
@@ -199,7 +233,8 @@ void OBSQTDisplay::CreateDisplay()
 	if (!display)
 		return;
 
-	obsAndroidDisplayLog("Display created: %s %dx%d", qUtf8Printable(objectName()), size.width(), size.height());
+	obsAndroidDisplayLog("Display created: %s %dx%d%s", qUtf8Printable(objectName()), size.width(), size.height(),
+			     androidExternalDisplayId >= 0 ? " (external presentation)" : "");
 #else
 	QSize size = GetPixelSize(this);
 

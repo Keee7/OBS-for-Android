@@ -1,4 +1,9 @@
 #include "OBSProjector.hpp"
+#ifdef __ANDROID__
+#include "OBSAndroidDisplay.hpp"
+#include <QJniObject>
+#include <utility/android-window-fit.hpp>
+#endif
 
 #include <OBSApp.hpp>
 #include <components/Multiview.hpp>
@@ -8,8 +13,12 @@
 
 #include <qt-wrappers.hpp>
 
+#include <QApplication>
+#include <QMouseEvent>
 #include <QScreen>
 #include <QWindow>
+#include <algorithm>
+#include <cmath>
 
 #include "moc_OBSProjector.cpp"
 
@@ -42,7 +51,36 @@ static QSize defaultProjectorSize(const QWidget *w)
 	return s;
 }
 
-OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, ProjectorType type_)
+#ifdef __ANDROID__
+static void attachAndroidRawTouchTracker(const QWidget *w)
+{
+	if (!w)
+		return;
+	if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
+		QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost", "attachRawTouchTracker",
+						   "(Landroid/view/View;)V", reinterpret_cast<jobject>(wh->winId()));
+	}
+}
+
+static QPoint androidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
+{
+	if (w) {
+		const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+								       "getLastRawX");
+		const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+								       "getLastRawY");
+		if (!std::isnan(rx) && !std::isnan(ry)) {
+			const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
+			return QPoint(static_cast<int>(std::lround(rx / dpr)),
+				      static_cast<int>(std::lround(ry / dpr)));
+		}
+	}
+	return event->globalPosition().toPoint();
+}
+#endif
+
+OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, ProjectorType type_,
+			   int androidDisplayId)
 	: OBSQTDisplay(widget, Qt::Window),
 	  weakSource(OBSGetWeakRef(source_))
 {
@@ -72,10 +110,10 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	setWindowIcon(QIcon::fromTheme("obs", QIcon(":/res/images/obs.png")));
 #endif
 
-	if (monitor == -1) {
+	if (monitor == -1 && androidDisplayId < 0) {
 		resize(defaultProjectorSize(this));
 	} else {
-		SetMonitor(monitor);
+		SetMonitor(monitor, androidDisplayId);
 	}
 
 	if (source) {
@@ -121,6 +159,14 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 
 	ready = true;
 
+#ifdef __ANDROID__
+	if (IsAndroidExternalDisplay()) {
+		if (GetDisplay())
+			addDrawCallback();
+		return;
+	}
+#endif
+
 	show();
 
 #ifdef __ANDROID__
@@ -129,9 +175,12 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	 * View Hierarchy）那个窗拿到的是 0,0-1600,1000 整屏，且 isMaximized() 为真（投影仪菜单因此
 	 * 少掉"调整窗口以适配内容"那一行）。同一个尺寸在 show 之后设就生效：OpenWindowedProjector()
 	 * 走的是后一条路，实测窗变 0,0-720,405（=480x270 逻辑 × dpr 1.5）、共享面重挂成 720x405。 */
-	if (monitor == -1) {
+	if (monitor == -1 && androidDisplayId < 0) {
 		resize(defaultProjectorSize(this));
+		CenterAndroidWindowedProjector();
 	}
+	attachAndroidRawTouchTracker(this);
+	SyncAndroidChromeState();
 #endif
 
 	// We need it here to allow keyboard input in X11 to listen to Escape
@@ -158,16 +207,53 @@ OBSProjector::~OBSProjector()
 	App()->DecrementSleepInhibition();
 }
 
-void OBSProjector::SetMonitor(int monitor)
+void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 {
 	savedMonitor = monitor;
 #ifdef __ANDROID__
-	/* B-7 甲：Android 上没有"另一台显示器"这回事 —— 实测（plan.md §五 B-7）投影仪只是同一个
-	 * 原生窗里的一个嵌套 QtWindow 子 View，`showFullScreen()` 走的是"把窗口铺满它所在屏"，
-	 * 对这种非主窗未验证过；直接按主屏几何摆，效果一样且少一个变量。 */
+	if (androidDisplayId >= 0) {
+		const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+		for (const auto &ext : extDisplays) {
+			if (ext.displayId == androidDisplayId) {
+				savedAndroidDisplayId = ext.displayId;
+				savedAndroidDisplayName = ext.name;
+				androidShowChrome.store(false, std::memory_order_relaxed);
+				hide();
+				SetAndroidExternalDisplay(ext.displayId, QSize(ext.width, ext.height),
+							  [this]() { OBSBasic::Get()->DeleteProjector(this); });
+				return;
+			}
+		}
+		return;
+	}
+	if (monitor >= 1) {
+		const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+		const int extIdx = monitor - 1;
+		if (extIdx >= 0 && extIdx < extDisplays.size()) {
+			const auto &ext = extDisplays[extIdx];
+			savedAndroidDisplayId = ext.displayId;
+			savedAndroidDisplayName = ext.name;
+			androidShowChrome.store(false, std::memory_order_relaxed);
+			hide();
+			SetAndroidExternalDisplay(ext.displayId, QSize(ext.width, ext.height),
+						  [this]() { OBSBasic::Get()->DeleteProjector(this); });
+			return;
+		}
+		return;
+	}
+	savedAndroidDisplayId = -1;
+	savedAndroidDisplayName.clear();
+	if (IsAndroidExternalDisplay()) {
+		SetAndroidExternalDisplay(-1, {}, {});
+	}
 	QScreen *screen = QGuiApplication::primaryScreen();
 	setGeometry(screen->geometry());
+	if (ready && !isVisible()) {
+		show();
+	}
+	SyncAndroidChromeState();
 #else
+	Q_UNUSED(androidDisplayId);
 	setGeometry(QGuiApplication::screens()[monitor]->geometry());
 	showFullScreen();
 #endif
@@ -198,6 +284,11 @@ void OBSProjector::OBSRenderMultiview(void *data, uint32_t cx, uint32_t cy)
 	}
 
 	window->multiview->Render(cx, cy);
+#ifdef __ANDROID__
+	if (window->androidShowChrome.load(std::memory_order_relaxed)) {
+		DrawAndroidWindowChrome(cx, cy, window->androidChromeDpr.load(std::memory_order_relaxed));
+	}
+#endif
 }
 
 void OBSProjector::OBSRender(void *data, uint32_t cx, uint32_t cy)
@@ -254,6 +345,11 @@ void OBSProjector::OBSRender(void *data, uint32_t cx, uint32_t cy)
 	}
 
 	endRegion();
+#ifdef __ANDROID__
+	if (window->androidShowChrome.load(std::memory_order_relaxed)) {
+		DrawAndroidWindowChrome(cx, cy, window->androidChromeDpr.load(std::memory_order_relaxed));
+	}
+#endif
 }
 
 void OBSProjector::OBSSourceRenamed(void *data, calldata_t *params)
@@ -339,6 +435,17 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 		 * 桌面端鼠标按下点 == 光标点，语义不变。 */
 		popup.exec(event->globalPosition().toPoint());
 	} else if (event->button() == Qt::LeftButton) {
+#ifdef __ANDROID__
+		if (IsAndroidWindowedMovable()) {
+			androidDragMode = HitTestAndroidDrag(event->pos());
+			androidDragActive = false;
+			androidDragStartGlobal = androidTrueGlobalPos(this, event);
+			androidDragStartPos = event->pos();
+			androidDragStartGeo = geometry();
+			event->accept();
+			return;
+		}
+#endif
 		// Only MultiView projectors handle left click
 		if (this->type != ProjectorType::Multiview) {
 			return;
@@ -360,6 +467,233 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 		}
 	}
 }
+
+#ifdef __ANDROID__
+bool OBSProjector::IsAndroidWindowedMovable() const
+{
+	return savedMonitor == -1 && !IsAndroidExternalDisplay() && !isFullScreen();
+}
+
+void OBSProjector::SyncAndroidChromeState()
+{
+	androidChromeDpr.store(static_cast<float>(std::max(devicePixelRatioF(), 1.0)), std::memory_order_relaxed);
+	androidShowChrome.store(IsAndroidWindowedMovable(), std::memory_order_relaxed);
+}
+
+int OBSProjector::HitTestAndroidDrag(const QPoint &pos) const
+{
+	const int w = width();
+	const int h = height();
+	const int edge = std::clamp(std::min(w, h) / 6, 16, 28);
+	const int cornerBonus = std::clamp(std::min(w, h) / 4, 24, 38);
+
+	if (pos.x() >= w - cornerBonus && pos.y() >= h - cornerBonus) {
+		return AndroidDragRight | AndroidDragBottom;
+	}
+
+	int mask = AndroidDragNone;
+	if (pos.x() <= edge)
+		mask |= AndroidDragLeft;
+	else if (pos.x() >= w - edge)
+		mask |= AndroidDragRight;
+
+	if (pos.y() <= edge)
+		mask |= AndroidDragTop;
+	else if (pos.y() >= h - edge)
+		mask |= AndroidDragBottom;
+
+	return mask != AndroidDragNone ? mask : AndroidDragMove;
+}
+
+void OBSProjector::CenterAndroidWindowedProjector()
+{
+	QRect avail = androidAvailableWindowRect(this);
+	if (avail.isEmpty()) {
+		if (const QScreen *scr = screen())
+			avail = scr->availableGeometry();
+	}
+	if (avail.isEmpty())
+		return;
+
+	static int cascadeStep = 0;
+	const int offset = (cascadeStep++ % 4) * 20;
+	int x = avail.center().x() - width() / 2 + offset;
+	int y = avail.center().y() - height() / 2 + offset;
+	x = std::clamp(x, avail.left(), std::max(avail.left(), avail.right() - width() + 1));
+	y = std::clamp(y, avail.top(), std::max(avail.top(), avail.bottom() - height() + 1));
+	move(x, y);
+}
+
+void OBSProjector::DrawAndroidWindowChrome(uint32_t cx, uint32_t cy, float dpr)
+{
+	if (cx < 32 || cy < 32)
+		return;
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	if (!solid)
+		return;
+	gs_eparam_t *colorParam = gs_effect_get_param_by_name(solid, "color");
+	if (!colorParam)
+		return;
+
+	const float scale = std::max(dpr, 1.0f);
+	const uint32_t border = static_cast<uint32_t>(std::max(2, static_cast<int>(std::lround(1.5f * scale))));
+
+	gs_viewport_push();
+	gs_projection_push();
+	gs_matrix_push();
+	gs_blend_state_push();
+
+	gs_set_viewport(0, 0, static_cast<int>(cx), static_cast<int>(cy));
+	gs_ortho(0.0f, static_cast<float>(cx), 0.0f, static_cast<float>(cy), -100.0f, 100.0f);
+	gs_enable_blending(true);
+	gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+
+	auto drawRect = [&](float x, float y, uint32_t w, uint32_t h, float r, float g, float b, float a) {
+		if (w == 0 || h == 0)
+			return;
+		vec4 c;
+		vec4_set(&c, r, g, b, a);
+		gs_effect_set_vec4(colorParam, &c);
+		gs_matrix_push();
+		gs_matrix_translate3f(x, y, 0.0f);
+		while (gs_effect_loop(solid, "Solid"))
+			gs_draw_sprite(nullptr, 0, w, h);
+		gs_matrix_pop();
+	};
+
+	/* Subtle translucent frame border */
+	drawRect(0.0f, 0.0f, cx, border, 1.0f, 1.0f, 1.0f, 0.42f);
+	drawRect(0.0f, static_cast<float>(cy - border), cx, border, 1.0f, 1.0f, 1.0f, 0.42f);
+	drawRect(0.0f, static_cast<float>(border), border, cy - border * 2, 1.0f, 1.0f, 1.0f, 0.42f);
+	drawRect(static_cast<float>(cx - border), static_cast<float>(border), border, cy - border * 2, 1.0f, 1.0f, 1.0f,
+		 0.42f);
+
+	/* Top-center drag pill */
+	const uint32_t pillW = std::min(cx / 3, static_cast<uint32_t>(std::lround(44.0f * scale)));
+	const uint32_t pillH = static_cast<uint32_t>(std::max(3, static_cast<int>(std::lround(3.5f * scale))));
+	const float pillX = static_cast<float>((cx - pillW) / 2);
+	const float pillY = static_cast<float>(border + static_cast<uint32_t>(std::lround(4.0f * scale)));
+	drawRect(pillX, pillY, pillW, pillH, 1.0f, 1.0f, 1.0f, 0.68f);
+
+	/* Bottom-right resize corner L-grip */
+	const uint32_t arm = std::min(std::min(cx, cy) / 4, static_cast<uint32_t>(std::lround(18.0f * scale)));
+	const uint32_t thick = static_cast<uint32_t>(std::max(3, static_cast<int>(std::lround(3.0f * scale))));
+	const uint32_t inset = static_cast<uint32_t>(std::lround(4.0f * scale));
+	if (cx > arm + inset && cy > arm + inset) {
+		drawRect(static_cast<float>(cx - inset - arm), static_cast<float>(cy - inset - thick), arm, thick, 1.0f,
+			 1.0f, 1.0f, 0.85f);
+		drawRect(static_cast<float>(cx - inset - thick), static_cast<float>(cy - inset - arm), thick, arm, 1.0f,
+			 1.0f, 1.0f, 0.85f);
+	}
+
+	gs_blend_state_pop();
+	gs_matrix_pop();
+	gs_projection_pop();
+	gs_viewport_pop();
+}
+
+void OBSProjector::mouseMoveEvent(QMouseEvent *event)
+{
+	if (!IsAndroidWindowedMovable() || androidDragMode == AndroidDragNone ||
+	    !(event->buttons() & Qt::LeftButton)) {
+		OBSQTDisplay::mouseMoveEvent(event);
+		return;
+	}
+
+	const QPoint delta = androidTrueGlobalPos(this, event) - androidDragStartGlobal;
+	if (!androidDragActive) {
+		const int threshold = (androidDragMode == AndroidDragMove)
+					      ? std::max(10, QApplication::startDragDistance())
+					      : 4;
+		if (delta.manhattanLength() < threshold)
+			return;
+		androidDragActive = true;
+	}
+
+	QRect avail = androidAvailableWindowRect(this);
+	if (avail.isEmpty()) {
+		if (const QScreen *scr = screen())
+			avail = scr->availableGeometry();
+	}
+
+	if (androidDragMode == AndroidDragMove) {
+		QPoint target = androidDragStartGeo.topLeft() + delta;
+		if (!avail.isEmpty()) {
+			const int keepVisibleX = std::min(64, width() / 2);
+			const int keepVisibleY = std::min(48, height() / 2);
+			target.setX(std::clamp(target.x(), avail.left() - width() + keepVisibleX,
+					       avail.right() - keepVisibleX));
+			target.setY(std::clamp(target.y(), avail.top(), avail.bottom() - keepVisibleY));
+		}
+		if (target != pos())
+			move(target);
+		event->accept();
+		return;
+	}
+
+	const int minW = 160;
+	const int minH = 90;
+	const int maxW = !avail.isEmpty() ? std::max(minW, avail.width()) : 4096;
+	const int maxH = !avail.isEmpty() ? std::max(minH, avail.height()) : 4096;
+
+	QRect r = androidDragStartGeo;
+	if (androidDragMode & AndroidDragLeft) {
+		int newLeft = androidDragStartGeo.left() + delta.x();
+		const int maxLeft = androidDragStartGeo.right() - minW + 1;
+		const int minLeft = !avail.isEmpty() ? std::max(avail.left(), androidDragStartGeo.right() - maxW + 1)
+						     : androidDragStartGeo.right() - maxW + 1;
+		r.setLeft(std::clamp(newLeft, minLeft, maxLeft));
+	}
+	if (androidDragMode & AndroidDragRight) {
+		int newRight = androidDragStartGeo.right() + delta.x();
+		const int minRight = androidDragStartGeo.left() + minW - 1;
+		const int maxRight = !avail.isEmpty() ? std::min(avail.right(), androidDragStartGeo.left() + maxW - 1)
+						      : androidDragStartGeo.left() + maxW - 1;
+		r.setRight(std::clamp(newRight, minRight, maxRight));
+	}
+	if (androidDragMode & AndroidDragTop) {
+		int newTop = androidDragStartGeo.top() + delta.y();
+		const int maxTop = androidDragStartGeo.bottom() - minH + 1;
+		const int minTop = !avail.isEmpty() ? std::max(avail.top(), androidDragStartGeo.bottom() - maxH + 1)
+						    : androidDragStartGeo.bottom() - maxH + 1;
+		r.setTop(std::clamp(newTop, minTop, maxTop));
+	}
+	if (androidDragMode & AndroidDragBottom) {
+		int newBottom = androidDragStartGeo.bottom() + delta.y();
+		const int minBottom = androidDragStartGeo.top() + minH - 1;
+		const int maxBottom = !avail.isEmpty() ? std::min(avail.bottom(), androidDragStartGeo.top() + maxH - 1)
+						       : androidDragStartGeo.top() + maxH - 1;
+		r.setBottom(std::clamp(newBottom, minBottom, maxBottom));
+	}
+
+	if (r != geometry()) {
+		setGeometry(r);
+	}
+	event->accept();
+}
+
+void OBSProjector::mouseReleaseEvent(QMouseEvent *event)
+{
+	if (IsAndroidWindowedMovable() && event->button() == Qt::LeftButton && androidDragMode != AndroidDragNone) {
+		const bool wasTap = !androidDragActive && androidDragMode == AndroidDragMove;
+		const QPoint tapPos = androidDragStartPos;
+		androidDragMode = AndroidDragNone;
+		androidDragActive = false;
+		if (wasTap && this->type == ProjectorType::Multiview && mouseSwitching) {
+			OBSSource src = multiview->GetSourceByPosition(tapPos.x(), tapPos.y());
+			if (src) {
+				OBSBasic *main = (OBSBasic *)obs_frontend_get_main_window();
+				if (main->GetCurrentSceneSource() != src) {
+					main->SetCurrentScene(src, false);
+				}
+			}
+		}
+		event->accept();
+		return;
+	}
+	OBSQTDisplay::mouseReleaseEvent(event);
+}
+#endif
 
 void OBSProjector::EscapeTriggered()
 {
@@ -456,7 +790,13 @@ void OBSProjector::OpenFullScreenProjector()
 	}
 
 	int monitor = sender()->property("monitor").toInt();
+#ifdef __ANDROID__
+	const QVariant dispProp = sender()->property("androidDisplayId");
+	const int androidDisplayId = dispProp.isValid() ? dispProp.toInt() : -1;
+	SetMonitor(monitor, androidDisplayId);
+#else
 	SetMonitor(monitor);
+#endif
 
 	OBSSource source = GetSource();
 	UpdateProjectorTitle(QT_UTF8(obs_source_get_name(source)));
@@ -464,7 +804,16 @@ void OBSProjector::OpenFullScreenProjector()
 
 void OBSProjector::OpenWindowedProjector()
 {
+#ifdef __ANDROID__
+	savedAndroidDisplayId = -1;
+	savedAndroidDisplayName.clear();
+	if (IsAndroidExternalDisplay()) {
+		SetAndroidExternalDisplay(-1, {}, {});
+	}
+	show();
+#else
 	showFullScreen();
+#endif
 	showNormal();
 	setCursor(Qt::ArrowCursor);
 
@@ -472,9 +821,16 @@ void OBSProjector::OpenWindowedProjector()
 		setGeometry(prevGeometry);
 	} else {
 		resize(defaultProjectorSize(this));
+#ifdef __ANDROID__
+		CenterAndroidWindowedProjector();
+#endif
 	}
 
 	savedMonitor = -1;
+#ifdef __ANDROID__
+	attachAndroidRawTouchTracker(this);
+	SyncAndroidChromeState();
+#endif
 
 	OBSSource source = GetSource();
 	UpdateProjectorTitle(QT_UTF8(obs_source_get_name(source)));

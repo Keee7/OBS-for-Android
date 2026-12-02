@@ -5,7 +5,9 @@
 
 #include <QJniEnvironment>
 #include <QObject>
+#include <QStringList>
 #include <QWindow>
+#include <utility/AndroidJniContext.hpp>
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -19,6 +21,7 @@
 
 namespace {
 constexpr char displayHostClass[] = "com/obsproject/studio/ObsDisplayHost";
+constexpr char presentationHostClass[] = "com/obsproject/studio/ObsPresentationHost";
 
 struct DisplayTarget {
 	QObject *context;
@@ -54,6 +57,53 @@ void nativeSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint gene
 		Qt::QueuedConnection);
 }
 
+void nativePresentationSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint width, jint height,
+				      jint generation)
+{
+	std::lock_guard lock(targetsMutex);
+	const auto target = targets.find(id);
+	if (target == targets.end())
+		return;
+
+	QMetaObject::invokeMethod(
+		target->second.context,
+		[id, surface = QJniObject(surface), width, height, generation] {
+			OBSAndroidDisplay *display;
+			{
+				std::lock_guard lock(targetsMutex);
+				const auto target = targets.find(id);
+				if (target == targets.end())
+					return;
+				display = target->second.display;
+			}
+			display->surfaceChanged(surface, generation, QSize(width, height));
+		},
+		Qt::QueuedConnection);
+}
+
+void nativePresentationDismissed(JNIEnv *, jclass, jlong id)
+{
+	std::lock_guard lock(targetsMutex);
+	const auto target = targets.find(id);
+	if (target == targets.end())
+		return;
+
+	QMetaObject::invokeMethod(
+		target->second.context,
+		[id] {
+			OBSAndroidDisplay *display;
+			{
+				std::lock_guard lock(targetsMutex);
+				const auto target = targets.find(id);
+				if (target == targets.end())
+					return;
+				display = target->second.display;
+			}
+			display->dismissed();
+		},
+		Qt::QueuedConnection);
+}
+
 bool registerSurfaceCallback()
 {
 	static const bool registered = [] {
@@ -65,7 +115,61 @@ bool registerSurfaceCallback()
 	}();
 	return registered;
 }
+
+bool registerPresentationCallbacks()
+{
+	static const bool registered = [] {
+		QJniEnvironment env;
+		return env.registerNativeMethods(presentationHostClass, {
+			{ "nativeSurfaceChanged", "(JLandroid/view/Surface;III)V",
+			  reinterpret_cast<void *>(nativePresentationSurfaceChanged) },
+			{ "nativeDisplayDismissed", "(J)V",
+			  reinterpret_cast<void *>(nativePresentationDismissed) },
+		});
+	}();
+	return registered;
+}
 } // namespace
+
+QList<ObsAndroidExternalDisplay> obsAndroidExternalDisplays()
+{
+	QList<ObsAndroidExternalDisplay> result;
+	const QJniObject act = obsAndroidActivity();
+	if (!act.isValid())
+		return result;
+
+	const QJniObject arrObj = QJniObject::callStaticObjectMethod(
+		presentationHostClass, "listExternalDisplays",
+		"(Landroid/content/Context;)[Ljava/lang/String;", act.object<jobject>());
+	if (!arrObj.isValid())
+		return result;
+
+	QJniEnvironment env;
+	auto *arr = arrObj.object<jobjectArray>();
+	if (!arr)
+		return result;
+
+	const jsize len = env->GetArrayLength(arr);
+	for (jsize i = 0; i < len; ++i) {
+		jobject elem = env->GetObjectArrayElement(arr, i);
+		if (!elem)
+			continue;
+		const QString entry = QJniObject(elem).toString();
+		env->DeleteLocalRef(elem);
+
+		const QStringList parts = entry.split(QLatin1Char('|'));
+		if (parts.size() < 4)
+			continue;
+		bool okId = false, okW = false, okH = false;
+		const int displayId = parts[0].toInt(&okId);
+		const int w = parts[2].toInt(&okW);
+		const int h = parts[3].toInt(&okH);
+		if (!okId || !okW || !okH || w <= 0 || h <= 0)
+			continue;
+		result.push_back(ObsAndroidExternalDisplay{displayId, parts[1], w, h});
+	}
+	return result;
+}
 
 OBSAndroidDisplay::OBSAndroidDisplay(QObject *context, std::function<void()> changed)
 	: changed(std::move(changed))
@@ -98,8 +202,25 @@ bool OBSAndroidDisplay::attach(QWindow *window)
 	if (!view)
 		return false;
 
+	externalMode = false;
 	parent = QJniObject(view);
 	host = QJniObject(displayHostClass, "(Landroid/view/ViewGroup;J)V", parent.object(), jlong(id));
+	return host.isValid();
+}
+
+bool OBSAndroidDisplay::attachExternalDisplay(int displayId, std::function<void()> onDismissed)
+{
+	if (host.isValid())
+		return true;
+
+	const QJniObject act = obsAndroidActivity();
+	if (!act.isValid() || displayId < 0 || !registerPresentationCallbacks())
+		return false;
+
+	externalMode = true;
+	dismissedCallback = std::move(onDismissed);
+	host = QJniObject(presentationHostClass, "(Landroid/content/Context;IJ)V", act.object<jobject>(),
+			  jint(displayId), jlong(id));
 	return host.isValid();
 }
 
@@ -112,9 +233,11 @@ void *OBSAndroidDisplay::acquireWindow() const
 	return ANativeWindow_fromSurface(env.jniEnv(), surface.object());
 }
 
-void OBSAndroidDisplay::surfaceChanged(const QJniObject &nextSurface, int generation)
+void OBSAndroidDisplay::surfaceChanged(const QJniObject &nextSurface, int generation, QSize size)
 {
 	surface = nextSurface;
+	if (externalMode && !size.isEmpty())
+		externalSize = size;
 	// DisplayCreated can close the owning widget. Keep the callback and the
 	// Java host alive independently of the native display during notification.
 	const auto onChanged = changed;
@@ -123,6 +246,13 @@ void OBSAndroidDisplay::surfaceChanged(const QJniObject &nextSurface, int genera
 	// The old EGL swapchain has now been destroyed. Java can release the
 	// SurfaceTexture and its producer without abandoning a live buffer queue.
 	javaHost.callMethod<void>("releaseRetired", jint(generation));
+}
+
+void OBSAndroidDisplay::dismissed()
+{
+	const auto onDismissed = dismissedCallback;
+	if (onDismissed)
+		onDismissed();
 }
 
 void obsAndroidDisplayLog(const char *fmt, ...)

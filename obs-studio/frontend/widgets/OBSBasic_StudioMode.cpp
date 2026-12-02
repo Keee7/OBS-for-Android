@@ -479,7 +479,11 @@ void OBSBasic::DisablePreviewProgram()
 void OBSBasic::OpenStudioProgramProjector()
 {
 	int monitor = sender()->property("monitor").toInt();
+#ifdef __ANDROID__
+	OpenProjector(nullptr, monitor, ProjectorType::StudioProgram, ExtractAndroidProjectorDisplayId(sender()));
+#else
 	OpenProjector(nullptr, monitor, ProjectorType::StudioProgram);
+#endif
 }
 
 void OBSBasic::OpenStudioProgramWindow()

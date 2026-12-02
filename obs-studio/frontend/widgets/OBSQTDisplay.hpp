@@ -7,6 +7,8 @@
 #ifdef __ANDROID__
 #include <QList>
 #include <QPointer>
+#include <QSize>
+#include <functional>
 #include <memory>
 class OBSAndroidDisplay;
 #endif
@@ -54,6 +56,10 @@ public:
 
 	void OnMove();
 	void OnDisplayChange();
+#ifdef __ANDROID__
+	void SetAndroidExternalDisplay(int displayId, QSize fallbackSize, std::function<void()> onDismissed);
+	bool IsAndroidExternalDisplay() const { return androidExternalDisplayId >= 0; }
+#endif
 
 private:
 	void releaseDisplay();
@@ -64,5 +70,8 @@ private:
 	std::unique_ptr<OBSAndroidDisplay> androidDisplay;
 	QList<QPointer<QWidget>> androidWatchedAncestors;
 	bool androidSyncingGeometry = false;
+	int androidExternalDisplayId = -1;
+	QSize androidExternalFallbackSize;
+	std::function<void()> androidExternalDismissed;
 #endif
 };

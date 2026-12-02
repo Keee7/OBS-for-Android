@@ -19,6 +19,9 @@
 
 #include "OBSBasic.hpp"
 #include "OBSProjector.hpp"
+#ifdef __ANDROID__
+#include "OBSAndroidDisplay.hpp"
+#endif
 
 obs_data_array_t *OBSBasic::SaveProjectors()
 {
@@ -45,6 +48,13 @@ obs_data_array_t *OBSBasic::SaveProjectors()
 		}
 
 		obs_data_set_int(data, "monitor", projector->GetMonitor());
+#ifdef __ANDROID__
+		if (projector->GetAndroidDisplayId() >= 0) {
+			obs_data_set_int(data, "androidDisplayId", projector->GetAndroidDisplayId());
+			obs_data_set_string(data, "androidDisplayName",
+					    projector->GetAndroidDisplayName().toUtf8().constData());
+		}
+#endif
 		obs_data_set_int(data, "type", static_cast<int>(type));
 		obs_data_set_string(data, "geometry", projector->saveGeometry().toBase64().constData());
 
@@ -73,6 +83,13 @@ void OBSBasic::LoadSavedProjectors(obs_data_array_t *array)
 		SavedProjectorInfo info = {};
 
 		info.monitor = obs_data_get_int(data, "monitor");
+#ifdef __ANDROID__
+		info.androidDisplayId = obs_data_has_user_value(data, "androidDisplayId")
+						? static_cast<int>(obs_data_get_int(data, "androidDisplayId"))
+						: -1;
+		info.androidDisplayName = std::string(obs_data_get_string(data, "androidDisplayName"));
+		info.restoredFromSaved = true;
+#endif
 		info.type = static_cast<ProjectorType>(obs_data_get_int(data, "type"));
 		info.geometry = std::string(obs_data_get_string(data, "geometry"));
 		info.name = std::string(obs_data_get_string(data, "name"));
@@ -134,6 +151,14 @@ QList<QString> OBSBasic::GetProjectorMenuMonitorsFormatted()
 					   QString::number(screenGeometry.x()), QString::number(screenGeometry.y()));
 		projectorsFormatted.push_back(str);
 	}
+#ifdef __ANDROID__
+	const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+	for (const auto &ext : extDisplays) {
+		QString str = QString("%1 (HDMI/DP): %2x%3")
+				      .arg(ext.name, QString::number(ext.width), QString::number(ext.height));
+		projectorsFormatted.push_back(str);
+	}
+#endif
 	return projectorsFormatted;
 }
 
@@ -155,15 +180,100 @@ void OBSBasic::DeleteProjector(OBSProjector *projector)
 	}
 }
 
-OBSProjector *OBSBasic::OpenProjector(obs_source_t *source, int monitor, ProjectorType type)
+#ifdef __ANDROID__
+QList<std::pair<QString, int>> OBSBasic::GetProjectorMenuMonitorsAndroid()
+{
+	QList<std::pair<QString, int>> out;
+	QScreen *primary = QGuiApplication::primaryScreen();
+	if (primary) {
+		QRect screenGeometry = primary->geometry();
+		qreal screenPixelRatio = primary->devicePixelRatio();
+		QString name = primary->model().simplified();
+		if (name.length() > 1 && name.endsWith("-"))
+			name.chop(1);
+		name = name.simplified();
+		if (name.isEmpty())
+			name = QString("%1 1").arg(QTStr("Display"));
+		int screenPixelWidth = std::round((screenGeometry.width() * screenPixelRatio) * 0.5f) * 2;
+		int screenPixelHeight = std::round((screenGeometry.height() * screenPixelRatio) * 0.5f) * 2;
+		QString str = QString("%1: %2x%3 @ %4,%5")
+				      .arg(name, QString::number(screenPixelWidth), QString::number(screenPixelHeight),
+					   QString::number(screenGeometry.x()), QString::number(screenGeometry.y()));
+		out.push_back(std::make_pair(str, -1));
+	}
+	const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+	for (const auto &ext : extDisplays) {
+		QString str = QString("%1 (HDMI/DP): %2x%3")
+				      .arg(ext.name, QString::number(ext.width), QString::number(ext.height));
+		out.push_back(std::make_pair(str, ext.displayId));
+	}
+	return out;
+}
+
+int OBSBasic::ExtractAndroidProjectorDisplayId(QObject *actionSender)
+{
+	if (!actionSender)
+		return -1;
+	const QVariant dispProp = actionSender->property("androidDisplayId");
+	return dispProp.isValid() ? dispProp.toInt() : -1;
+}
+#endif
+
+OBSProjector *OBSBasic::OpenProjector(obs_source_t *source, int monitor, ProjectorType type, int androidDisplayId)
 {
 	/* seriously?  10 monitors? */
-	if (monitor > 9 || monitor > QGuiApplication::screens().size() - 1) {
+	int totalScreens = static_cast<int>(QGuiApplication::screens().size());
+#ifdef __ANDROID__
+	int targetAndroidDisplayId = -1;
+	const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+	if (androidDisplayId >= 0) {
+		for (const auto &ext : extDisplays) {
+			if (ext.displayId == androidDisplayId) {
+				targetAndroidDisplayId = ext.displayId;
+				break;
+			}
+		}
+		if (targetAndroidDisplayId < 0) {
+			return nullptr;
+		}
+	} else {
+		if (monitor < -1) {
+			return nullptr;
+		}
+		totalScreens = 1 + static_cast<int>(extDisplays.size());
+		if (monitor > 9 || monitor > totalScreens - 1) {
+			return nullptr;
+		}
+		if (monitor >= 1) {
+			targetAndroidDisplayId = extDisplays[monitor - 1].displayId;
+		}
+	}
+#else
+	Q_UNUSED(androidDisplayId);
+	if (monitor > 9 || monitor > totalScreens - 1) {
 		return nullptr;
 	}
+#endif
 
 	bool closeProjectors = config_get_bool(App()->GetUserConfig(), "BasicWindow", "CloseExistingProjectors");
 
+#ifdef __ANDROID__
+	if (closeProjectors && (targetAndroidDisplayId >= 0 || monitor > -1)) {
+		for (size_t i = projectors.size(); i > 0; i--) {
+			size_t idx = i - 1;
+			if (targetAndroidDisplayId >= 0) {
+				if (projectors[idx]->GetAndroidDisplayId() == targetAndroidDisplayId) {
+					DeleteProjector(projectors[idx]);
+				}
+			} else if (projectors[idx]->GetAndroidDisplayId() < 0 &&
+				   projectors[idx]->GetMonitor() == monitor) {
+				DeleteProjector(projectors[idx]);
+			}
+		}
+	}
+
+	OBSProjector *projector = new OBSProjector(nullptr, source, monitor, type, targetAndroidDisplayId);
+#else
 	if (closeProjectors && monitor > -1) {
 		for (size_t i = projectors.size(); i > 0; i--) {
 			size_t idx = i - 1;
@@ -173,7 +283,8 @@ OBSProjector *OBSBasic::OpenProjector(obs_source_t *source, int monitor, Project
 		}
 	}
 
-	OBSProjector *projector = new OBSProjector(nullptr, source, monitor, type);
+	OBSProjector *projector = new OBSProjector(nullptr, source, monitor, type, androidDisplayId);
+#endif
 
 	projectors.emplace_back(projector);
 
@@ -183,7 +294,11 @@ OBSProjector *OBSBasic::OpenProjector(obs_source_t *source, int monitor, Project
 void OBSBasic::OpenPreviewProjector()
 {
 	int monitor = sender()->property("monitor").toInt();
+#ifdef __ANDROID__
+	OpenProjector(nullptr, monitor, ProjectorType::Preview, ExtractAndroidProjectorDisplayId(sender()));
+#else
 	OpenProjector(nullptr, monitor, ProjectorType::Preview);
+#endif
 }
 
 void OBSBasic::OpenSourceProjector()
@@ -194,13 +309,22 @@ void OBSBasic::OpenSourceProjector()
 		return;
 	}
 
+#ifdef __ANDROID__
+	OpenProjector(obs_sceneitem_get_source(item), monitor, ProjectorType::Source,
+		      ExtractAndroidProjectorDisplayId(sender()));
+#else
 	OpenProjector(obs_sceneitem_get_source(item), monitor, ProjectorType::Source);
+#endif
 }
 
 void OBSBasic::OpenMultiviewProjector()
 {
 	int monitor = sender()->property("monitor").toInt();
+#ifdef __ANDROID__
+	OpenProjector(nullptr, monitor, ProjectorType::Multiview, ExtractAndroidProjectorDisplayId(sender()));
+#else
 	OpenProjector(nullptr, monitor, ProjectorType::Multiview);
+#endif
 }
 
 void OBSBasic::OpenSceneProjector()
@@ -211,7 +335,12 @@ void OBSBasic::OpenSceneProjector()
 		return;
 	}
 
+#ifdef __ANDROID__
+	OpenProjector(obs_scene_get_source(scene), monitor, ProjectorType::Scene,
+		      ExtractAndroidProjectorDisplayId(sender()));
+#else
 	OpenProjector(obs_scene_get_source(scene), monitor, ProjectorType::Scene);
+#endif
 }
 
 void OBSBasic::OpenPreviewWindow()
@@ -246,6 +375,42 @@ void OBSBasic::OpenSceneWindow()
 void OBSBasic::OpenSavedProjector(SavedProjectorInfo *info)
 {
 	if (info) {
+		int resolvedAndroidDisplayId = -1;
+#ifdef __ANDROID__
+		if (info->restoredFromSaved &&
+		    (info->monitor >= 1 || info->androidDisplayId >= 0 || !info->androidDisplayName.empty())) {
+			const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
+			const QString savedName = QString::fromUtf8(info->androidDisplayName.c_str());
+			if (info->androidDisplayId >= 0) {
+				for (const auto &ext : extDisplays) {
+					if (ext.displayId == info->androidDisplayId &&
+					    (savedName.isEmpty() || ext.name == savedName)) {
+						resolvedAndroidDisplayId = ext.displayId;
+						break;
+					}
+				}
+			}
+			if (resolvedAndroidDisplayId < 0 && !savedName.isEmpty()) {
+				int matchedId = -1;
+				int matchCount = 0;
+				for (const auto &ext : extDisplays) {
+					if (ext.name == savedName) {
+						matchedId = ext.displayId;
+						matchCount++;
+					}
+				}
+				if (matchCount == 1) {
+					resolvedAndroidDisplayId = matchedId;
+				}
+			}
+			if (resolvedAndroidDisplayId < 0) {
+				/* External display identity unavailable or ambiguous; skip restoring. */
+				return;
+			}
+		} else if (!info->restoredFromSaved && info->androidDisplayId >= 0) {
+			resolvedAndroidDisplayId = info->androidDisplayId;
+		}
+#endif
 		OBSProjector *projector = nullptr;
 		switch (info->type) {
 		case ProjectorType::Source:
@@ -255,11 +420,11 @@ void OBSBasic::OpenSavedProjector(SavedProjectorInfo *info)
 				return;
 			}
 
-			projector = OpenProjector(source, info->monitor, info->type);
+			projector = OpenProjector(source, info->monitor, info->type, resolvedAndroidDisplayId);
 			break;
 		}
 		default: {
-			projector = OpenProjector(nullptr, info->monitor, info->type);
+			projector = OpenProjector(nullptr, info->monitor, info->type, resolvedAndroidDisplayId);
 			break;
 		}
 		}

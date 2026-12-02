@@ -14,6 +14,29 @@ import java.util.ArrayDeque;
 /** An OBS render target in the owning QtWindow's normal Android view hierarchy. */
 public final class ObsDisplayHost implements TextureView.SurfaceTextureListener {
     private static final Handler ui = new Handler(Looper.getMainLooper());
+    private static volatile float lastRawX = Float.NaN;
+    private static volatile float lastRawY = Float.NaN;
+
+    /** Observe raw physical screen touch coordinates without intercepting Qt events. */
+    public static void attachRawTouchTracker(final View view) {
+        if (view == null)
+            return;
+        ui.post(() -> view.setOnTouchListener((v, ev) -> {
+            if (ev != null) {
+                lastRawX = ev.getRawX();
+                lastRawY = ev.getRawY();
+            }
+            return false;
+        }));
+    }
+
+    public static float getLastRawX() {
+        return lastRawX;
+    }
+
+    public static float getLastRawY() {
+        return lastRawY;
+    }
 
     private static final class Retired {
         final int generation;
