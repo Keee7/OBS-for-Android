@@ -5,6 +5,7 @@
 
 #include <QJniEnvironment>
 #include <QObject>
+#include <QPointer>
 #include <QStringList>
 #include <QWindow>
 #include <utility/AndroidJniContext.hpp>
@@ -25,7 +26,7 @@ constexpr char displayHostClass[] = "com/obsproject/studio/ObsDisplayHost";
 constexpr char presentationHostClass[] = "com/obsproject/studio/ObsPresentationHost";
 
 struct DisplayTarget {
-	QObject *context;
+	QPointer<QObject> context;
 	OBSAndroidDisplay *display;
 };
 
@@ -35,15 +36,21 @@ qint64 nextId = 0;
 
 void nativeSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint generation)
 {
-	std::lock_guard lock(targetsMutex);
-	const auto target = targets.find(id);
-	if (target == targets.end())
+	QPointer<QObject> ctx;
+	{
+		std::lock_guard lock(targetsMutex);
+		const auto target = targets.find(id);
+		if (target == targets.end())
+			return;
+		ctx = target->second.context;
+	}
+	if (!ctx)
 		return;
 
 	// Keep both the queue target and the Java Surface alive during handoff.
 	// The Android UI thread must never wait for the Qt or OBS render thread.
 	QMetaObject::invokeMethod(
-		target->second.context,
+		ctx.data(),
 		[id, surface = QJniObject(surface), generation] {
 			OBSAndroidDisplay *display;
 			{
