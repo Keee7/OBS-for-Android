@@ -224,17 +224,22 @@ void OBSBasic::UpdateContextBar(bool force)
 	 * 只跟"当前场景里有没有相机源"有关。 */
 	UpdateAndroidFlipCameraButton();
 	/* An empty source toolbar costs a full row of the phone's preview.
-	 * Evaluate before the visibility guard so selecting a source restores it. */
+	 * Defer showing until child widgets finish updating to avoid an intermediate layout pass. */
 	const bool showContextBar = config_get_bool(App()->GetUserConfig(), "BasicWindow", "ShowContextToolbars");
 	const bool compact = property("androidCompactLayout").toBool();
-	ui->contextContainer->setVisible(showContextBar && (!compact || item != nullptr));
-	if (compact && !item)
-		ClearContextBar();
-#endif
-
+	const bool wantAndroidContextBar = showContextBar && (!compact || item != nullptr);
+	if (!wantAndroidContextBar) {
+		ui->contextContainer->setVisible(false);
+		if (compact && !item)
+			ClearContextBar();
+		if (!force)
+			return;
+	}
+#else
 	if (!ui->contextContainer->isVisible() && !force) {
 		return;
 	}
+#endif
 
 	if (item) {
 		obs_source_t *source = obs_sceneitem_get_source(item);
@@ -315,6 +320,10 @@ void OBSBasic::UpdateContextBar(bool force)
 		ui->sourceFiltersButton->setText("");
 		ui->sourceInteractButton->setText("");
 	}
+
+#ifdef __ANDROID__
+	ui->contextContainer->setVisible(wantAndroidContextBar);
+#endif
 }
 
 void OBSBasic::ShowContextBar()

@@ -1014,7 +1014,8 @@ OBSApp::OBSApp(int &argc, char **argv, profiler_name_store_t *store)
 	// A Java QtWindow can host multiple QWidget editors. Mark every Qt focus
 	// change so the IME bridge never treats a different editor as a duplicate.
 	connect(this, &QGuiApplication::focusObjectChanged, this, [](QObject *) {
-		QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsImeFocus", "focusChanged", "()V");
+		QJniObject::callStaticMethod<void>("org/qtproject/qt/android/QtInputDelegate",
+						 "notifyFocusObjectChanged", "()V");
 	});
 
 #endif

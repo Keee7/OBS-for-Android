@@ -1506,7 +1506,114 @@ void gs_android_external_texture_destroy(gs_android_external_texture_t *texture)
 }
 #endif
 
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
+#ifdef __ANDROID__
+
+/* Keep the public symbols for Android plugins built against earlier releases.
+ * These operations are unsupported on Android and do not reach the backend. */
+gs_texture_t *gs_texture_create_from_dmabuf(unsigned int width, unsigned int height, uint32_t drm_format,
+					    enum gs_color_format color_format, uint32_t n_planes, const int *fds,
+					    const uint32_t *strides, const uint32_t *offsets, const uint64_t *modifiers)
+{
+	UNUSED_PARAMETER(width);
+	UNUSED_PARAMETER(height);
+	UNUSED_PARAMETER(drm_format);
+	UNUSED_PARAMETER(color_format);
+	UNUSED_PARAMETER(n_planes);
+	UNUSED_PARAMETER(fds);
+	UNUSED_PARAMETER(strides);
+	UNUSED_PARAMETER(offsets);
+	UNUSED_PARAMETER(modifiers);
+
+	blog(LOG_ERROR, "gs_texture_create_from_dmabuf: DRM framebuffer import is not available on Android");
+	return NULL;
+}
+
+bool gs_query_dmabuf_capabilities(enum gs_dmabuf_flags *dmabuf_flags, uint32_t **drm_formats, size_t *n_formats)
+{
+	if (dmabuf_flags) {
+		*dmabuf_flags = GS_DMABUF_FLAG_NONE;
+	}
+	if (drm_formats) {
+		*drm_formats = NULL;
+	}
+	if (n_formats) {
+		*n_formats = 0;
+	}
+
+	return false;
+}
+
+bool gs_query_dmabuf_modifiers_for_format(uint32_t drm_format, uint64_t **modifiers, size_t *n_modifiers)
+{
+	UNUSED_PARAMETER(drm_format);
+
+	if (modifiers) {
+		*modifiers = NULL;
+	}
+	if (n_modifiers) {
+		*n_modifiers = 0;
+	}
+
+	return false;
+}
+
+gs_texture_t *gs_texture_create_from_pixmap(uint32_t width, uint32_t height, enum gs_color_format color_format,
+					    uint32_t target, void *pixmap)
+{
+	UNUSED_PARAMETER(width);
+	UNUSED_PARAMETER(height);
+	UNUSED_PARAMETER(color_format);
+	UNUSED_PARAMETER(target);
+	UNUSED_PARAMETER(pixmap);
+
+	blog(LOG_ERROR, "gs_texture_create_from_pixmap: X11 pixmaps are not available on Android");
+	return NULL;
+}
+
+bool gs_query_sync_capabilities(void)
+{
+	return false;
+}
+
+gs_sync_t *gs_sync_create(void)
+{
+	return NULL;
+}
+
+gs_sync_t *gs_sync_create_from_syncobj_timeline_point(int syncobj_fd, uint64_t timeline_point)
+{
+	UNUSED_PARAMETER(syncobj_fd);
+	UNUSED_PARAMETER(timeline_point);
+	return NULL;
+}
+
+void gs_sync_destroy(gs_sync_t *sync)
+{
+	UNUSED_PARAMETER(sync);
+}
+
+bool gs_sync_export_syncobj_timeline_point(gs_sync_t *sync, int syncobj_fd, uint64_t timeline_point)
+{
+	UNUSED_PARAMETER(sync);
+	UNUSED_PARAMETER(syncobj_fd);
+	UNUSED_PARAMETER(timeline_point);
+	return false;
+}
+
+bool gs_sync_signal_syncobj_timeline_point(int syncobj_fd, uint64_t timeline_point)
+{
+	UNUSED_PARAMETER(syncobj_fd);
+	UNUSED_PARAMETER(timeline_point);
+	return false;
+}
+
+bool gs_sync_wait(gs_sync_t *sync)
+{
+	UNUSED_PARAMETER(sync);
+	return false;
+}
+
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
 
 gs_texture_t *gs_texture_create_from_dmabuf(unsigned int width, unsigned int height, uint32_t drm_format,
 					    enum gs_color_format color_format, uint32_t n_planes, const int *fds,

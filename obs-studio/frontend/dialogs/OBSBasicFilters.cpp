@@ -75,9 +75,6 @@ OBSBasicFilters::OBSBasicFilters(QWidget *parent, OBSSource source_)
 	 * 把高度让给滤镜列表和属性区。 */
 	ui->rightLayout->setMinimumHeight(0);
 	ui->preview->setMinimumHeight(androidPreviewMinHeight(this));
-
-	/* 尺寸在 show 之前就定好，避免"先大后小"闪一下（见 android-window-fit.hpp）。 */
-	androidFitTopLevelToScreen(this);
 #endif
 
 	ui->asyncFilters->setItemDelegate(new VisibilityItemDelegate(ui->asyncFilters));

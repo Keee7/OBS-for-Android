@@ -52,14 +52,9 @@ void OBSBasic::ConnectAndroidWindowSignals()
 		connect(wh, &QWindow::visibleChanged, this, [this](bool visible) {
 			if (!visible)
 				return;
-			UpdateAndroidSafeAreaMargins();
-			update();
-			QTimer::singleShot(150, this, [this] {
-				UpdateAndroidSafeAreaMargins();
-				ResizeAndroidDocks();
-				if (isVisible())
-					update();
-			});
+			ScheduleAndroidWindowRefresh();
+			if (androidLayoutResizeTimer)
+				androidLayoutResizeTimer->start();
 		});
 		connect(wh, &QWindow::screenChanged, this, [this](QScreen *scr) {
 			ConnectAndroidScreenSignals(scr);
@@ -68,6 +63,23 @@ void OBSBasic::ConnectAndroidWindowSignals()
 				androidLayoutResizeTimer->start();
 		});
 	}
+}
+
+void OBSBasic::ScheduleAndroidWindowRefresh()
+{
+	if (androidWindowRefreshPending)
+		return;
+	androidWindowRefreshPending = true;
+	QMetaObject::invokeMethod(
+		this,
+		[this] {
+			androidWindowRefreshPending = false;
+			if (isVisible()) {
+				UpdateAndroidSafeAreaMargins();
+				update();
+			}
+		},
+		Qt::QueuedConnection);
 }
 
 void OBSBasic::UpdateAndroidSafeAreaMargins()
@@ -94,7 +106,11 @@ void OBSBasic::InitAndroidResponsiveLayout()
 	androidLayoutResizeTimer = new QTimer(this);
 	androidLayoutResizeTimer->setSingleShot(true);
 	androidLayoutResizeTimer->setInterval(120);
-	connect(androidLayoutResizeTimer, &QTimer::timeout, this, &OBSBasic::ResizeAndroidDocks);
+	connect(androidLayoutResizeTimer, &QTimer::timeout, this, [this] {
+		ResizeAndroidDocks();
+		if (isVisible())
+			update();
+	});
 	ConnectAndroidScreenSignals(screen());
 	androidMainDocks = {ui->sourcesDock, ui->scenesDock, ui->mixerDock, ui->transitionsDock, controlsDock};
 	for (QDockWidget *dock : androidMainDocks) {
@@ -122,17 +138,8 @@ void OBSBasic::InitAndroidResponsiveLayout()
 			SaveAndroidSessionState();
 			return;
 		}
-		if (state == Qt::ApplicationActive && isVisible()) {
-			QMetaObject::invokeMethod(
-				this,
-				[this] {
-					if (isVisible()) {
-						UpdateAndroidSafeAreaMargins();
-						update();
-					}
-				},
-				Qt::QueuedConnection);
-		}
+		if (state == Qt::ApplicationActive && isVisible())
+			ScheduleAndroidWindowRefresh();
 	});
 	ensurePolished();
 	UpdateAndroidSafeAreaMargins();
@@ -356,17 +363,8 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 {
 	const auto type = event->type();
 	if (androidObservedWindow && watched == androidObservedWindow) {
-		if (type == QEvent::Expose && androidObservedWindow->isExposed()) {
-			QMetaObject::invokeMethod(
-				this,
-				[this] {
-					if (isVisible()) {
-						UpdateAndroidSafeAreaMargins();
-						update();
-					}
-				},
-				Qt::QueuedConnection);
-		}
+		if (type == QEvent::Expose && androidObservedWindow->isExposed())
+			ScheduleAndroidWindowRefresh();
 		return OBSMainWindow::eventFilter(watched, event);
 	}
 	if (androidDraggedDock && watched == androidDraggedDock &&

@@ -7,7 +7,6 @@
 #include <widgets/OBSAndroidDisplay.hpp>
 #include <util/base.h>
 
-#include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QAbstractScrollArea>
 #include <QAbstractSlider>
@@ -28,12 +27,12 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QMenu>
-#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
@@ -47,17 +46,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
-/* Android 触摸/按键补齐。平台把事件送进来了，但 OBS 那套桌面语义没人接 ——
- * 所以合在一个 app 级事件过滤器里：
- * ① 长按 = 右键。Android 上 Qt 把触摸转成鼠标事件，TapAndHold 手势在 QWidget 这条路上
- * 没人接、不会出上下文菜单，而 OBS 的场景/源/混音器菜单全挂在 customContextMenuRequested 上，
- * 没有右键就永远点不出来。
- * 不拦原始事件：按下照常发给控件（选中、滚动行为都不变），只是同时起一个计时器；到点还没松手
- * 也没滑出阈值，就照 Qt 处理 Key_Menu 的做法，给"最近的声明了上下文菜单策略的祖先控件"送一条
- * QContextMenuEvent(Mouse)。触发后的那次松手**只在真的弹起了菜单时**吞掉（免得给列表补一次"点击"）；
- * 什么都没弹就照常交回控件 —— 否则长按等于把按钮的 clicked 吃掉，见 fire() 的返回值注释。
- * ② 返回键 = Escape，见下面 KeyPress 那一格。
- * 不用 Q_OBJECT：只要 eventFilter 虚函数 + 成员 QTimer，省掉一次 moc。 */
+/* Android 上把长按转换成 Qt 上下文菜单事件，把独立窗口的返回键转换成 Escape。 */
 /* 把顶层窗口压进屏幕可用区（全局兜底）。
  *
  * OBS 的对话框尺寸按桌面设计，手机横屏可用区更小，底部按钮和右侧内容会落在屏外、点不到。
@@ -294,32 +283,7 @@ static void fitPopupToSafeArea(QWidget *popup, const QWidget *anchor, int paddin
 {
 	if (!popup || !popup->isVisible())
 		return;
-	const QWidget *ref = anchor ? anchor : popup;
-	const QScreen *scr = ref->screen() ? ref->screen()
-					   : (ref->window() ? ref->window()->screen() : QGuiApplication::primaryScreen());
-	if (!scr)
-		return;
-	QRect available = scr->availableGeometry();
-	const QWindow *host = nullptr;
-	if (anchor && anchor->window())
-		host = anchor->window()->windowHandle();
-	else if (popup->windowHandle() && popup->windowHandle()->transientParent())
-		host = popup->windowHandle()->transientParent();
-	else if (QWidget *active = QApplication::activeWindow())
-		host = active->windowHandle();
-	if (host) {
-		// Dialogs and menus can open near screen edges or in narrow multi-window bounds.
-		while (host->transientParent()) {
-			host = host->transientParent();
-		}
-		const QMargins safe = obsAndroidWindowSafeMargins(host, scr);
-		available = available.intersected(host->geometry().marginsRemoved(safe));
-	} else {
-		const QMargins safe = obsAndroidWindowSafeMargins(nullptr, scr);
-		available = available.marginsRemoved(safe);
-	}
-	if (paddingPx > 0)
-		available = available.marginsRemoved(QMargins(paddingPx, paddingPx, paddingPx, paddingPx));
+	const QRect available = androidAvailablePopupRect(popup, anchor, paddingPx);
 	if (available.isEmpty())
 		return;
 
@@ -347,6 +311,17 @@ static void fitComboBoxPopup(QWidget *popup, const QComboBox *combo)
 	QAbstractItemView *view = combo->view();
 	flickScrollerForArea(view);
 	view->scrollTo(view->currentIndex());
+}
+
+static void fitAndroidPopup(QWidget *pw)
+{
+	if (!pw || !pw->isVisible())
+		return;
+	if (const auto *combo = comboBoxForPopup(pw)) {
+		fitComboBoxPopup(pw, combo);
+	} else if (qobject_cast<QMenu *>(pw)) {
+		fitPopupToSafeArea(pw, pw->parentWidget(), 0, false);
+	}
 }
 
 class AndroidTouchScrollGuard : public QObject {
@@ -801,11 +776,19 @@ protected:
 				return true;
 			}
 			break;
+		case QEvent::Polish: {
+			auto *pw = qobject_cast<QWidget *>(watched);
+			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
+				clampTopLevelToScreen(pw);
+			break;
+		}
 		case QEvent::Show:
 		case QEvent::Hide:
 		case QEvent::Close:
 		case QEvent::Expose: {
 			QWidget *pw = static_cast<QWidget *>(watched);
+			if (longPressMenuShown && ev->type() == QEvent::Show && qobject_cast<QMenu *>(pw))
+				*longPressMenuShown = true;
 			if (!pw->isWindow() || pw == static_cast<OBSApp *>(qApp)->GetMainWindow())
 				break;
 			const Qt::WindowFlags flags = pw->windowFlags();
@@ -824,14 +807,11 @@ protected:
 
 			/* 等 Qt 完成布局后，约束下拉框、上下文菜单和普通对话框的位置。 */
 			if (ev->type() == QEvent::Show) {
+				if (pw->windowType() == Qt::Popup)
+					fitAndroidPopup(pw);
 				QTimer::singleShot(0, pw, [pw] {
 					if (pw->windowType() == Qt::Popup) {
-						const auto *combo = comboBoxForPopup(pw);
-						if (combo && pw->isVisible()) {
-							fitComboBoxPopup(pw, combo);
-						} else if (qobject_cast<QMenu *>(pw) && pw->isVisible()) {
-							fitPopupToSafeArea(pw, pw->parentWidget(), 0, false);
-						}
+						fitAndroidPopup(pw);
 						return;
 					}
 					clampTopLevelToScreen(pw);
@@ -928,9 +908,7 @@ protected:
 				/* 只有真的弹起了菜单才吞这发松手。吞的理由（对列表那类成立）：既不给它补一次
 				 * "点击"，也不让它以为按键还开着。但**没弹出任何东西的长按**本来就是"一次按得
 				 * 久一点的点击" —— 一律吞掉就把只有 `clicked` 一个入口的按钮判了死刑。 */
-				if (!fire())
-					return false;
-				return true;
+				return showLongPressMenu();
 			}
 			break;
 		default:
@@ -943,113 +921,31 @@ private:
 	static constexpr int HOLD_MS = 500;
 	static constexpr int MOVE_SLOP = 24;
 
-	/* 返回值 = "这发长按真的立起过菜单吗"。松手分支要用（见 eventFilter 里 MouseButtonRelease
-	 * 那段）：立过才吞松手，没立就把它交回控件 —— 否则只有 `clicked` 一个入口的按钮
-	 * 在手指按久一点时变成"点了没反应"。三条出口各自量耗时 > 0 就算立过 ——
-	 * OBS 的菜单结尾是阻塞的 popup.exec()，同毫秒返回的那条路根本没弹东西。 */
-	bool fire()
+	bool showLongPressMenu()
 	{
-		QWidget *w = target.data();
-		if (!w)
+		QWidget *receiver = target.data();
+		target.clear();
+		if (!receiver || !receiver->isVisible() || QApplication::activePopupWidget())
 			return false;
 
-		/* 按下事件落在的是 QAbstractScrollArea 的 viewport，而策略设在列表控件自己身上；
-		 * 往上找到那个声明了策略的祖先，pos 也按它的坐标系给 —— OBS 的 handler 里是 itemAt(pos)。
-		 * 另外补一次**向下的几何落点**：预览区的 `Qt::CustomContextMenu` 设在它**自己身上**
-		 * （`forms/OBSBasic.ui:240`），既不在 w 上、也不在 w 的祖先里 ⇒ 只往上爬永远找不到它。
-		 * `childAt` 是纯几何的下钻（不看事件派发怎么选接收者），拿同一个 pressGlobal 在 w 的子树里
-		 * 再落一次点。**只在往下落空了之后才走老路** `policyUp(w->parentWidget())`。 */
-		auto policyUp = [](QWidget *x) {
-			while (x) {
-				const Qt::ContextMenuPolicy policy = x->contextMenuPolicy();
-				if (policy == Qt::CustomContextMenu || policy == Qt::ActionsContextMenu)
-					return x;
-				x = x->parentWidget();
-			}
-			return static_cast<QWidget *>(nullptr);
-		};
-		QWidget *const hit = w->childAt(w->mapFromGlobal(pressGlobal));
-		QWidget *menu = hit ? policyUp(hit) : nullptr;
-		if (!menu)
-			menu = policyUp(w->parentWidget());
-		if (!menu)
-			menu = w;
+		/* Android may deliver a press over the native preview to the main window. */
+		if (QWidget *hit = receiver->childAt(receiver->mapFromGlobal(pressGlobal)))
+			receiver = hit;
 
-		/* 日志里补 objectName、几何、是否顶层窗及所属顶层窗的 objectName：只有 className 时
-		 * 无法区分"长按没触发"和"触发了但控件没挂菜单"，也自证不了接收者身份 ——
-		 * 预览中心的落点报的就是 OBSBasic，可落点其实在显示面自己的原生子窗里。
-		 * 这些字段一律追加在行尾，前缀格式保持不变。 */
-		const QRect wGeo = w->geometry();
-		const QWidget *wWin = w->window();
-		blog(LOG_DEBUG,
-		     "AndroidInputFilter: 长按菜单目标 %s@(%d,%d) -> %s%s [obj='%s' geo=%dx%d+%d+%d isWindow=%d root='%s']",
-		     w->metaObject()->className(), pressGlobal.x(), pressGlobal.y(), menu->metaObject()->className(),
-		     menu == w ? "（回退为事件源控件）" : "", qUtf8Printable(w->objectName()), wGeo.width(),
-		     wGeo.height(), wGeo.x(), wGeo.y(), int(w->isWindow()),
-		     qUtf8Printable(wWin ? wWin->objectName() : QString()));
-
-		const QString hitDesc = hit ? QStringLiteral("'%1' %2").arg(hit->objectName(),
-									     QString::fromUtf8(
-										     hit->metaObject()->className()))
-					    : QStringLiteral("none");
-		const QByteArray hitUtf8 = hitDesc.toUtf8();
-		const QByteArray tailUtf8 =
-			(menu == w ? QStringLiteral("（未匹配到上下文菜单策略持有者）") : QString()).toUtf8();
-		blog(LOG_DEBUG, "AndroidInputFilter: 长按命中 childAt=%s，采用='%s'%s", hitUtf8.constData(),
-		     qUtf8Printable(menu->objectName()), tailUtf8.constData());
-
-		/* 坐标系：QAbstractScrollArea 那一类（SourceTree/SceneTree 都是）的
-		 * `customContextMenuRequested` 按 Qt 文档给的是 **viewport 系**坐标 —— OBS 的 handler 里
-		 * 就是 `itemAt(pos)`，而 `menu` 是带 2px 边框的外层控件。照外层算会整体偏一个边框宽，
-		 * 行边界上这一偏还会选错行。 */
-		QWidget *coordBase = menu;
-		if (QAbstractScrollArea *scroll = qobject_cast<QAbstractScrollArea *>(menu))
-			coordBase = scroll->viewport();
-		const QPoint local = coordBase->mapFromGlobal(pressGlobal);
-		QContextMenuEvent ce(QContextMenuEvent::Mouse, local, pressGlobal);
-		QElapsedTimer held;
-		held.start();
-		QApplication::sendEvent(menu, &ce);
-		const long long spent = (long long)held.elapsed();
-		blog(LOG_DEBUG, "AndroidInputFilter: QContextMenuEvent 返回耗时=%lldms，活动弹出菜单=%s", spent,
-		     qApp->activePopupWidget() ? "存在" : "无");
-
-		if (spent > 0)
-			return true; // 阻塞过 = 菜单真的立起来过
-		{
-			blog(LOG_DEBUG, "AndroidInputFilter: 事件未打开菜单，触发 customContextMenuRequested(%d,%d)",
-			     local.x(), local.y());
-			QElapsedTimer held2;
-			held2.start();
-			const bool ok = QMetaObject::invokeMethod(menu, "customContextMenuRequested",
-								  Q_ARG(QPoint, local));
-			const long long spent2 = (long long)held2.elapsed();
-			if (ok && spent2 > 0) {
-				blog(LOG_DEBUG, "AndroidInputFilter: customContextMenuRequested 已处理（耗时=%lldms）",
-				     spent2);
-				return true;
-			}
-			blog(LOG_DEBUG,
-			     "AndroidInputFilter: customContextMenuRequested 未触发菜单（ok=%d，耗时=%lldms），尝试发送右键事件至 %s",
-			     ok, spent2, w->metaObject()->className());
-			QElapsedTimer held3;
-			held3.start();
-			QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(pressGlobal),
-					  Qt::RightButton, Qt::RightButton, Qt::NoModifier);
-			QApplication::sendEvent(w, &press); // 到这里阻塞，直到菜单被点掉
-			QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(pressGlobal),
-					    Qt::RightButton, Qt::NoButton, Qt::NoModifier);
-			QApplication::sendEvent(w, &release);
-			const long long spent3 = (long long)held3.elapsed();
-			blog(LOG_DEBUG, "AndroidInputFilter: 右键菜单已关闭（耗时=%lldms）", spent3);
-			return spent3 > 0;
-		}
+		/* Qt applies the widget policies and routes scroll-area viewport events
+		 * through the owner with the viewport position intact. */
+		QContextMenuEvent event(QContextMenuEvent::Mouse, receiver->mapFromGlobal(pressGlobal), pressGlobal);
+		bool menuShown = false;
+		QScopedValueRollback watch(longPressMenuShown, &menuShown);
+		QApplication::sendEvent(receiver, &event);
+		return menuShown;
 	}
 
 	QTimer timer{this};
 	QPointer<QWidget> target;
 	QPoint pressGlobal;
 	bool armed = false;
+	bool *longPressMenuShown = nullptr;
 	bool backEaten = false;
 	QPointer<QComboBox> comboPress; // 这发按下落在组合框上（松手时据此决定吃不吃）
 };

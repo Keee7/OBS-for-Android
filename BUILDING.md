@@ -87,6 +87,8 @@ NDK="$NDK_ROOT" bash deps-android/build.sh arm64-v8a
 bash scripts/build-frontend-apk-wsl.sh
 ```
 
+[scripts/build-frontend-apk-wsl.sh](scripts/build-frontend-apk-wsl.sh) accepts `[configure|build|all]` (defaults to `build`), `--skip-verify` (or `SKIP_VERIFY=1`, skips Gradle `lintVitalRelease` and post-build APK checks), `-j N` / `--jobs N` (or `JOBS=N`), and automatically enables `ccache` when found on `PATH` (`CCACHE_DIR` defaults to `$HOME/.ccache`; pass `--no-ccache` or `USE_CCACHE=0` to disable).
+
 CMake, Ninja and the host tools must be on PATH. Install the `nlohmann_json` CMake package (3.11+) in the dependency prefix if it is missing. The automated build installs it for you. To refresh the AV1 software decoder in an older prefix, run `NDK="$NDK_ROOT" bash deps-android/build.sh arm64-v8a aom ffmpeg --clean` before packaging.
 
 For HTTPS, SRT, RIST and DASH playback in Media Sources, install Meson on the host and refresh an older dependency prefix with `bash deps-android/fetch.sh` and `NDK="$NDK_ROOT" bash deps-android/build.sh arm64-v8a ffmpeg`. This builds FFmpeg with Mbed TLS, SRT, librist and libxml2.
@@ -96,18 +98,19 @@ For 10-bit x265 and AV1, rebuild an older prefix with `NDK="$NDK_ROOT" bash deps
 ### Native Windows Build
 
 #### 1. Tool and Dependency Layout
-The Windows build script [scripts/build-frontend-apk-windows.ps1](scripts/build-frontend-apk-windows.ps1) accepts `-ToolsRoot` (defaults to a `build-tools` directory adjacent to the repository):
+The Windows build script [scripts/build-frontend-apk-windows.ps1](scripts/build-frontend-apk-windows.ps1) accepts `-ToolsRoot` (defaults to a `build-tools` directory adjacent to the repository) and honors `ANDROID_SDK_ROOT`, `ANDROID_NDK_ROOT` and `JAVA_HOME` when set:
 
 ```text
 build-tools/
-  android-sdk/                  # Contains platforms/android-36 and build-tools/36.0.0
-  ndk/android-ndk-r30/           # Windows NDK r30
+  android-sdk/                  # Contains platforms/android-36, build-tools/36.0.0, and optional ndk/30.0.16248370/
+  ndk/android-ndk-r30/          # Fallback Windows NDK r30 layout if android-sdk/ndk/30.0.16248370 is absent
   Qt/6.12.0/android_arm64_v8a/  # Qt Android ARM64
   Qt/6.12.0/msvc2022_64/        # Host Qt with bin/androiddeployqt.exe
   jdk-21/                       # JDK 21 (or jdk-21.x; falls back to jdk-17*)
   gradle/gradle-9.5.1/          # Gradle
   cmake/cmake-3.31.6-windows-x86_64/
   ninja/                        # ninja.exe
+  ccache/ccache.exe             # Optional compiler cache (or discovered via PATH)
   android-deps-ffmpeg8/arm64-v8a/       # Precompiled ARM64 native headers and libraries
 ```
 
@@ -124,6 +127,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
 * `-Action build`: Native C/C++ compilation only.
 * `-Action package`: Incremental native build, asset staging, Qt IME patching, Gradle packaging, 16 KB alignment and signing.
 * `-Action all`: Executes the entire end-to-end pipeline. Output APK is placed in `releases/`.
+* `-Jobs`: Parallel compilation jobs (defaults to CPU logical processor count).
+* `-SkipVerify`: Optional switch for local iteration that skips Gradle `lintVitalRelease` and post-packaging verification checks (`apksigner`, `zipalign`, `verify-android-apk.py`, etc.).
+* `ccache` is enabled automatically when `ccache` is found on `PATH` or at `<ToolsRoot>/ccache/ccache.exe` (`CCACHE_DIR` defaults to `<ToolsRoot>/ccache-cache`). Other toolchain defaults come from [scripts/toolchain-versions.env](scripts/toolchain-versions.env) and can be overridden via `-QtVersion`, `-GradleVersion`, or `-CompileSdkVersion`.
 
 ### Signing and Release Packaging
 
@@ -185,7 +191,9 @@ cat build-fe-arm64-v8a-ci/.final-apk-path
 
 ### WSL / Linux 已有工具链
 
-按 [已有工具链命令](#existing-toolchain) 设置 SDK、NDK、Qt、JDK 和 Gradle 路径。先构建 `deps-android/prebuilt/arm64-v8a/` 依赖前缀，再运行 WSL 打包脚本。若前缀缺少 `nlohmann_json` CMake 包，需先安装 3.11 或更新版本。自动化脚本会安装该依赖。旧前缀需要同时重编 AOM 和 FFmpeg 才能加入 AV1 软解。
+按 [已有工具链命令](#existing-toolchain) 设置 SDK、NDK、Qt、JDK 和 Gradle 路径。先构建 `deps-android/prebuilt/arm64-v8a/` 依赖前缀，再运行 WSL 打包脚本。[scripts/build-frontend-apk-wsl.sh](scripts/build-frontend-apk-wsl.sh) 支持 `[configure|build|all]`（默认 `build`）、`--skip-verify`（或 `SKIP_VERIFY=1`，跳过 `lintVitalRelease` 与打包后 APK 校验）、`-j N` / `--jobs N`（或 `JOBS=N`），并在 `PATH` 存在 `ccache` 时自动启用编译缓存（`CCACHE_DIR` 默认 `$HOME/.ccache`，可用 `--no-ccache` 或 `USE_CCACHE=0` 关闭）。
+
+若前缀缺少 `nlohmann_json` CMake 包，需先安装 3.11 或更新版本。自动化脚本会安装该依赖。旧前缀需要同时重编 AOM 和 FFmpeg 才能加入 AV1 软解。
 
 如需为旧依赖前缀补齐媒体源的 HTTPS、SRT、RIST 和 DASH 拉流支持，先在构建主机安装 Meson，再运行 `bash deps-android/fetch.sh` 和 `NDK="$NDK_ROOT" bash deps-android/build.sh arm64-v8a ffmpeg`。构建 FFmpeg 时会一并构建 Mbed TLS、SRT、librist 和 libxml2。
 
@@ -194,18 +202,19 @@ cat build-fe-arm64-v8a-ci/.final-apk-path
 ### Windows 环境原生构建
 
 #### 1. 工具与依赖目录结构
-Windows 构建脚本 [scripts/build-frontend-apk-windows.ps1](scripts/build-frontend-apk-windows.ps1) 接受 `-ToolsRoot` 参数（默认为同级或指定路径下的 `build-tools` 目录）：
+Windows 构建脚本 [scripts/build-frontend-apk-windows.ps1](scripts/build-frontend-apk-windows.ps1) 接受 `-ToolsRoot` 参数（默认为同级或指定路径下的 `build-tools` 目录），并优先读取已设置的 `ANDROID_SDK_ROOT`、`ANDROID_NDK_ROOT` 与 `JAVA_HOME` 环境变量：
 
 ```text
 build-tools/
-  android-sdk/                  # 包含 platforms/android-36 与 build-tools/36.0.0
-  ndk/android-ndk-r30/           # Windows 版 NDK r30
+  android-sdk/                  # 包含 platforms/android-36、build-tools/36.0.0 与可选 ndk/30.0.16248370/
+  ndk/android-ndk-r30/          # 若未安装 android-sdk/ndk/30.0.16248370，兼容回退到旧版 NDK 目录
   Qt/6.12.0/android_arm64_v8a/  # Qt Android ARM64
   Qt/6.12.0/msvc2022_64/        # Qt 宿主工具 (含 androiddeployqt.exe)
   jdk-21/                       # JDK 21（或 jdk-21.x；兼容回退到 jdk-17*）
   gradle/gradle-9.5.1/          # Gradle
   cmake/cmake-3.31.6-windows-x86_64/
   ninja/                        # ninja.exe
+  ccache/ccache.exe             # 可选编译缓存（也可从 PATH 自动探测）
   android-deps-ffmpeg8/arm64-v8a/       # 预编译好的 ARM64 原生头文件与库
 ```
 
@@ -220,8 +229,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
 
 * `-Action configure`：仅进行工具链探测与 CMake 配置检查；
 * `-Action build`：仅执行 C/C++ 原生模块编译；
-* `-Action package`：增量编译、资源暂存、Qt 补丁、Gradle 打包、16 KB 对齐与签名。
-* `-Action all`：一键执行完整流程。最终安装包输出至 `releases/` 目录。
+* `-Action package`：增量编译、资源暂存、Qt 补丁、Gradle 打包、16 KB 对齐与签名；
+* `-Action all`：一键执行完整流程。最终安装包输出至 `releases/` 目录；
+* `-Jobs`：指定并行编译线程数（默认使用逻辑 CPU 核心数）；
+* `-SkipVerify`：可选开关，用于本地快速迭代，跳过 Gradle `lintVitalRelease` 与打包后的校验（`apksigner`、`zipalign`、`verify-android-apk.py` 等）；
+* `ccache`：在 `PATH` 或 `<ToolsRoot>/ccache/ccache.exe` 存在时自动启用（`CCACHE_DIR` 默认 `<ToolsRoot>/ccache-cache`）。其余工具链默认版本来自 [scripts/toolchain-versions.env](scripts/toolchain-versions.env)，必要时可通过 `-QtVersion`、`-GradleVersion`、`-CompileSdkVersion` 覆盖。
 
 ### 签名与发布配置
 

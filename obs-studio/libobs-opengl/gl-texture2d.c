@@ -78,13 +78,21 @@ gs_texture_t *device_texture_create(gs_device_t *device, uint32_t width, uint32_
 				    enum gs_color_format color_format, uint32_t levels, const uint8_t **data,
 				    uint32_t flags)
 {
+	const GLenum internal_format = convert_gs_internal_format(color_format);
+#ifdef __ANDROID__
+	if (internal_format == GL_NONE) {
+		blog(LOG_ERROR, "device_texture_create: unsupported GLES format %d", color_format);
+		return NULL;
+	}
+#endif
+
 	struct gs_texture_2d *tex = bzalloc(sizeof(struct gs_texture_2d));
 	tex->base.device = device;
 	tex->base.type = GS_TEXTURE_2D;
 	tex->base.format = color_format;
 	tex->base.levels = levels;
 	tex->base.gl_format = convert_gs_upload_format(color_format);
-	tex->base.gl_internal_format = convert_gs_internal_format(color_format);
+	tex->base.gl_internal_format = internal_format;
 	tex->base.gl_type = get_gl_format_type(color_format);
 	tex->base.gl_target = GL_TEXTURE_2D;
 	tex->base.is_dynamic = (flags & GS_DYNAMIC) != 0;
@@ -289,8 +297,11 @@ bool gs_texture_is_rect(const gs_texture_t *tex)
 		return false;
 	}
 
-	const struct gs_texture_2d *tex2d = (const struct gs_texture_2d *)tex;
-	return tex2d->base.gl_target == GL_TEXTURE_RECTANGLE;
+#ifdef __ANDROID__
+	return false;
+#else
+	return tex->gl_target == GL_TEXTURE_RECTANGLE;
+#endif
 }
 
 void *gs_texture_get_obj(gs_texture_t *tex)

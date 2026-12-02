@@ -116,6 +116,14 @@ gs_texture_t *device_voltexture_create(gs_device_t *device, uint32_t width, uint
 				       enum gs_color_format color_format, uint32_t levels, const uint8_t *const *data,
 				       uint32_t flags)
 {
+	const GLenum internal_format = convert_gs_internal_format(color_format);
+#ifdef __ANDROID__
+	if (internal_format == GL_NONE) {
+		blog(LOG_ERROR, "device_voltexture_create: unsupported GLES format %d", color_format);
+		return NULL;
+	}
+#endif
+
 	struct gs_texture_3d *tex = bzalloc(sizeof(struct gs_texture_3d));
 	tex->base.device = device;
 	tex->base.type = GS_TEXTURE_3D;
@@ -126,7 +134,7 @@ gs_texture_t *device_voltexture_create(gs_device_t *device, uint32_t width, uint
 	 * format=GL_BGRA_EXT 配 sized internal format 会被 GLES 驱动直接拒成 INVALID_OPERATION，
 	 * 也就是显式失败而不是静默错色。 */
 	tex->base.gl_format = convert_gs_format(color_format);
-	tex->base.gl_internal_format = convert_gs_internal_format(color_format);
+	tex->base.gl_internal_format = internal_format;
 	tex->base.gl_type = get_gl_format_type(color_format);
 	tex->base.gl_target = GL_TEXTURE_3D;
 	tex->base.is_dynamic = (flags & GS_DYNAMIC) != 0;

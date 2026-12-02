@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 import zipfile
 
-ROOT = Path(__file__).resolve().parents[2]
 PATCH_DIR = Path(__file__).resolve().parent
 JAVA_REL_DIR = Path('src/android/jar/src/org/qtproject/qt/android')
 JAVA_PATCHES = (
@@ -22,7 +21,6 @@ JAVA_PATCHES = (
     ('QtRootLayout.java', PATCH_DIR / 'qt-6.12.0-root-layout.patch'),
     ('QtWindowInsetsController.java', PATCH_DIR / 'qt-6.12.0-window-insets.patch'),
 )
-FOCUS = ROOT / 'obs-studio/frontend/cmake/android/java/com/obsproject/studio/ObsImeFocus.java'
 QT_VERSION = '6.12.0'
 ORIGINAL_CLASS_HASHES = {
     'org/qtproject/qt/android/QtInputDelegate.class': 'a8c74ad15a1a2a96a95e3363b09a7196906ca1e4b98335c4d70386de57a49fad',
@@ -73,7 +71,7 @@ def main():
             classes.mkdir()
             subprocess.run([str(args.javac), '-encoding', 'UTF-8', '-source', '17', '-target', '17',
                             '-classpath', os.pathsep.join((str(args.jar.resolve()), str(args.android_jar.resolve()))),
-                            '-d', str(classes), *(str(java_dir / name) for name, _ in JAVA_PATCHES), str(FOCUS)], check=True)
+                            '-d', str(classes), *(str(java_dir / name) for name, _ in JAVA_PATCHES)], check=True)
             replacements = {p.relative_to(classes).as_posix(): p.read_bytes()
                             for p in classes.rglob('*.class')
                             if p.relative_to(classes).as_posix().startswith(CLASS_PREFIXES)}

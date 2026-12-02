@@ -247,10 +247,7 @@ bool SetDisplayAffinitySupported(void)
 	return false;
 }
 
-/* Qt 6.9.3 的 QStyleHints 只有 colorScheme()，没有高对比度开关（桌面版同样没有，
- * 所以 x11 才去查 XDG portal）。Android 的高对比度文字要读 Settings.Secure，
- * 得等 Java 胶水层（计划 3-5）再实现；返回 false 的效果只是不强制切到
- * com.obsproject.System 高对比主题，功能不受影响。 */
+/* The Android frontend currently leaves high-contrast theme selection to the user. */
 bool HighContrastEnabled()
 {
 	return false;

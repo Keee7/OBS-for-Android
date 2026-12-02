@@ -685,6 +685,7 @@ bool obs_android_finish_replay_document(const char *uri, bool publish)
 }
 
 static const struct obs_android_browser_host *browser_host;
+static obs_android_browser_create_with_audio_fn browser_audio_factory;
 void obs_android_set_browser_host(const struct obs_android_browser_host *host) { browser_host = host; }
 void *obs_android_browser_create(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
 				 bool transparent, bool reroute_audio, bool desktop_mode, bool fit_width)
@@ -693,6 +694,20 @@ void *obs_android_browser_create(uint32_t texture, uint32_t width, uint32_t heig
  return h && h->create ? h->create(texture, width, height, url, css, transparent, reroute_audio, desktop_mode,
 				   fit_width)
 		       : NULL;
+}
+void obs_android_set_browser_audio_factory(obs_android_browser_create_with_audio_fn create)
+{
+	browser_audio_factory = create;
+}
+
+void *obs_android_browser_create_with_audio(uint32_t texture, uint32_t width, uint32_t height, const char *url,
+					    const char *css, bool transparent, bool desktop_mode, bool fit_width,
+					    obs_android_browser_audio_cb cb, void *param)
+{
+	if (cb && browser_audio_factory)
+		return browser_audio_factory(texture, width, height, url, css, transparent, desktop_mode, fit_width,
+					     cb, param);
+	return obs_android_browser_create(texture, width, height, url, css, transparent, false, desktop_mode, fit_width);
 }
 int obs_android_browser_update(void *handle, float transform[16])
 {

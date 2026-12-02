@@ -15,6 +15,8 @@ from zipfile import BadZipFile, ZipFile
 REQUIRED = {
     'libobs_arm64-v8a.so': set(),
     'liblibobs.so': {'obs_android_set_browser_host', 'obs_android_browser_create',
+                     'obs_android_browser_read_audio', 'obs_android_browser_create_with_audio',
+                     'obs_android_set_browser_audio_factory',
                      'obs_android_get_java_vm', 'obs_android_set_java_vm',
                      'obs_source_draw_async_frame', 'obs_android_set_screen_gpu_host',
                      'obs_android_screen_gpu_create', 'obs_android_screen_gpu_update', 'obs_android_screen_gpu_destroy',
@@ -33,11 +35,12 @@ REQUIRED = {
 IMPORTED = {
     'android-capture.so': {'obs_source_output_video', 'obs_source_set_async_unbuffered'},
     'obs-ffmpeg.so': {'obs_android_get_java_vm', 'obs_android_storage_open'},
-    'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_storage_open'},
+    'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_storage_open',
+                           'obs_android_set_browser_audio_factory'},
     'android-screen.so': {'obs_android_screen_capture_error', 'obs_source_draw_async_frame',
                           'obs_android_screen_gpu_create', 'obs_android_screen_gpu_update', 'obs_android_screen_gpu_destroy'},
     'android-mediacodec.so': {'gs_android_encoder_surface_create', 'gs_android_encoder_surface_submit'},
-    'android-browser.so': {'obs_android_browser_create', 'obs_android_browser_touch',
+    'android-browser.so': {'obs_android_browser_create_with_audio', 'obs_android_browser_touch',
                            'gs_android_external_texture_create'},
 }
 PERMISSIONS = {'android.permission.INTERNET', 'android.permission.RECORD_AUDIO', 'android.permission.CAMERA',

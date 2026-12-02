@@ -34,7 +34,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <utility/android-window-fit.hpp>
 #endif
 
 #ifdef _WIN32
@@ -137,7 +136,6 @@ OBSBasicInteraction::OBSBasicInteraction(QWidget *parent, OBSSource source_)
 	setWindowTitle(QTStr("Basic.InteractionWindow").arg(QT_UTF8(name)));
 #ifdef __ANDROID__
 	titleLabel->setText(windowTitle());
-	androidFitTopLevelToScreen(this);
 #endif
 
 	auto addDrawCallback = [this]() {

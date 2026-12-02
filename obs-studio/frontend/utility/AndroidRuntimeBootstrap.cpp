@@ -36,6 +36,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <fstream>
@@ -53,12 +54,9 @@ using namespace std;
 namespace {
 
 /* 应用私有 files 目录。
- * 首选 QStandardPaths —— 壳工程 obs_smoke.cpp 走的就是它，实测拿到
- * /data/user/0/org.qtproject.example.obs_shell/files。但那次调用发生在 QApplication
- * 已经存在之后，本轮发生在 OBSApp 构造之前，"没有 QCoreApplication 实例时它还给不给值"
- * 是没测过的，所以配一条不依赖 Qt 的退路：Android 上 /proc/self/cmdline 的第一个
- * NUL 结尾串就是包名，私有目录固定是 /data/user/0/<包名>/files。
- * 走的是哪条都会打进日志，别让它变成看不见的分叉。 */
+ * 首选 QStandardPaths::AppDataLocation（Qt 在 Android 上按当前用户与包名解析）。
+ * 仅在 QApplication 构造前拿不到值时，按进程包名和 UID 用户段回退到
+ * /data/user/<userId>/<包名>/files，避免写死主用户 0 影响多用户或工作资料。 */
 QString privateFilesDir()
 {
 	const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -76,7 +74,8 @@ QString privateFilesDir()
 		BOOT_LOGE("无法从 /proc/self/cmdline 读取包名，跳过资源解包");
 		return QString();
 	}
-	return QStringLiteral("/data/user/0/%1/files").arg(QString::fromStdString(pkg));
+	const unsigned userId = static_cast<unsigned>(getuid()) / 100000u;
+	return QStringLiteral("/data/user/%1/%2/files").arg(userId).arg(QString::fromStdString(pkg));
 }
 
 /* 为嵌入在 libobs_<abi>.so 中的 Qt 资源生成二进制指纹：

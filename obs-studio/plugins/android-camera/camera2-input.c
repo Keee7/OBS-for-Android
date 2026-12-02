@@ -32,8 +32,7 @@
 //
 // 为什么权限要绕一条 libobs 总线、而不是插件自己问：插件 .so 只链 libobs、没有 JavaVM，
 // 而 checkSelfPermission 只长在 Java 的 Context 上。总线定义见 libobs/obs-android.h 的
-// P-17 那段，注册方是前端的 OBSAndroidPermissions.cpp（不是 android-shell —— 那套 USB/音频
-// 宿主至今没进前端，见 plan.md §五 S2 那条待办）。
+// 相机权限段，由前端 OBSAndroidPermissions.cpp 注册。
 
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraDevice.h>
@@ -46,6 +45,8 @@
    NdkImageReader.h 会带进 ANativeWindow 的声明，不需要单独 include android/native_window.h。 */
 #include <media/NdkImageReader.h>
 #include <media/NdkImage.h>
+#include <android/data_space.h>
+#include <dlfcn.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -87,7 +88,7 @@
  *   所以"设备被收走了"这件事只能由视频线程从这个计数上量出来 —— 失联后的恢复延迟就等于这一个数。
  * RETRY_BACKOFF：重开失败（最常见是别的应用正占着 = ACAMERA_ERROR_CAMERA_IN_USE）之后下一次
  *   尝试的间隔，1 s 起翻倍、封顶 5 s。不给退避的话 tick 会以帧率反复 openCamera：相机是独占设备，
- *   这样敲门既抢不过别人，又会把日志刷爆（plan.md 里 P-8 那笔"日志量"的账不该由我再加一条）。 */
+ *   反复请求无法抢占其他应用，还会频繁记录失败。 */
 #define FRAME_STALL_NS (2000ULL * 1000000ULL)
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 5000ULL
@@ -148,7 +149,10 @@ struct camera2_source {
 
 	char camera_id[CAMERA_ID_LEN];  // "" = 交给 facing_pref 挑第一台
 	int facing_pref;                // -1 不挑 / 0 前 / 1 后
-	int color_space_pref;           // enum video_colorspace
+	volatile long color_space_pref; // enum video_colorspace
+	volatile long color_range_pref; // enum video_range_type
+	uint8_t *chroma;
+	size_t chroma_capacity;
 
 	/* d 腿的四件偏好（0 = 自动）。它们只是**意图**：真正下发前一定拿设备自己那张表验一遍，
 	 * 表外的一律退回自动档并 WARNING —— 从别的机型拷过来的场景 JSON、或者换了一台相机，
@@ -659,23 +663,58 @@ static void scan_plane(const uint8_t *p, int32_t row, int32_t w, int32_t h, int3
 	*avg = n ? (double) sum / (double) n : 0.0;
 }
 
-/* 一帧 YUV_420_888 → obs_source_output_video。三处必须照设备给的值算，不能想当然：
- *   - 行距 rowStride 可以大于宽度（对齐后的值），所以每行的起点是 y*rowStride；
- *   - U/V 的 pixelStride **不保证是 1**：=2 时是半平面（NV21/NV12 那一族，色度交织）。
- *     这一档直接按 libobs 的 NV12 交出去、**不写反交织循环**，依据是头里那两条保证而不是"这台吐的是 NV12"：
- *     NdkImage.h:162-163 "plane #1 is always U (Cb), plane #2 is always V (Cr)"，NdkImage.h:168-170
- *     "U/V planes are guaranteed to have the same row stride and pixel stride" ⇒ 从**U 平面那个指针**
- *     按 stride 2 读出来必然是 Cb,Cr,Cb,Cr… 这台 HAL 自己存的是 NV12 还是 NV21 都一样（NV21 时系统给
- *     的 U 指针本就落在交织区第 2 个字节上）。**别照"NV21 所以要换 U/V"去'修'它** —— 换了才是色度反相。
- *     少一次全帧遍历拷贝，也少一处只有真机才撞得到的分支；
- *   - 裁剪矩形 right/bottom 是**开区间**，且平面指针加上裁剪偏移后要重新按 dataLength 核边界
- *     （越界读在手机上表现成"预览偶发花一格"，最难查）。
- * 色彩矩阵这一段不是可选的：obs-source.c:2445-2453 无条件把 frame->color_matrix 塞进转换着色器，
- * full_range=false 时连 color_range_min/max 也一起喂（:2454-2458），而着色器第一句就是
- * clamp(yuv, color_range_min, color_range_max)（data/format_conversion.effect:564）
- * ⇒ 全零的 frame 会把每一钳到 0 再乘零矩阵，**画面纯黑**。
- * （struct obs_source_frame out = {0} 这种写法在仓里另有一处：android-capture 的 YUYV 分支，
- *  本轮已照 linux-v4l2/v4l2-input.c:128 那个先例一并修掉，见 plan.md 那条产品账。） */
+/* AImage plane lengths can stop at the last sample without including row padding. */
+static bool crop_plane(int length, int row_stride, int pixel_stride, int left, int top, int width, int height,
+		       size_t *offset)
+{
+	if (length <= 0 || row_stride <= 0 || pixel_stride <= 0 || left < 0 || top < 0 || width <= 0 || height <= 0)
+		return false;
+
+	const uint64_t column = (uint64_t)left * pixel_stride;
+	const uint64_t row_end = column + (uint64_t)(width - 1) * pixel_stride + 1;
+	const uint64_t last_end = ((uint64_t)top + height - 1) * row_stride + row_end;
+	if (row_end > (uint64_t)row_stride || last_end > (uint64_t)length)
+		return false;
+
+	if (offset)
+		*offset = (size_t)((uint64_t)top * row_stride + column);
+	return true;
+}
+
+static void pack_uv(uint8_t *dst, const uint8_t *u, const uint8_t *v, int row_stride, int width, int height)
+{
+	for (int row = 0; row < height; row++) {
+		for (int col = 0; col < width; col++) {
+			dst[2 * col] = u[2 * col];
+			dst[2 * col + 1] = v[2 * col];
+		}
+		dst += 2 * width;
+		if (row + 1 < height) {
+			u += row_stride;
+			v += row_stride;
+		}
+	}
+}
+
+static media_status_t (*get_image_dataspace)(const AImage *, int32_t *);
+static pthread_once_t image_dataspace_once = PTHREAD_ONCE_INIT;
+
+static void load_image_dataspace(void)
+{
+	/* AImage_getDataSpace was introduced in API 34. */
+	get_image_dataspace = (media_status_t(*)(const AImage *, int32_t *))dlsym(RTLD_DEFAULT, "AImage_getDataSpace");
+}
+
+static void camera2_frame_color(int32_t dataspace, enum video_colorspace *cs, enum video_range_type *range)
+{
+	/* Camera2 defaults to JFIF (Rec. 601 matrix, full range) for YUV_420_888. */
+	if (*cs == VIDEO_CS_DEFAULT)
+		*cs = (dataspace & ADATASPACE_STANDARD_MASK) == ADATASPACE_STANDARD_BT709 ? VIDEO_CS_709 : VIDEO_CS_601;
+	if (*range == VIDEO_RANGE_DEFAULT)
+		*range = (dataspace & ADATASPACE_RANGE_MASK) == ADATASPACE_RANGE_LIMITED ? VIDEO_RANGE_PARTIAL
+										     : VIDEO_RANGE_FULL;
+}
+
 static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *image)
 {
 	struct obs_source_frame out = {0};
@@ -691,8 +730,11 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 		       (AImage_getPlaneRowStride(image, 0, &y_row) == AMEDIA_OK) &&
 		       (AImage_getPlaneData(image, 1, &u, &u_len) == AMEDIA_OK) &&
 		       (AImage_getPlaneRowStride(image, 1, &u_row) == AMEDIA_OK) &&
-		       (AImage_getPlanePixelStride(image, 1, &u_px) == AMEDIA_OK);
-	if (!meta_ok || planes != 3 || fw <= 0 || fh <= 0 || y_row <= 0 || u_row <= 0) {
+		       (AImage_getPlanePixelStride(image, 1, &u_px) == AMEDIA_OK) &&
+		       (AImage_getPlaneData(image, 2, &v, &v_len) == AMEDIA_OK) &&
+		       (AImage_getPlaneRowStride(image, 2, &v_row) == AMEDIA_OK) &&
+		       (AImage_getPlanePixelStride(image, 2, &v_px) == AMEDIA_OK);
+	if (!meta_ok || planes != 3 || fw <= 0 || fh <= 0 || !y || !u || !v) {
 		drop_frame(c, "读 AImage 元数据失败或平面数不是 3", fw, planes);
 		return;
 	}
@@ -721,72 +763,61 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 	}
 
 	const int32_t half_cw = cw / 2, half_ch = ch / 2;
-	const int32_t y_base = l + t * y_row;
-	if (y_base + (ch - 1) * y_row + cw > y_len) {
-		drop_frame(c, "Y 平面按裁剪后不够读", y_base, y_len);
+	size_t y_base, u_base, v_base;
+	if (!crop_plane(y_len, y_row, 1, l, t, cw, ch, &y_base)) {
+		drop_frame(c, "Y 平面按裁剪后不够读", y_row, y_len);
+		return;
+	}
+	if ((u_px != 1 && u_px != 2) || v_px != u_px || v_row != u_row ||
+	    !crop_plane(u_len, u_row, u_px, l / 2, t / 2, half_cw, half_ch, &u_base) ||
+	    !crop_plane(v_len, v_row, v_px, l / 2, t / 2, half_cw, half_ch, &v_base)) {
+		drop_frame(c, "色度平面行距、步长或长度无效", u_px, v_px);
 		return;
 	}
 
-	const bool planar = (u_px == 1);
+	out.data[0] = y + y_base;
+	out.linesize[0] = (uint32_t)y_row;
+	out.data[1] = u + u_base;
+	out.linesize[1] = (uint32_t)u_row;
+	const bool planar = u_px == 1;
+	bool packed = false;
 	if (planar) {
-		if (AImage_getPlaneData(image, 2, &v, &v_len) != AMEDIA_OK ||
-		    AImage_getPlaneRowStride(image, 2, &v_row) != AMEDIA_OK ||
-		    AImage_getPlanePixelStride(image, 2, &v_px) != AMEDIA_OK || v_px != 1 || v_row <= 0) {
-			drop_frame(c, "V 平面读不到或不是全平面（pixelStride!=1）", u_px, v_px);
-			return;
-		}
-		const int32_t u_base = (l / 2) + (t / 2) * u_row;
-		const int32_t v_base = (l / 2) + (t / 2) * v_row;
-		if (u_base + (half_ch - 1) * u_row + half_cw > u_len ||
-		    v_base + (half_ch - 1) * v_row + half_cw > v_len) {
-			drop_frame(c, "色度平面按裁剪后不够读", u_len, v_len);
-			return;
-		}
-
 		out.format = VIDEO_FORMAT_I420;
-		out.data[0] = y + y_base;
-		out.data[1] = u + u_base;
 		out.data[2] = v + v_base;
-		out.linesize[0] = (uint32_t) y_row;
-		out.linesize[1] = (uint32_t) u_row;
-		out.linesize[2] = (uint32_t) v_row;
-	} else if (u_px == 2) {
-		/* 半平面：一个交织的 UV 平面，一行是 half_cw 个采样点 × 2 字节 = cw 字节。
-		 * 边界只核到最后一个 **U 字节**（uv_base + (half_ch-1)*u_row + 2*(half_cw-1)），
-		 * 不把末尾的 V 字节算进 u_len：真机实测（HA2Q0SW1，1920x1080）U 平面报的
-		 * dataLength = 宽*高/2 - 1 = 1036799，比"按 U 指针读满整帧"正好少 1 ——
-		 * 交织缓冲的最后一个字节是 V 平面的，长度各报各的。按 NdkImage.h 的保证
-		 * （U/V 同 row/pixel stride、pixelStride=2 即同一块交织分配），那个字节就在
-		 * 同一块内存里，读它不越界；把 1 字节之差当成"不够读"会把每一帧都丢掉
-		 * （症状：送出 0 帧、看门狗每 2 秒按失联重开）。 */
-		const int32_t uv_base = 2 * (l / 2) + (t / 2) * u_row;
-		if (uv_base + (half_ch - 1) * u_row + 2 * (half_cw - 1) >= u_len) {
-			drop_frame(c, "交织 UV 平面按裁剪后不够读", uv_base, u_len);
-			return;
-		}
-
-		out.format = VIDEO_FORMAT_NV12;
-		out.data[0] = y + y_base;
-		out.data[1] = u + uv_base;
-		out.linesize[0] = (uint32_t) y_row;
-		out.linesize[1] = (uint32_t) u_row;
+		out.linesize[2] = (uint32_t)v_row;
 	} else {
-		drop_frame(c, "色度 pixelStride 既不是 1 也不是 2", u_px, planes);
-		return;
+		out.format = VIDEO_FORMAT_NV12;
+		/* Pixel stride 2 also occurs with VU ordering or separate planes. */
+		if ((uintptr_t)(v + v_base) != (uintptr_t)out.data[1] + 1 ||
+		    !crop_plane(u_len, u_row, 1, 2 * (l / 2), t / 2, cw, half_ch, NULL)) {
+			const size_t size = (size_t)cw * half_ch;
+			if (size > c->chroma_capacity) {
+				c->chroma = brealloc(c->chroma, size);
+				c->chroma_capacity = size;
+			}
+			pack_uv(c->chroma, out.data[1], v + v_base, u_row, half_cw, half_ch);
+			out.data[1] = c->chroma;
+			out.linesize[1] = (uint32_t)cw;
+			packed = true;
+		}
 	}
 
-	out.width = (uint32_t) cw;
-	out.height = (uint32_t) ch;
+	out.width = (uint32_t)cw;
+	out.height = (uint32_t)ch;
 	out.timestamp = os_gettime_ns();
-	/* Android 相机给的 8bit YUV 按 limited(16-235) 处理；真机上若出现系统性色偏，
-	 * 属性页那个"色彩矩阵"下拉就是留给这件事的（改档不用重打包）。
-	 * 这与 plan.md §五 uvc-input.c 那条同源，也与 §六 的编码像素色彩语义是同一笔账。 */
-	out.full_range = false;
-	if (!video_format_get_parameters_for_format((enum video_colorspace) c->color_space_pref, VIDEO_RANGE_PARTIAL,
-						    out.format, out.color_matrix, out.color_range_min,
-						    out.color_range_max))
-		blog(LOG_WARNING, "android-camera: 无法获取色彩矩阵（cs=%d，fmt=0x%x），已回退为 BT.601",
-		     c->color_space_pref, (unsigned) out.format);
+	int32_t dataspace = ADATASPACE_UNKNOWN;
+	if (get_image_dataspace && get_image_dataspace(image, &dataspace) != AMEDIA_OK)
+		dataspace = ADATASPACE_UNKNOWN;
+	enum video_colorspace cs = (enum video_colorspace)os_atomic_load_long(&c->color_space_pref);
+	enum video_range_type range = (enum video_range_type)os_atomic_load_long(&c->color_range_pref);
+	camera2_frame_color(dataspace, &cs, &range);
+	out.full_range = range == VIDEO_RANGE_FULL;
+	out.trc = VIDEO_TRC_SRGB;
+	if (!video_format_get_parameters_for_format(cs, range, out.format, out.color_matrix,
+						    out.color_range_min, out.color_range_max)) {
+		drop_frame(c, "无法获取相机色彩矩阵", cs, out.format);
+		return;
+	}
 
 	/* src 是回调在进入工作区时取的强引用，不是 c->source：c->source 只在源存活期间有效，
 	 * 而这条线程可能活过源销毁（见 reader-ctx.h）。 */
@@ -806,16 +837,16 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 		uint8_t ymn, ymx, umn, umx, vmn, vmx;
 		double yavg, uavg, vavg;
 		blog(LOG_INFO,
-		     "android-camera: 第 %llu 帧（输出=%ux%u，fmt=%s，行距 Y=%d/U=%d，裁剪=(%d,%d,%d,%d)，原始=%dx%d）",
-		     (unsigned long long) c->frames_out, (unsigned) cw, (unsigned) ch,
-		     planar ? "I420" : "NV12", y_row, u_row, crop.left, crop.top, crop.right, crop.bottom, fw, fh);
+		     "android-camera: 第 %llu 帧（输出=%ux%u，fmt=%s，行距 Y=%u/U=%u，裁剪=(%d,%d,%d,%d)，原始=%dx%d，色彩=%s/%s，dataspace=0x%08x）",
+		     (unsigned long long)c->frames_out, (unsigned)cw, (unsigned)ch,
+		     planar ? "I420" : packed ? "NV12 (repacked)" : "NV12", out.linesize[0], out.linesize[1],
+		     crop.left, crop.top, crop.right, crop.bottom, fw, fh, cs == VIDEO_CS_601 ? "Rec.601" : "Rec.709",
+		     out.full_range ? "Full" : "Limited", (unsigned int)dataspace);
 
-		/* 统计的是交出去的那块区域（裁剪后、按各自行距与 pixelStride 走），
-		 * 跟 obs_source_output_video 看到的是同一批字节。半平面时 V 落在 U 起点 +1。 */
 		scan_plane(out.data[0], y_row, cw, ch, 1, &ymn, &ymx, &yavg);
-		scan_plane(out.data[1], u_row, half_cw, half_ch, planar ? 1 : 2, &umn, &umx, &uavg);
-		scan_plane(planar ? out.data[2] : out.data[1] + 1, planar ? v_row : u_row, half_cw, half_ch,
-			   planar ? 1 : 2, &vmn, &vmx, &vavg);
+		scan_plane(out.data[1], out.linesize[1], half_cw, half_ch, planar ? 1 : 2, &umn, &umx, &uavg);
+		scan_plane(planar ? out.data[2] : out.data[1] + 1, planar ? v_row : (int32_t)out.linesize[1],
+			   half_cw, half_ch, planar ? 1 : 2, &vmn, &vmx, &vavg);
 		blog(LOG_INFO,
 		     "android-camera: 第 %llu 帧像素统计：Y=[%u,%u] 均值=%.1f | U=[%u,%u] 均值=%.1f | V=[%u,%u] 均值=%.1f",
 		     (unsigned long long) c->frames_out, (unsigned) ymn, (unsigned) ymx, yavg, (unsigned) umn,
@@ -1207,7 +1238,7 @@ static void close_capture(struct camera2_source *c, const char *why)
  *      frontend/widgets/OBSAndroidPermissions.cpp）。本文件只按答案开/拆，不自己记一份
  *      "现在是前台还是后台"—— 与 e 腿那颗前后置按钮同一个形状：真相一份，别处声明。
  *      为什么必须交还：Activity 停到后台后窗口没了而设备还占着，下次进应用就是
- *      ACAMERA_ERROR_CAMERA_IN_USE（本条是 plan.md 里 P-17 立案时点名的硬约束）。
+ *      ACAMERA_ERROR_CAMERA_IN_USE。
  *   2) **这一段和 activate/deactivate/update 在同一根线程上**：obs_source_video_tick 里
  *      "activate_refs 跳变就调 activate/deactivate"（obs-source.c:1440-1461）与末尾那句
  *      video_tick 是一次调用的前后脚，而它整体跑在 obs-video.c 的视频线程上。
@@ -1292,6 +1323,7 @@ static void camera2_get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "camera_id", "");
 	obs_data_set_default_int(settings, "facing", -1);
 	obs_data_set_default_int(settings, "colorspace", VIDEO_CS_DEFAULT);
+	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 	/* d 腿：这两把都是**串**而不是拆成四个 int —— 属性下拉是一把 key 对一个控件，而串本身人眼可读
 	 * （"1280x720" / "10-30"）。空串 = 自动。 */
 	obs_data_set_default_string(settings, "cap_size", "");
@@ -1306,11 +1338,11 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 	const long long f = obs_data_get_int(settings, "facing");
 	data->facing_pref = (f == ACAMERA_LENS_FACING_FRONT || f == ACAMERA_LENS_FACING_BACK) ? (int) f : -1;
 
-	/* settings 是磁盘上可被手改的输入：越界的 colorspace 会让 push_frame 里那次
-	 * video_format_get_parameters_for_format 走到没有分支的 default、拿不到矩阵，
-	 * 症状正是文件头说的"画面纯黑"。所以按枚举边界夹回 DEFAULT，不照单全收。 */
 	const long long cs = obs_data_get_int(settings, "colorspace");
-	data->color_space_pref = (cs >= VIDEO_CS_DEFAULT && cs <= VIDEO_CS_2100_HLG) ? (int) cs : (int) VIDEO_CS_DEFAULT;
+	os_atomic_set_long(&data->color_space_pref, cs == VIDEO_CS_601 || cs == VIDEO_CS_709 ? (long)cs : VIDEO_CS_DEFAULT);
+	const long long range = obs_data_get_int(settings, "color_range");
+	os_atomic_set_long(&data->color_range_pref,
+			   range == VIDEO_RANGE_PARTIAL || range == VIDEO_RANGE_FULL ? (long)range : VIDEO_RANGE_DEFAULT);
 
 	/* 分辨率/帧率两档同样是被手改过的磁盘输入：解析不出来（空串 = 自动、写了"auto"、只写了一个数）
 	 * 一律归 0/0 = 自动档，而不是报错。至于"这一档这台相机到底有没有"，那是 resolve_* 拿着设备表
@@ -1335,6 +1367,7 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 
 static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 {
+	pthread_once(&image_dataspace_once, load_image_dataspace);
 	struct camera2_source *data = bzalloc(sizeof(*data));
 	data->source = source;
 	data->facing_pref = -1;
@@ -1381,6 +1414,7 @@ static void camera2_destroy(void *data)
 	if (c->manager)
 		ACameraManager_delete(c->manager);
 	pthread_mutex_destroy(&c->mtx);
+	bfree(c->chroma);
 	bfree(c);
 }
 
@@ -1590,6 +1624,12 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_list_add_int(cs, obs_module_text("ColorSpace.601"), VIDEO_CS_601);
 	obs_property_list_add_int(cs, obs_module_text("ColorSpace.709"), VIDEO_CS_709);
 	obs_property_set_long_description(cs, obs_module_text("ColorSpace.Description"));
+
+	obs_property_t *range = obs_properties_add_list(props, "color_range", obs_module_text("ColorRange"),
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(range, obs_module_text("ColorRange.CameraDefault"), VIDEO_RANGE_DEFAULT);
+	obs_property_list_add_int(range, obs_module_text("ColorRange.Partial"), VIDEO_RANGE_PARTIAL);
+	obs_property_list_add_int(range, obs_module_text("ColorRange.Full"), VIDEO_RANGE_FULL);
 
 	if (c) {
 		struct dstr state;

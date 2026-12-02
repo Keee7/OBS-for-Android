@@ -1,8 +1,14 @@
 #!/bin/bash
 # WSL 版前端 APK 构建（arm64 专用）。
 #
+#   bash scripts/build-frontend-apk-wsl.sh [configure|build|all] [--skip-verify] [--no-ccache] [-j N]
 #   bash scripts/build-frontend-apk-wsl.sh            构建 + 签名 + 校验
 #   bash scripts/build-frontend-apk-wsl.sh configure  只跑 CMake configure（快速验证 CMake 改动）
+#
+# 可选参数 / 环境变量：
+#   --skip-verify / SKIP_VERIFY=1   跳过 lintVitalRelease、未签名包检查及 apksigner/zipalign 复核
+#   --no-ccache  / USE_CCACHE=0     禁用 ccache（默认检测到 ccache 即启用，CCACHE_DIR 默认 $HOME/.ccache）
+#   -j N / --jobs N / JOBS=N        并行编译线程数（默认 $(nproc)）
 #
 # 与 Windows 版的差异：
 #   - 路径全部在 WSL home（~/obsd），无 AGP 非 ASCII 路径问题，无需 /d/obsd 联接
@@ -11,7 +17,74 @@
 # 环境来自 ~/.obs-android-env.sh（工具链部署脚本生成）。
 set -uo pipefail
 
-ACT="${1:-build}"
+ACT=""
+SKIP_VERIFY="${SKIP_VERIFY:-0}"
+USE_CCACHE="${USE_CCACHE:-1}"
+JOBS="${JOBS:-}"
+
+usage() {
+  cat <<'EOF'
+Usage: bash scripts/build-frontend-apk-wsl.sh [configure|build|all] [options]
+  configure        Run CMake configure only
+  build | all      Configure, build, package, sign, and verify APK (default)
+  --skip-verify    Skip lintVitalRelease and post-build APK verification (or SKIP_VERIFY=1)
+  --no-ccache      Disable ccache compiler launcher (or USE_CCACHE=0)
+  -j, --jobs N     Parallel ninja build jobs (default: nproc, or JOBS=N)
+  -h, --help       Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    configure|build|all)
+      if [ -n "$ACT" ]; then
+        echo "FATAL: 重复指定动作参数：$1（已指定 $ACT）" >&2
+        exit 1
+      fi
+      ACT="$1"
+      shift
+      ;;
+    --skip-verify)
+      SKIP_VERIFY=1
+      shift
+      ;;
+    --no-ccache)
+      USE_CCACHE=0
+      shift
+      ;;
+    -j|--jobs)
+      [ $# -ge 2 ] || { echo "FATAL: $1 需要传入正整数参数" >&2; exit 1; }
+      JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#*=}"
+      shift
+      ;;
+    -j[0-9]*)
+      JOBS="${1#-j}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "FATAL: 未知参数：$1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+ACT="${ACT:-build}"
+if [ -z "$JOBS" ]; then
+  JOBS="$(nproc)"
+fi
+case "$JOBS" in
+  ''|*[!0-9]*|0) echo "FATAL: JOBS 必须为正整数（当前：$JOBS）" >&2; exit 1 ;;
+esac
+
 API="${API:-29}"
 ABI=arm64-v8a
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -64,15 +137,42 @@ if [ -f "$BUILD_DIR/CMakeCache.txt" ] && grep -aq 'Windows\\\|C:/\|D:/' "$BUILD_
   rm -rf "$BUILD_DIR"
 fi
 
+CCACHE_BIN=""
+if [ "$USE_CCACHE" = "1" ] && command -v ccache >/dev/null 2>&1; then
+  CCACHE_BIN="$(command -v ccache)"
+  export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
+  export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros,locale}"
+  mkdir -p "$CCACHE_DIR"
+fi
+
 echo "########## WSL APK 构建 $(date '+%F %T') ##########"
 echo "cmake : $(cmake --version | head -1)"
 echo "ninja : $(ninja --version)"
 echo "gradle: $(gradle --version 2>/dev/null | awk '/^Gradle /{print $2; exit}')"
 echo "Qt    : $QT/android_arm64_v8a  host=$HOST"
 echo "NDK   : $NDK"
-echo "ABI   : $ABI  API=$API  构建目录=$BUILD_DIR"
+echo "ABI   : $ABI  API=$API  JOBS=$JOBS  SKIP_VERIFY=$SKIP_VERIFY  构建目录=$BUILD_DIR"
+if [ -n "$CCACHE_BIN" ]; then
+  echo "ccache: $CCACHE_BIN (CCACHE_DIR=$CCACHE_DIR)"
+else
+  echo "ccache: disabled"
+fi
 
 # ---- configure ----
+CCACHE_CMAKE_ARGS=()
+if [ -n "$CCACHE_BIN" ]; then
+  CCACHE_CMAKE_ARGS=(
+    "-DCMAKE_C_COMPILER_LAUNCHER=$CCACHE_BIN"
+    "-DCMAKE_CXX_COMPILER_LAUNCHER=$CCACHE_BIN"
+  )
+else
+  CCACHE_CMAKE_ARGS=(
+    "-UCMAKE_C_COMPILER_LAUNCHER"
+    "-UCMAKE_CXX_COMPILER_LAUNCHER"
+  )
+fi
+
 cmake -S "$ROOT/obs-studio" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI="$ABI" \
@@ -95,7 +195,8 @@ cmake -S "$ROOT/obs-studio" -B "$BUILD_DIR" -G Ninja \
   -DOBS_ANDROID_WEBSOCKET_DEPS_DIR="${OBS_ANDROID_WEBSOCKET_DEPS_DIR:-$ROOT/../build-tools/sources/obs-websocket-deps}" \
   -DANDROID_SDK_ROOT="$SDK" \
   -DOBS_ANDROID_COMPILE_SDK_VERSION="$COMPILE_SDK_VERSION" \
-  -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" 2>&1 | tee "$LOGDIR/fe-$ABI-apk-configure-wsl.log" | tail -25
+  -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" \
+  "${CCACHE_CMAKE_ARGS[@]}" 2>&1 | tee "$LOGDIR/fe-$ABI-apk-configure-wsl.log" | tail -25
 CFG=${PIPESTATUS[0]}
 echo "=== configure exit=$CFG ==="
 [ "$CFG" = 0 ] || exit 1
@@ -103,30 +204,38 @@ echo "=== configure exit=$CFG ==="
 
 # ---- 整树构建 ----
 echo "=== build 整树（日志 $LOG） ==="
-cmake --build "$BUILD_DIR" -j"$(nproc)" -- -k 0 > "$LOG" 2>&1
+cmake --build "$BUILD_DIR" -j"$JOBS" -- -k 0 > "$LOG" 2>&1
 BUILD_RC=$?
 echo "=== build exit=$BUILD_RC  失败任务数=$(grep -c '^FAILED:' "$LOG") ==="
 grep -E "error:|fatal error|FAILED:" "$LOG" | head -30
 [ "$BUILD_RC" = 0 ] || { echo "FATAL: 整树构建失败，看 $LOG"; exit 1; }
+[ -n "$CCACHE_BIN" ] && { "$CCACHE_BIN" -s || true; }
 
 # ---- 打包与预验（stage → androiddeployqt → Qt jar → Gradle → 验包） ----
 PKG_SOURCE="$ROOT/obs-studio/frontend/cmake/android"
-python3 "$SCRIPT_DIR/package-android-apk.py" \
-  --build-dir "$BUILD_DIR" \
-  --package-source "$PKG_SOURCE" \
-  --abi "$ABI" \
-  --qt-version "$QT_VERSION" \
-  --qt-android-dir "$QT/android_arm64_v8a" \
-  --qt-host-dir "$HOST" \
-  --sdk "$SDK" \
-  --ndk "$NDK" \
-  --java-home "$JAVA_HOME" \
-  --gradle "$GRADLE_BIN/gradle" \
-  --android-platform "android-$COMPILE_SDK_VERSION" \
-  --build-tools "$BUILD_TOOLS_VERSION" \
-  --clean-intermediates \
-  --verify-unsigned \
-  --unsigned-apk-out "$BUILD_DIR/.unsigned-apk-path" || exit 1
+PKG_ARGS=(
+  "$SCRIPT_DIR/package-android-apk.py"
+  --build-dir "$BUILD_DIR"
+  --package-source "$PKG_SOURCE"
+  --abi "$ABI"
+  --qt-version "$QT_VERSION"
+  --qt-android-dir "$QT/android_arm64_v8a"
+  --qt-host-dir "$HOST"
+  --sdk "$SDK"
+  --ndk "$NDK"
+  --java-home "$JAVA_HOME"
+  --gradle "$GRADLE_BIN/gradle"
+  --android-platform "android-$COMPILE_SDK_VERSION"
+  --build-tools "$BUILD_TOOLS_VERSION"
+  --clean-intermediates
+  --unsigned-apk-out "$BUILD_DIR/.unsigned-apk-path"
+)
+if [ "$SKIP_VERIFY" = "1" ]; then
+  PKG_ARGS+=(--skip-lint)
+else
+  PKG_ARGS+=(--verify-unsigned)
+fi
+python3 "${PKG_ARGS[@]}" || exit 1
 
 APP_LIB="$BUILD_DIR/frontend/libobs_${ABI}.so"
 RE="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -148,8 +257,10 @@ SIGNED="$(dirname "$APK")/$(basename "${APK%.apk}")-signed.apk"
   --ks "$SCRIPT_DIR/signing/debug.keystore" \
   --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
   --out "$SIGNED" "$ALIGNED" || { echo "FATAL: apksigner 签名失败"; exit 1; }
-"$APKSIGNER" verify --verbose "$SIGNED" || { echo "FATAL: 签名校验未通过"; exit 1; }
-"$ZIPALIGN" -c -P 16 -v 4 "$SIGNED" | tail -3 || { echo "FATAL: 16KB 页对齐校验未通过"; exit 1; }
+if [ "$SKIP_VERIFY" != "1" ]; then
+  "$APKSIGNER" verify --verbose "$SIGNED" || { echo "FATAL: 签名校验未通过"; exit 1; }
+  "$ZIPALIGN" -c -P 16 -v 4 "$SIGNED" | tail -3 || { echo "FATAL: 16KB 页对齐校验未通过"; exit 1; }
+fi
 APK="$SIGNED"
 
 echo "=== APK ==="
