@@ -1615,21 +1615,21 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
     return UVC_ERROR_INVALID_DEVICE;
   }
 
-  /* Fixed part up to and including bFrameIntervalType. */
-  if (block_size < 22) {
+  /* Fixed part up to and including dwBytesPerLine (bytes 0..25). */
+  if (block_size < 26) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
   }
 
-  /* bFrameIntervalType == 0 means a continuous range: three more dwords.
-     Otherwise it counts the discrete intervals that follow, four bytes
+  /* bFrameIntervalType == 0 means a continuous range: three more dwords at 26..37.
+     Otherwise it counts the discrete intervals that follow at 26.., four bytes
      each. Either way the device chooses how much it claims is there. */
   if (block[21] == 0) {
-    if (block_size < 34) {
+    if (block_size < 38) {
       UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
       return UVC_ERROR_INVALID_DEVICE;
     }
-  } else if (block_size < (size_t)22 + (size_t)block[21] * 4) {
+  } else if (block_size < (size_t)26 + (size_t)block[21] * 4) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
   }

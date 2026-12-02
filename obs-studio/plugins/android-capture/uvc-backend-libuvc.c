@@ -71,13 +71,28 @@ static bool map_libuvc_guid(const uvc_format_desc_t *fdesc, bool allow_p010, enu
 		*out = UVC_LIBUVC_FMT_MJPEG;
 		return true;
 	}
+	if (fdesc->bDescriptorSubtype == UVC_VS_FORMAT_FRAME_BASED) {
+		if (memcmp(fdesc->guidFormat, "H264", 4) == 0 || memcmp(fdesc->guidFormat, "h264", 4) == 0 ||
+		    memcmp(fdesc->guidFormat, "AVC1", 4) == 0) {
+			*out = UVC_LIBUVC_FMT_H264;
+			return true;
+		}
+		if (memcmp(fdesc->guidFormat, "HEVC", 4) == 0 || memcmp(fdesc->guidFormat, "H265", 4) == 0 ||
+		    memcmp(fdesc->guidFormat, "h265", 4) == 0 || memcmp(fdesc->guidFormat, "HVC1", 4) == 0) {
+			*out = UVC_LIBUVC_FMT_HEVC;
+			return true;
+		}
+		return false;
+	}
 	if (fdesc->bDescriptorSubtype != UVC_VS_FORMAT_UNCOMPRESSED)
 		return false;
 
-	static const uint8_t guid_bgr[16] = {0x7d, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11,
-					     0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
-	static const uint8_t guid_rgb[16] = {0x7e, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11,
-					     0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
+	static const uint8_t guid_bgr24[16] = {0x7d, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11,
+					       0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
+	static const uint8_t guid_rgb32_or_24[16] = {0x7e, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11,
+						     0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
+	static const uint8_t guid_argb32[16] = {0xc0, 0x9a, 0x3c, 0x77, 0x74, 0x32, 0xd0, 0x11,
+						0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01};
 
 	if (memcmp(fdesc->guidFormat, "YUY2", 4) == 0) {
 		*out = UVC_LIBUVC_FMT_YUYV;
@@ -87,8 +102,24 @@ static bool map_libuvc_guid(const uvc_format_desc_t *fdesc, bool allow_p010, enu
 		*out = UVC_LIBUVC_FMT_UYVY;
 		return true;
 	}
+	if (memcmp(fdesc->guidFormat, "HDYC", 4) == 0) {
+		*out = UVC_LIBUVC_FMT_HDYC;
+		return true;
+	}
+	if (memcmp(fdesc->guidFormat, "YVYU", 4) == 0) {
+		*out = UVC_LIBUVC_FMT_YVYU;
+		return true;
+	}
 	if (memcmp(fdesc->guidFormat, "NV12", 4) == 0) {
 		*out = UVC_LIBUVC_FMT_NV12;
+		return true;
+	}
+	if (memcmp(fdesc->guidFormat, "I420", 4) == 0 || memcmp(fdesc->guidFormat, "IYUV", 4) == 0) {
+		*out = UVC_LIBUVC_FMT_I420;
+		return true;
+	}
+	if (memcmp(fdesc->guidFormat, "YV12", 4) == 0) {
+		*out = UVC_LIBUVC_FMT_YV12;
 		return true;
 	}
 	if (memcmp(fdesc->guidFormat, "P010", 4) == 0) {
@@ -97,11 +128,30 @@ static bool map_libuvc_guid(const uvc_format_desc_t *fdesc, bool allow_p010, enu
 		*out = UVC_LIBUVC_FMT_P010;
 		return true;
 	}
-	if (memcmp(fdesc->guidFormat, guid_bgr, 16) == 0 || memcmp(fdesc->guidFormat, "BGR3", 4) == 0) {
+	if (memcmp(fdesc->guidFormat, "Y800", 4) == 0 || memcmp(fdesc->guidFormat, "Y8  ", 4) == 0 ||
+	    memcmp(fdesc->guidFormat, "GREY", 4) == 0) {
+		*out = UVC_LIBUVC_FMT_Y800;
+		return true;
+	}
+	if (fdesc->bBitsPerPixel == 32) {
+		if (memcmp(fdesc->guidFormat, guid_argb32, 16) == 0 || memcmp(fdesc->guidFormat, "BGRA", 4) == 0) {
+			*out = UVC_LIBUVC_FMT_BGRA;
+			return true;
+		}
+		if (memcmp(fdesc->guidFormat, guid_rgb32_or_24, 16) == 0 || memcmp(fdesc->guidFormat, "BGR4", 4) == 0) {
+			*out = UVC_LIBUVC_FMT_BGRX;
+			return true;
+		}
+		if (memcmp(fdesc->guidFormat, "RGB4", 4) == 0 || memcmp(fdesc->guidFormat, "RGBA", 4) == 0) {
+			*out = UVC_LIBUVC_FMT_RGBA;
+			return true;
+		}
+	}
+	if (memcmp(fdesc->guidFormat, guid_bgr24, 16) == 0 || memcmp(fdesc->guidFormat, "BGR3", 4) == 0) {
 		*out = UVC_LIBUVC_FMT_BGR24;
 		return true;
 	}
-	if (memcmp(fdesc->guidFormat, guid_rgb, 16) == 0 || memcmp(fdesc->guidFormat, "RGB3", 4) == 0) {
+	if (memcmp(fdesc->guidFormat, guid_rgb32_or_24, 16) == 0 || memcmp(fdesc->guidFormat, "RGB3", 4) == 0) {
 		*out = UVC_LIBUVC_FMT_RGB24;
 		return true;
 	}
@@ -113,18 +163,38 @@ static enum uvc_frame_format to_libuvc_frame_format(enum uvc_libuvc_fmt fmt)
 	switch (fmt) {
 	case UVC_LIBUVC_FMT_MJPEG:
 		return UVC_FRAME_FORMAT_MJPEG;
+	case UVC_LIBUVC_FMT_H264:
+		return UVC_FRAME_FORMAT_H264;
+	case UVC_LIBUVC_FMT_HEVC:
+		return UVC_FRAME_FORMAT_HEVC;
 	case UVC_LIBUVC_FMT_YUYV:
 		return UVC_FRAME_FORMAT_YUYV;
 	case UVC_LIBUVC_FMT_UYVY:
 		return UVC_FRAME_FORMAT_UYVY;
+	case UVC_LIBUVC_FMT_HDYC:
+		return UVC_FRAME_FORMAT_HDYC;
+	case UVC_LIBUVC_FMT_YVYU:
+		return UVC_FRAME_FORMAT_YVYU;
 	case UVC_LIBUVC_FMT_NV12:
 		return UVC_FRAME_FORMAT_NV12;
+	case UVC_LIBUVC_FMT_I420:
+		return UVC_FRAME_FORMAT_I420;
+	case UVC_LIBUVC_FMT_YV12:
+		return UVC_FRAME_FORMAT_YV12;
 	case UVC_LIBUVC_FMT_P010:
 		return UVC_FRAME_FORMAT_P010;
+	case UVC_LIBUVC_FMT_Y800:
+		return UVC_FRAME_FORMAT_GRAY8;
 	case UVC_LIBUVC_FMT_RGB24:
 		return UVC_FRAME_FORMAT_RGB;
 	case UVC_LIBUVC_FMT_BGR24:
 		return UVC_FRAME_FORMAT_BGR;
+	case UVC_LIBUVC_FMT_BGRX:
+		return UVC_FRAME_FORMAT_BGRX;
+	case UVC_LIBUVC_FMT_BGRA:
+		return UVC_FRAME_FORMAT_BGRA;
+	case UVC_LIBUVC_FMT_RGBA:
+		return UVC_FRAME_FORMAT_RGBA;
 	default:
 		return UVC_FRAME_FORMAT_ANY;
 	}
@@ -136,23 +206,53 @@ static bool from_libuvc_frame_format(enum uvc_frame_format cf, enum uvc_libuvc_f
 	case UVC_FRAME_FORMAT_MJPEG:
 		*out = UVC_LIBUVC_FMT_MJPEG;
 		return true;
+	case UVC_FRAME_FORMAT_H264:
+		*out = UVC_LIBUVC_FMT_H264;
+		return true;
+	case UVC_FRAME_FORMAT_HEVC:
+		*out = UVC_LIBUVC_FMT_HEVC;
+		return true;
 	case UVC_FRAME_FORMAT_YUYV:
 		*out = UVC_LIBUVC_FMT_YUYV;
 		return true;
 	case UVC_FRAME_FORMAT_UYVY:
 		*out = UVC_LIBUVC_FMT_UYVY;
 		return true;
+	case UVC_FRAME_FORMAT_HDYC:
+		*out = UVC_LIBUVC_FMT_HDYC;
+		return true;
+	case UVC_FRAME_FORMAT_YVYU:
+		*out = UVC_LIBUVC_FMT_YVYU;
+		return true;
 	case UVC_FRAME_FORMAT_NV12:
 		*out = UVC_LIBUVC_FMT_NV12;
 		return true;
+	case UVC_FRAME_FORMAT_I420:
+		*out = UVC_LIBUVC_FMT_I420;
+		return true;
+	case UVC_FRAME_FORMAT_YV12:
+		*out = UVC_LIBUVC_FMT_YV12;
+		return true;
 	case UVC_FRAME_FORMAT_P010:
 		*out = UVC_LIBUVC_FMT_P010;
+		return true;
+	case UVC_FRAME_FORMAT_GRAY8:
+		*out = UVC_LIBUVC_FMT_Y800;
 		return true;
 	case UVC_FRAME_FORMAT_RGB:
 		*out = UVC_LIBUVC_FMT_RGB24;
 		return true;
 	case UVC_FRAME_FORMAT_BGR:
 		*out = UVC_LIBUVC_FMT_BGR24;
+		return true;
+	case UVC_FRAME_FORMAT_BGRX:
+		*out = UVC_LIBUVC_FMT_BGRX;
+		return true;
+	case UVC_FRAME_FORMAT_BGRA:
+		*out = UVC_LIBUVC_FMT_BGRA;
+		return true;
+	case UVC_FRAME_FORMAT_RGBA:
+		*out = UVC_LIBUVC_FMT_RGBA;
 		return true;
 	default:
 		return false;
@@ -173,8 +273,11 @@ static int collect_modes(uvc_device_handle_t *devh, bool allow_p010, struct uvc_
 		for (; frame && count < max_modes; frame = frame->next) {
 			if (frame->wWidth < 16 || frame->wWidth > 7680 || frame->wHeight < 16 || frame->wHeight > 4320)
 				continue;
-			if (((fmt == UVC_LIBUVC_FMT_YUYV || fmt == UVC_LIBUVC_FMT_UYVY) && (frame->wWidth & 1)) ||
-			    ((fmt == UVC_LIBUVC_FMT_NV12 || fmt == UVC_LIBUVC_FMT_P010) &&
+			if (((fmt == UVC_LIBUVC_FMT_YUYV || fmt == UVC_LIBUVC_FMT_UYVY || fmt == UVC_LIBUVC_FMT_HDYC ||
+			      fmt == UVC_LIBUVC_FMT_YVYU) &&
+			     (frame->wWidth & 1)) ||
+			    ((fmt == UVC_LIBUVC_FMT_NV12 || fmt == UVC_LIBUVC_FMT_I420 || fmt == UVC_LIBUVC_FMT_YV12 ||
+			      fmt == UVC_LIBUVC_FMT_P010) &&
 			     ((frame->wWidth | frame->wHeight) & 1)))
 				continue;
 			struct uvc_libuvc_mode *m = &modes[count++];

@@ -69,6 +69,7 @@
 #include "uvc-raw-payload.h"
 #include "uvc-bulk-payload.h"
 #include "uvc-backend-libuvc.h"
+#include "uvc-codec-dec.h"
 #include "uvc-cadence-stats.h"
 #include "uvc-recovery.h"
 #include "uvc-ts-smoother.h"
@@ -86,6 +87,8 @@
 #define VS_FRAME_UNCOMPRESSED 0x05
 #define VS_FORMAT_MJPEG 0x06
 #define VS_FRAME_MJPEG 0x07
+#define VS_FORMAT_FRAME_BASED 0x10
+#define VS_FRAME_FRAME_BASED 0x11
 
 /* probe/commit 控制 */
 #define UVC_SET_CUR 0x01
@@ -135,13 +138,32 @@
 #define RESYNC_DUMP_AFTER 3
 
 
-/* 未压缩 format GUID 的前 4 字节就是 FourCC（小端 ASCII，UVC 规范附录 A） */
+/* 未压缩 / 帧基 format GUID 的前 4 字节就是 FourCC（小端 ASCII，UVC 规范附录 A） */
 #define FOURCC_YUY2 0x32595559 /* "YUY2" */
 #define FOURCC_UYVY 0x59565955 /* "UYVY" */
+#define FOURCC_HDYC 0x43594448 /* "HDYC" */
+#define FOURCC_YVYU 0x55595659 /* "YVYU" */
 #define FOURCC_NV12 0x3231564E /* "NV12" */
+#define FOURCC_I420 0x30323449 /* "I420" */
+#define FOURCC_IYUV 0x56555949 /* "IYUV" */
+#define FOURCC_YV12 0x32315659 /* "YV12" */
 #define FOURCC_P010 0x30313050 /* "P010" */
+#define FOURCC_Y800 0x30303859 /* "Y800" */
+#define FOURCC_Y8 0x20203859   /* "Y8  " */
+#define FOURCC_GREY 0x59455247 /* "GREY" */
 #define FOURCC_RGB3 0x33424752 /* "RGB3" */
 #define FOURCC_BGR3 0x33524742 /* "BGR3" */
+#define FOURCC_BGR4 0x34524742 /* "BGR4" */
+#define FOURCC_BGRA 0x41524742 /* "BGRA" */
+#define FOURCC_RGB4 0x34424752 /* "RGB4" */
+#define FOURCC_RGBA 0x41424752 /* "RGBA" */
+#define FOURCC_H264 0x34363248 /* "H264" */
+#define FOURCC_h264 0x34363268 /* "h264" */
+#define FOURCC_AVC1 0x31435641 /* "AVC1" */
+#define FOURCC_HEVC 0x43564548 /* "HEVC" */
+#define FOURCC_H265 0x35363248 /* "H265" */
+#define FOURCC_h265 0x35363268 /* "h265" */
+#define FOURCC_HVC1 0x31435648 /* "HVC1" */
 
 enum uvc_mode_kind {
 	MODE_MJPEG = 0,
@@ -151,6 +173,16 @@ enum uvc_mode_kind {
 	MODE_BGR24,
 	MODE_P010,
 	MODE_UYVY,
+	MODE_H264,
+	MODE_HEVC,
+	MODE_I420,
+	MODE_YV12,
+	MODE_YVYU,
+	MODE_HDYC,
+	MODE_Y800,
+	MODE_BGRX,
+	MODE_BGRA,
+	MODE_RGBA,
 };
 
 enum uvc_backend_kind {
@@ -368,26 +400,61 @@ static const char *mode_kind_name(enum uvc_mode_kind k)
 	switch (k) {
 	case MODE_MJPEG:
 		return "MJPEG";
+	case MODE_H264:
+		return "H264";
+	case MODE_HEVC:
+		return "HEVC";
 	case MODE_YUYV:
 		return "YUYV";
-	case MODE_NV12:
-		return "NV12";
-	case MODE_P010:
-		return "P010";
 	case MODE_UYVY:
 		return "UYVY";
+	case MODE_HDYC:
+		return "HDYC";
+	case MODE_YVYU:
+		return "YVYU";
+	case MODE_NV12:
+		return "NV12";
+	case MODE_I420:
+		return "I420";
+	case MODE_YV12:
+		return "YV12";
+	case MODE_P010:
+		return "P010";
+	case MODE_Y800:
+		return "Y800";
 	case MODE_RGB24:
 		return "RGB24";
 	case MODE_BGR24:
 		return "BGR24";
+	case MODE_BGRX:
+		return "XRGB";
+	case MODE_BGRA:
+		return "ARGB";
+	case MODE_RGBA:
+		return "RGBA";
 	default:
 		return "?";
 	}
 }
 
+static bool is_compressed_kind(int kind)
+{
+	return kind == MODE_MJPEG || kind == MODE_H264 || kind == MODE_HEVC;
+}
+
+static bool is_h26x_kind(int kind)
+{
+	return kind == MODE_H264 || kind == MODE_HEVC;
+}
+
 static bool is_rgb24(int kind)
 {
 	return kind == MODE_RGB24 || kind == MODE_BGR24;
+}
+
+static bool is_rgb32(int kind)
+{
+	return kind == MODE_BGRX || kind == MODE_BGRA || kind == MODE_RGBA;
 }
 
 static uint32_t rgb24_stride(const struct uvc_mode *mode)
@@ -402,14 +469,18 @@ static uint32_t raw_frame_bytes(const struct uvc_mode *m)
 {
 	uint64_t bytes;
 
-	if (m->kind == MODE_YUYV || m->kind == MODE_UYVY)
+	if (m->kind == MODE_YUYV || m->kind == MODE_UYVY || m->kind == MODE_HDYC || m->kind == MODE_YVYU)
 		bytes = (uint64_t)m->w * (uint64_t)m->h * 2;
-	else if (m->kind == MODE_NV12)
+	else if (m->kind == MODE_NV12 || m->kind == MODE_I420 || m->kind == MODE_YV12)
 		bytes = (uint64_t)m->w * (uint64_t)m->h * 3 / 2;
 	else if (m->kind == MODE_P010)
 		bytes = (uint64_t)m->w * m->h * 3;
+	else if (m->kind == MODE_Y800)
+		bytes = (uint64_t)m->w * (uint64_t)m->h;
 	else if (is_rgb24(m->kind))
 		bytes = (uint64_t)rgb24_stride(m) * m->h;
+	else if (is_rgb32(m->kind))
+		bytes = (uint64_t)m->w * (uint64_t)m->h * 4;
 	else
 		return 0;
 
@@ -661,11 +732,67 @@ static bool add_mode(struct uvc_dev *d, enum uvc_mode_kind kind, uint8_t fmt_ind
 
 	if (m->w == 0 || m->h == 0)
 		return true; /* 非法 frame 不致命，跳过但不记 */
-	if (((kind == MODE_YUYV || kind == MODE_UYVY) && (m->w & 1)) ||
-	    ((kind == MODE_NV12 || kind == MODE_P010) && ((m->w | m->h) & 1)))
+	if (((kind == MODE_YUYV || kind == MODE_UYVY || kind == MODE_HDYC || kind == MODE_YVYU) && (m->w & 1)) ||
+	    ((kind == MODE_NV12 || kind == MODE_I420 || kind == MODE_YV12 || kind == MODE_P010) &&
+	     ((m->w | m->h) & 1)))
 		return true;
 	d->n_modes++;
 	return true;
+}
+
+/* Parse VS_FRAME_FRAME_BASED (0x11, UVC Frame-Based Payload spec Table 3-2) for H.264 / HEVC. */
+static bool add_mode_frame_based(struct uvc_dev *d, enum uvc_mode_kind kind, uint8_t fmt_index, uint8_t bpp,
+				 const uint8_t *f, size_t flen)
+{
+	if (d->n_modes >= MAX_MODES || flen < 26)
+		return false;
+
+	struct uvc_mode *m = &d->modes[d->n_modes];
+	memset(m, 0, sizeof(*m));
+	m->kind = kind;
+	m->fmt_index = fmt_index;
+	m->frame_index = f[3];
+	m->bpp = bpp;
+	m->w = get_u16le(f + 5);
+	m->h = get_u16le(f + 7);
+	const uint32_t max_br = get_u32le(f + 13);
+	m->def_interval = get_u32le(f + 17);
+	m->min_iv = m->def_interval;
+	m->max_iv = m->def_interval;
+	m->step_iv = 0;
+
+	/* Frame-based descriptor has no dwMaxVideoFrameBufferSize; estimate a generous upper bound. */
+	const uint64_t est = max_br > 0 ? ((uint64_t)max_br / 8ULL) : ((uint64_t)m->w * (uint64_t)m->h);
+	m->max_frame_size = est > 4U * 1024U * 1024U ? 4U * 1024U * 1024U
+			    : (est < 512U * 1024U ? 512U * 1024U : (uint32_t)est);
+
+	const uint8_t itype = f[21];
+	if (itype == 0) {
+		if (flen >= 38) {
+			m->min_iv = get_u32le(f + 26);
+			m->max_iv = get_u32le(f + 30);
+			m->step_iv = get_u32le(f + 34);
+		}
+	} else {
+		const int n = itype > 16 ? 16 : itype;
+		for (int i = 0; i < n && 26 + 4 * (i + 1) <= (int)flen; i++)
+			m->intervals[m->n_intervals++] = get_u32le(f + 26 + 4 * i);
+	}
+
+	if (m->w < 16 || m->w > 7680 || m->h < 16 || m->h > 4320)
+		return true;
+	d->n_modes++;
+	return true;
+}
+
+static int frame_based_kind(const uint8_t *guid)
+{
+	const uint32_t fourcc = get_u32le(guid);
+	if (fourcc == FOURCC_H264 || fourcc == FOURCC_h264 || fourcc == FOURCC_AVC1)
+		return MODE_H264;
+	if (fourcc == FOURCC_HEVC || fourcc == FOURCC_H265 || fourcc == FOURCC_h265 || fourcc == FOURCC_HVC1)
+		return MODE_HEVC;
+	return -1;
 }
 
 static int uncompressed_kind(const uint8_t *guid, uint8_t bpp)
@@ -675,12 +802,43 @@ static int uncompressed_kind(const uint8_t *guid, uint8_t bpp)
 		return MODE_YUYV;
 	if (fourcc == FOURCC_UYVY)
 		return MODE_UYVY;
+	if (fourcc == FOURCC_HDYC)
+		return MODE_HDYC;
+	if (fourcc == FOURCC_YVYU)
+		return MODE_YVYU;
 	if (fourcc == FOURCC_NV12)
 		return MODE_NV12;
+	if (fourcc == FOURCC_I420 || fourcc == FOURCC_IYUV)
+		return MODE_I420;
+	if (fourcc == FOURCC_YV12)
+		return MODE_YV12;
+	if (fourcc == FOURCC_Y800 || fourcc == FOURCC_Y8 || fourcc == FOURCC_GREY)
+		return MODE_Y800;
 	static const uint8_t fourcc_suffix[] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00,
 					       0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71};
 	if (fourcc == FOURCC_P010 && p010_available && memcmp(guid + 4, fourcc_suffix, sizeof(fourcc_suffix)) == 0)
 		return MODE_P010;
+
+	static const uint8_t rgb_subtype_suffix[] = {0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53,
+						  0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
+	static const uint8_t guid_argb32[16] = {0xc0, 0x9a, 0x3c, 0x77, 0x74, 0x32, 0xd0, 0x11,
+						0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01};
+	if (bpp == 32) {
+		if (memcmp(guid, guid_argb32, 16) == 0)
+			return MODE_BGRA;
+		if (memcmp(guid + 4, rgb_subtype_suffix, sizeof(rgb_subtype_suffix)) == 0 && fourcc == 0xe436eb7e)
+			return MODE_BGRX;
+		if (memcmp(guid + 4, fourcc_suffix, sizeof(fourcc_suffix)) == 0) {
+			if (fourcc == FOURCC_BGRA)
+				return MODE_BGRA;
+			if (fourcc == FOURCC_BGR4)
+				return MODE_BGRX;
+			if (fourcc == FOURCC_RGBA || fourcc == FOURCC_RGB4)
+				return MODE_RGBA;
+		}
+		return -1;
+	}
+
 	if (bpp != 24)
 		return -1;
 	if (memcmp(guid + 4, fourcc_suffix, sizeof(fourcc_suffix)) == 0) {
@@ -691,8 +849,6 @@ static int uncompressed_kind(const uint8_t *guid, uint8_t bpp)
 	}
 
 	/* The e436eb7d RGB24 subtype stores B, G, R. Use the wire order used by libuvc. */
-	static const uint8_t rgb_subtype_suffix[] = {0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53,
-						  0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
 	if (memcmp(guid + 4, rgb_subtype_suffix, sizeof(rgb_subtype_suffix)) == 0) {
 		if (fourcc == 0xe436eb7d)
 			return MODE_BGR24;
@@ -744,10 +900,29 @@ static void parse_vs_extra(struct uvc_dev *d, const uint8_t *extra, int len)
 					cur_kind = (enum uvc_mode_kind)kind;
 				break;
 			}
+			case VS_FORMAT_FRAME_BASED: {
+				cur_valid = false;
+				if (dlen < 22)
+					break;
+				cur_fmt = extra[off + 3];
+				cur_bpp = extra[off + 21];
+				const int kind = frame_based_kind(extra + off + 5);
+				cur_valid = kind >= 0;
+				if (cur_valid)
+					cur_kind = (enum uvc_mode_kind)kind;
+				break;
+			}
 			case VS_FRAME_MJPEG:
-			case VS_FRAME_UNCOMPRESSED:
-				if (cur_valid && ((subtype == VS_FRAME_MJPEG) == (cur_kind == MODE_MJPEG)))
+				if (cur_valid && cur_kind == MODE_MJPEG)
 					add_mode(d, cur_kind, cur_fmt, cur_bpp, extra + off, dlen);
+				break;
+			case VS_FRAME_UNCOMPRESSED:
+				if (cur_valid && !is_compressed_kind(cur_kind))
+					add_mode(d, cur_kind, cur_fmt, cur_bpp, extra + off, dlen);
+				break;
+			case VS_FRAME_FRAME_BASED:
+				if (cur_valid && is_h26x_kind(cur_kind))
+					add_mode_frame_based(d, cur_kind, cur_fmt, cur_bpp, extra + off, dlen);
 				break;
 			default:
 				break;
@@ -1060,7 +1235,8 @@ static int copy_usable_modes(struct uvc_mode *out, const struct uvc_dev *device)
 
 static bool is_yuv_mode_kind(int kind)
 {
-	return kind == MODE_YUYV || kind == MODE_UYVY || kind == MODE_NV12 || kind == MODE_P010;
+	return kind == MODE_YUYV || kind == MODE_UYVY || kind == MODE_HDYC || kind == MODE_YVYU || kind == MODE_NV12 ||
+	       kind == MODE_I420 || kind == MODE_YV12 || kind == MODE_P010 || kind == MODE_Y800;
 }
 
 static bool raw_low_latency(const struct uvc_source *s)
@@ -1081,12 +1257,19 @@ static bool interval_matches(uint32_t interval, int fps)
 static int mode_bandwidth_rank(enum uvc_mode_kind kind)
 {
 	switch (kind) {
+	case MODE_HEVC:
+	case MODE_H264:
 	case MODE_MJPEG:
 		return 3;
 	case MODE_NV12:
+	case MODE_I420:
+	case MODE_YV12:
+	case MODE_Y800:
 		return 2;
 	case MODE_YUYV:
 	case MODE_UYVY:
+	case MODE_HDYC:
+	case MODE_YVYU:
 		return 1;
 	default:
 		return 0;
@@ -1384,7 +1567,7 @@ static int negotiate_try(struct uvc_dev *d, struct uvc_source *s, bool allow_mod
 	hand[2] = m->fmt_index;
 	hand[3] = m->frame_index;
 	put_u32le(hand + 4, want_iv);
-	put_u32le(hand + 18, m->kind == MODE_MJPEG ? m->max_frame_size : raw_frame_bytes(m));
+	put_u32le(hand + 18, is_compressed_kind(m->kind) ? m->max_frame_size : raw_frame_bytes(m));
 
 	int r = libusb_control_transfer(d->h, 0xA1, UVC_GET_DEF, UVC_VS_PROBE_CONTROL << 8, (uint16_t)d->vs_iface,
 					probe, (uint16_t)d->probe_len, 1000);
@@ -1490,7 +1673,7 @@ static int negotiate_try(struct uvc_dev *d, struct uvc_source *s, bool allow_mod
 		blog(LOG_WARNING, "uvc: GET probe 连续 3 次失败，跳过回读并直接尝试 SET+commit");
 		memcpy(back, probe, sizeof(back));
 		d->frame_interval = want_iv;
-		d->frame_buf_size = m->kind == MODE_MJPEG ? m->max_frame_size : raw_frame_bytes(m);
+		d->frame_buf_size = is_compressed_kind(m->kind) ? m->max_frame_size : raw_frame_bytes(m);
 		if (uvc_stopping(s))
 			return LIBUSB_ERROR_INTERRUPTED;
 		r = libusb_control_transfer(d->h, 0x21, UVC_SET_CUR, UVC_VS_PROBE_CONTROL << 8, (uint16_t)d->vs_iface,
@@ -2124,26 +2307,44 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		s->frames_dropped++;
 		return false;
 	}
-	const bool rgb = is_rgb24(m->kind);
+	const bool rgb = is_rgb24(m->kind) || is_rgb32(m->kind);
 	enum video_format format;
 	switch (m->kind) {
 	case MODE_YUYV:
 		format = VIDEO_FORMAT_YUY2;
 		break;
 	case MODE_UYVY:
+	case MODE_HDYC:
 		format = VIDEO_FORMAT_UYVY;
+		break;
+	case MODE_YVYU:
+		format = VIDEO_FORMAT_YVYU;
 		break;
 	case MODE_NV12:
 		format = VIDEO_FORMAT_NV12;
 		break;
+	case MODE_I420:
+	case MODE_YV12:
+		format = VIDEO_FORMAT_I420;
+		break;
 	case MODE_P010:
 		format = VIDEO_FORMAT_P010;
 		break;
+	case MODE_Y800:
+		format = VIDEO_FORMAT_Y800;
+		break;
 	case MODE_RGB24:
+	case MODE_RGBA:
 		format = VIDEO_FORMAT_RGBA;
 		break;
 	case MODE_BGR24:
 		format = VIDEO_FORMAT_BGR3;
+		break;
+	case MODE_BGRX:
+		format = VIDEO_FORMAT_BGRX;
+		break;
+	case MODE_BGRA:
+		format = VIDEO_FORMAT_BGRA;
 		break;
 	default:
 		return false;
@@ -2157,7 +2358,7 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		out->width = m->w;
 		out->height = m->h;
 		out->range = range;
-		enum video_colorspace space = rgb ? VIDEO_CS_SRGB : s->colorspace;
+		enum video_colorspace space = rgb ? VIDEO_CS_SRGB : (m->kind == MODE_HDYC ? VIDEO_CS_709 : s->colorspace);
 		if (space == VIDEO_CS_2100_PQ || space == VIDEO_CS_2100_HLG) {
 			if (format == VIDEO_FORMAT_P010)
 				out->trc = space == VIDEO_CS_2100_PQ ? VIDEO_TRC_PQ : VIDEO_TRC_HLG;
@@ -2168,20 +2369,42 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 						       out->color_range_max);
 	}
 	out->data[0] = st->frame_buf;
-	if (rgb) {
+	out->data[1] = NULL;
+	out->data[2] = NULL;
+	out->linesize[1] = 0;
+	out->linesize[2] = 0;
+	if (is_rgb24(m->kind)) {
 		out->linesize[0] = rgb24_stride(m);
 		if (m->kind == MODE_RGB24) {
 			expand_rgb24(st->frame_buf, st->rgba_buf, m->w, m->h, out->linesize[0]);
 			out->data[0] = st->rgba_buf;
 			out->linesize[0] = (uint32_t)m->w * 4;
 		}
+	} else if (is_rgb32(m->kind)) {
+		out->linesize[0] = (uint32_t)m->w * 4;
+	} else if (m->kind == MODE_I420 || m->kind == MODE_YV12) {
+		const size_t y_size = (size_t)m->w * (size_t)m->h;
+		const size_t uv_size = y_size / 4;
+		out->linesize[0] = (uint32_t)m->w;
+		out->linesize[1] = (uint32_t)m->w / 2;
+		out->linesize[2] = (uint32_t)m->w / 2;
+		if (m->kind == MODE_I420) {
+			out->data[1] = st->frame_buf + y_size;
+			out->data[2] = st->frame_buf + y_size + uv_size;
+		} else {
+			/* YV12 wire order is Y, V, U; swap planes 1 & 2 for VIDEO_FORMAT_I420. */
+			out->data[1] = st->frame_buf + y_size + uv_size;
+			out->data[2] = st->frame_buf + y_size;
+		}
+	} else if (m->kind == MODE_Y800) {
+		out->linesize[0] = (uint32_t)m->w;
 	} else {
 		out->linesize[0] = (uint32_t)m->w * (m->kind == MODE_NV12 ? 1U : 2U);
 		if (m->kind == MODE_NV12 || m->kind == MODE_P010) {
 			out->data[1] = st->frame_buf + (size_t)out->linesize[0] * m->h;
 			out->linesize[1] = out->linesize[0];
 		}
-		if (m->kind != MODE_P010 && m->kind != MODE_UYVY)
+		if (m->kind == MODE_YUYV || m->kind == MODE_NV12)
 			uvc_cadence_observe(&s->cadence, st->frame_buf, m->w, m->h, m->kind == MODE_YUYV, received_ns);
 	}
 	uint64_t ts = 0;
@@ -3246,6 +3469,8 @@ struct uvc_frame_delivery_ctx {
 	const struct uvc_mode *mode;
 	struct uvc_stream *st;
 	tjhandle tj;
+	struct uvc_codec_dec *codec_dec;
+	struct uvc_h26x_ts_ring h26x_ts_ring;
 	uint8_t *bgra;
 	size_t bgra_size;
 	struct uvc_recovery *recovery;
@@ -3264,7 +3489,72 @@ struct uvc_frame_delivery_ctx {
 	int yuyv_mode_idx;
 };
 
-/* Validates an assembled MJPEG or uncompressed frame, pushes it to OBS,
+struct uvc_h26x_cb_ctx {
+	struct uvc_source *s;
+	struct uvc_h26x_ts_ring *ts_ring;
+	uint64_t received_ns;
+	bool has_pts;
+	uint32_t pts;
+	uint32_t clock_freq;
+	bool same_batch_hint;
+	uint32_t out_w;
+	uint32_t out_h;
+	bool pushed;
+};
+
+static void on_h26x_decoded_frame(const struct uvc_codec_dec_frame *frame, void *opaque)
+{
+	struct uvc_h26x_cb_ctx *cb = opaque;
+	if (!cb || !cb->s || !frame || !frame->width || !frame->height)
+		return;
+	const enum video_format format =
+		(frame->pixfmt == UVC_CODEC_PIXFMT_I420) ? VIDEO_FORMAT_I420 : VIDEO_FORMAT_NV12;
+	const enum video_range_type range =
+		resolve_video_range(format, atomic_load_explicit(&cb->s->color_range, memory_order_relaxed));
+	struct obs_source_frame2 *out = &cb->s->raw_frame;
+	if (out->format != format || out->width != frame->width || out->height != frame->height ||
+	    out->range != range) {
+		memset(out, 0, sizeof(*out));
+		out->format = format;
+		out->width = frame->width;
+		out->height = frame->height;
+		out->range = range;
+		enum video_colorspace space = cb->s->colorspace;
+		if (space == VIDEO_CS_2100_PQ || space == VIDEO_CS_2100_HLG)
+			space = VIDEO_CS_709;
+		video_format_get_parameters_for_format(space, range, format, out->color_matrix, out->color_range_min,
+						       out->color_range_max);
+	}
+	out->data[0] = (uint8_t *)frame->data[0];
+	out->data[1] = (uint8_t *)frame->data[1];
+	out->data[2] = (uint8_t *)frame->data[2];
+	out->linesize[0] = frame->linesize[0];
+	out->linesize[1] = frame->linesize[1];
+	out->linesize[2] = frame->linesize[2];
+
+	uint64_t rx_ns = cb->received_ns;
+	bool has_pts = cb->has_pts;
+	uint32_t uvc_pts = cb->pts;
+	bool same_batch = cb->same_batch_hint;
+	struct uvc_h26x_ts_entry matched;
+	if (uvc_h26x_ts_ring_take(cb->ts_ring, frame->pts_us, &matched)) {
+		rx_ns = matched.received_ns;
+		has_pts = matched.has_pts;
+		uvc_pts = matched.uvc_pts;
+		same_batch = matched.same_batch_hint;
+	}
+
+	uint64_t ts = 0;
+	if (!frame_timestamp(cb->s, rx_ns, has_pts, uvc_pts, cb->clock_freq, same_batch, &ts))
+		return;
+	out->timestamp = ts;
+	obs_source_output_video2(cb->s->source, out);
+	cb->out_w = frame->width;
+	cb->out_h = frame->height;
+	cb->pushed = true;
+}
+
+/* Validates an assembled MJPEG, H.264/HEVC, or uncompressed frame, pushes it to OBS,
  * updates FPS/recovery counters, and runs the black-screen self-fallback check. */
 static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery_ctx *ctx, uint32_t flen,
 						       uint64_t received_ns)
@@ -3290,7 +3580,7 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 	}
 
 	/* 送帧校验：MJPEG 必须 FFD8 开头、FFD9 在尾部填充窗内（找到就截断）；
-	 * 未压缩必须够定长（多了截断）。不满足按坏帧丢，Bulk 连续坏帧到上限重同步 */
+	 * H.264/HEVC 为变长 Annex-B 访问单元；未压缩必须够定长（多了截断）。 */
 	if (mode->kind == MODE_MJPEG) {
 		const size_t eoi = flen >= 4 && st->frame_buf[0] == 0xFF && st->frame_buf[1] == 0xD8
 					   ? find_eoi_tail(st->frame_buf, flen)
@@ -3309,6 +3599,11 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 			return UVC_DELIVER_CONTINUE;
 		}
 		flen = (uint32_t)eoi;
+	} else if (is_h26x_kind(mode->kind)) {
+		if (flen < 4) {
+			s->frames_dropped++;
+			return UVC_DELIVER_CONTINUE;
+		}
 	} else {
 		if (flen < st->frame_total) {
 			s->frames_dropped++;
@@ -3379,6 +3674,36 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 			set_capture_status_ex(s, mode_kind_name(mode->kind), (unsigned)jw, (unsigned)jh, 0.0, false,
 					      s->requested_interval, d->frame_interval);
 		}
+	} else if (is_h26x_kind(mode->kind)) {
+		if (!ctx->codec_dec) {
+			s->frames_dropped++;
+			return UVC_DELIVER_CONTINUE;
+		}
+		const uint64_t codec_pts_us = uvc_h26x_ts_ring_push(&ctx->h26x_ts_ring, received_ns, st->has_pts,
+								    st->frame_pts, same_batch_hint);
+		struct uvc_h26x_cb_ctx cb = {
+			.s = s,
+			.ts_ring = &ctx->h26x_ts_ring,
+			.received_ns = received_ns,
+			.has_pts = st->has_pts,
+			.pts = st->frame_pts,
+			.clock_freq = d->clock_frequency,
+			.same_batch_hint = same_batch_hint,
+		};
+		const int dec_r = uvc_codec_dec_decode(ctx->codec_dec, st->frame_buf, flen, codec_pts_us,
+						       on_h26x_decoded_frame, &cb);
+		if (dec_r < 0) {
+			s->frames_dropped++;
+			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
+				blog(LOG_WARNING, "uvc: %s MediaCodec 解码出错（%u 字节）", mode_kind_name(mode->kind),
+				     (unsigned)flen);
+			return UVC_DELIVER_CONTINUE;
+		}
+		if (!cb.pushed)
+			return UVC_DELIVER_CONTINUE;
+		ctx->last_delivered_batch_id = ctx->batch_id;
+		s->cur_w = cb.out_w ? cb.out_w : mode->w;
+		s->cur_h = cb.out_h ? cb.out_h : mode->h;
 	} else {
 		uvc_cadence_observe_pts(&s->cadence, st->has_pts, st->frame_pts);
 		ctx->last_delivered_batch_id = ctx->batch_id;
@@ -3455,18 +3780,38 @@ static enum uvc_mode_kind libuvc_fmt_to_mode_kind(enum uvc_libuvc_fmt fmt)
 	switch (fmt) {
 	case UVC_LIBUVC_FMT_MJPEG:
 		return MODE_MJPEG;
+	case UVC_LIBUVC_FMT_H264:
+		return MODE_H264;
+	case UVC_LIBUVC_FMT_HEVC:
+		return MODE_HEVC;
 	case UVC_LIBUVC_FMT_YUYV:
 		return MODE_YUYV;
 	case UVC_LIBUVC_FMT_UYVY:
 		return MODE_UYVY;
+	case UVC_LIBUVC_FMT_HDYC:
+		return MODE_HDYC;
+	case UVC_LIBUVC_FMT_YVYU:
+		return MODE_YVYU;
 	case UVC_LIBUVC_FMT_NV12:
 		return MODE_NV12;
+	case UVC_LIBUVC_FMT_I420:
+		return MODE_I420;
+	case UVC_LIBUVC_FMT_YV12:
+		return MODE_YV12;
 	case UVC_LIBUVC_FMT_P010:
 		return MODE_P010;
+	case UVC_LIBUVC_FMT_Y800:
+		return MODE_Y800;
 	case UVC_LIBUVC_FMT_RGB24:
 		return MODE_RGB24;
 	case UVC_LIBUVC_FMT_BGR24:
 		return MODE_BGR24;
+	case UVC_LIBUVC_FMT_BGRX:
+		return MODE_BGRX;
+	case UVC_LIBUVC_FMT_BGRA:
+		return MODE_BGRA;
+	case UVC_LIBUVC_FMT_RGBA:
+		return MODE_RGBA;
 	default:
 		return MODE_MJPEG;
 	}
@@ -3565,6 +3910,7 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 	struct uvc_libuvc_mode lmodes[MAX_MODES];
 	struct uvc_libuvc_session *sess = NULL;
 	tjhandle tj = NULL;
+	struct uvc_codec_dec *codec_dec = NULL;
 	bool modes_changed = false;
 	bool progress = false;
 	const uint64_t round_out_start = s->frames_out;
@@ -3699,6 +4045,14 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
 			goto out;
 		}
+	} else if (is_h26x_kind(mode->kind)) {
+		codec_dec = uvc_codec_dec_create(mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264, mode->w,
+						 mode->h);
+		if (!codec_dec) {
+			blog(LOG_ERROR, "uvc[libuvc]: 初始化 %s 硬件解码器失败", mode_kind_name(mode->kind));
+			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
+			goto out;
+		}
 	}
 
 	blog(LOG_INFO,
@@ -3733,6 +4087,7 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 	fctx.mode = mode;
 	fctx.st = &st;
 	fctx.tj = tj;
+	fctx.codec_dec = codec_dec;
 	fctx.recovery = &recovery;
 	fctx.fps_window_start = start_ns;
 
@@ -3849,6 +4204,8 @@ out:
 			sess = NULL;
 		}
 	}
+	if (codec_dec)
+		uvc_codec_dec_destroy(codec_dec);
 	if (tj)
 		tjDestroy(tj);
 	if (fd >= 0)
@@ -3878,6 +4235,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	unsigned capture_epoch = 1;
 	struct obs_android_usb_device devs[8];
 	tjhandle tj = NULL;
+	struct uvc_codec_dec *codec_dec = NULL;
 	struct uvc_audio_worker audio_worker = {0};
 	bool streaming = false;
 	bool vs_claimed = false;
@@ -4244,9 +4602,9 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	if (uvc_stopping(s))
 		goto out;
 	size_t frame_cap;
-	if (mode->kind == MODE_MJPEG) {
+	if (is_compressed_kind(mode->kind)) {
 		/* 读回值可能是脏值（这台读回过 16384），取"读回 / 描述符 / w*h(>=1MB)"三者最大，
-		 * 避免 2K/4K 高细节 MJPEG 帧在低报 max_frame_size 时溢出 */
+		 * 避免 2K/4K 高细节 MJPEG/H.264/HEVC 帧在低报 max_frame_size 时溢出 */
 		const size_t min_mjpeg =
 			(size_t)mode->w * mode->h > 1024U * 1024U ? (size_t)mode->w * mode->h : 1024U * 1024U;
 		frame_cap = d.frame_buf_size;
@@ -4287,6 +4645,14 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 		tj = tjInitDecompress();
 		if (!tj) {
 			blog(LOG_ERROR, "uvc: tjInitDecompress 失败：%s", tjGetErrorStr());
+			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
+			goto out;
+		}
+	} else if (is_h26x_kind(mode->kind)) {
+		codec_dec = uvc_codec_dec_create(mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264, mode->w,
+						 mode->h);
+		if (!codec_dec) {
+			blog(LOG_ERROR, "uvc: 初始化 %s MediaCodec 解码器失败", mode_kind_name(mode->kind));
 			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
 			goto out;
 		}
@@ -4362,6 +4728,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	fctx.mode = mode;
 	fctx.st = &st;
 	fctx.tj = tj;
+	fctx.codec_dec = codec_dec;
 	fctx.recovery = &recovery;
 	fctx.fps_window_start = last_wait_log_ns;
 
@@ -4443,7 +4810,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 					stream_reset_parse(&st);
 					uvc_raw_payload_init(&raw, st.frame_buf, st.frame_total);
 					uvc_bulk_payload_init(&bulk_asm, st.frame_buf, st.frame_cap, st.frame_total,
-							      mode->kind == MODE_MJPEG, d.payload_size, BULK_CHUNK_SIZE);
+							      mode->kind == MODE_MJPEG, d.payload_size,
+							      BULK_CHUNK_SIZE);
 					uvc_iso_assembler_init(&iso_asm, st.frame_buf, st.frame_cap, st.frame_total,
 							       mode->kind == MODE_MJPEG);
 					raw_packets = use_raw_packets(&d, s);
@@ -5100,7 +5468,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 				     (unsigned long long)(submit_max_ns / 1000),
 				     (unsigned long long)(max_queue_age_ns / 1000));
 			}
-			if (mode->kind != MODE_MJPEG) {
+			if (!is_compressed_kind(mode->kind)) {
 				struct uvc_cadence_stats *c = &s->cadence;
 				blog(LOG_INFO, "uvc: event=cadence_input samples=%llu same_luma_sample=%llu "
 				     "dt_lt8ms=%llu dt_8_14ms=%llu dt_14_19ms=%llu dt_19_25ms=%llu dt_ge25ms=%llu dt_max_us=%llu",
@@ -5148,6 +5516,8 @@ out:
 	uvc_audio_worker_stop(&audio_worker);
 	/* All callbacks must finish before closing the device/context or freeing parser buffers. */
 	stop_active_pump(&pump);
+	if (codec_dec)
+		uvc_codec_dec_destroy(codec_dec);
 	if (tj)
 		tjDestroy(tj);
 	if (active_pump_cancel_timed_out(&pump)) {
@@ -5428,20 +5798,42 @@ static enum uvc_backend_kind backend_string_to_kind(const char *name)
 
 static int fmt_string_to_kind(const char *fmt)
 {
-	if (fmt && strcmp(fmt, "mjpeg") == 0)
+	if (!fmt || !*fmt)
+		return -1; /* 自动 */
+	if (strcmp(fmt, "mjpeg") == 0)
 		return MODE_MJPEG;
-	if (fmt && strcmp(fmt, "yuyv") == 0)
+	if (strcmp(fmt, "h264") == 0)
+		return MODE_H264;
+	if (strcmp(fmt, "hevc") == 0)
+		return MODE_HEVC;
+	if (strcmp(fmt, "yuyv") == 0)
 		return MODE_YUYV;
-	if (fmt && strcmp(fmt, "uyvy") == 0)
+	if (strcmp(fmt, "uyvy") == 0)
 		return MODE_UYVY;
-	if (fmt && strcmp(fmt, "nv12") == 0)
+	if (strcmp(fmt, "hdyc") == 0)
+		return MODE_HDYC;
+	if (strcmp(fmt, "yvyu") == 0)
+		return MODE_YVYU;
+	if (strcmp(fmt, "nv12") == 0)
 		return MODE_NV12;
-	if (fmt && strcmp(fmt, "p010") == 0)
+	if (strcmp(fmt, "i420") == 0)
+		return MODE_I420;
+	if (strcmp(fmt, "yv12") == 0)
+		return MODE_YV12;
+	if (strcmp(fmt, "p010") == 0)
 		return MODE_P010;
-	if (fmt && strcmp(fmt, "rgb24") == 0)
+	if (strcmp(fmt, "y800") == 0)
+		return MODE_Y800;
+	if (strcmp(fmt, "rgb24") == 0)
 		return MODE_RGB24;
-	if (fmt && strcmp(fmt, "bgr24") == 0)
+	if (strcmp(fmt, "bgr24") == 0)
 		return MODE_BGR24;
+	if (strcmp(fmt, "bgrx") == 0 || strcmp(fmt, "xrgb") == 0)
+		return MODE_BGRX;
+	if (strcmp(fmt, "bgra") == 0 || strcmp(fmt, "argb") == 0)
+		return MODE_BGRA;
+	if (strcmp(fmt, "rgba") == 0)
+		return MODE_RGBA;
 	return -1; /* 自动 */
 }
 
@@ -5487,18 +5879,38 @@ static const char *uvc_mode_kind_setting_name(enum uvc_mode_kind kind)
 	switch (kind) {
 	case MODE_MJPEG:
 		return "mjpeg";
+	case MODE_H264:
+		return "h264";
+	case MODE_HEVC:
+		return "hevc";
 	case MODE_YUYV:
 		return "yuyv";
 	case MODE_UYVY:
 		return "uyvy";
+	case MODE_HDYC:
+		return "hdyc";
+	case MODE_YVYU:
+		return "yvyu";
 	case MODE_NV12:
 		return "nv12";
+	case MODE_I420:
+		return "i420";
+	case MODE_YV12:
+		return "yv12";
 	case MODE_P010:
 		return "p010";
+	case MODE_Y800:
+		return "y800";
 	case MODE_RGB24:
 		return "rgb24";
 	case MODE_BGR24:
 		return "bgr24";
+	case MODE_BGRX:
+		return "bgrx";
+	case MODE_BGRA:
+		return "bgra";
+	case MODE_RGBA:
+		return "rgba";
 	default:
 		return "";
 	}
@@ -5509,18 +5921,38 @@ static const char *uvc_format_option_label(enum uvc_mode_kind kind)
 	switch (kind) {
 	case MODE_MJPEG:
 		return "MJPEG";
+	case MODE_H264:
+		return "H.264";
+	case MODE_HEVC:
+		return "H.265 / HEVC";
 	case MODE_YUYV:
-		return "YUYV";
+		return "YUYV (YUY2)";
 	case MODE_UYVY:
 		return "UYVY";
+	case MODE_HDYC:
+		return "HDYC";
+	case MODE_YVYU:
+		return "YVYU";
 	case MODE_NV12:
 		return "NV12";
+	case MODE_I420:
+		return "I420";
+	case MODE_YV12:
+		return "YV12";
 	case MODE_P010:
 		return "P010 (10-bit)";
+	case MODE_Y800:
+		return "Y800 (Grayscale)";
 	case MODE_RGB24:
 		return "RGB24";
 	case MODE_BGR24:
 		return "BGR24";
+	case MODE_BGRX:
+		return "XRGB (BGRX)";
+	case MODE_BGRA:
+		return "ARGB (BGRA)";
+	case MODE_RGBA:
+		return "RGBA";
 	default:
 		return "";
 	}
@@ -5602,7 +6034,7 @@ static void uvc_migrate_legacy_settings(obs_data_t *settings)
 		unsigned interval = 0;
 		char extra = 0;
 		if (sscanf(legacy_mode, "%d:%d:%d:%u%c", &kind, &width, &height, &interval, &extra) == 4 &&
-		    kind >= MODE_MJPEG && kind <= MODE_UYVY && width >= 16 && width <= 7680 && height >= 16 &&
+		    kind >= MODE_MJPEG && kind <= MODE_RGBA && width >= 16 && width <= 7680 && height >= 16 &&
 		    height <= 4320 && interval >= 41666 && interval <= 10000000) {
 			char res[32];
 			snprintf(res, sizeof(res), "%dx%d", width, height);
@@ -6182,7 +6614,8 @@ static void populate_format_property(obs_properties_t *props, obs_data_t *settin
 	}
 
 	static const enum uvc_mode_kind fmt_order[] = {
-		MODE_MJPEG, MODE_YUYV, MODE_UYVY, MODE_NV12, MODE_P010, MODE_RGB24, MODE_BGR24,
+		MODE_MJPEG, MODE_H264, MODE_HEVC, MODE_YUYV, MODE_UYVY, MODE_HDYC, MODE_YVYU, MODE_NV12, MODE_I420,
+		MODE_YV12,  MODE_P010, MODE_Y800, MODE_BGRX, MODE_BGRA, MODE_RGBA, MODE_RGB24, MODE_BGR24,
 	};
 	if (count > 0) {
 		for (size_t k = 0; k < sizeof(fmt_order) / sizeof(fmt_order[0]); ++k) {

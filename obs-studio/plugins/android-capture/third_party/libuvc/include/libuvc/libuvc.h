@@ -91,6 +91,18 @@ enum uvc_frame_format {
   UVC_FRAME_FORMAT_I420,
   /** YUV420: NV21 */
   UVC_FRAME_FORMAT_NV21,
+  /** H.265 / HEVC encoded images */
+  UVC_FRAME_FORMAT_HEVC,
+  /** YUV420: YV12 (planar Y, V, U) */
+  UVC_FRAME_FORMAT_YV12,
+  /** YUV422: YVYU */
+  UVC_FRAME_FORMAT_YVYU,
+  /** YUV422: HDYC (BT.709 UYVY) */
+  UVC_FRAME_FORMAT_HDYC,
+  /** 32-bit RGB formats */
+  UVC_FRAME_FORMAT_BGRX,
+  UVC_FRAME_FORMAT_BGRA,
+  UVC_FRAME_FORMAT_RGBA,
   /** Number of formats understood */
   UVC_FRAME_FORMAT_COUNT,
 };
@@ -625,6 +637,7 @@ uvc_error_t uvc_trigger_still(
 const uvc_format_desc_t *uvc_get_format_descs(uvc_device_handle_t* );
 
 enum uvc_frame_format uvc_frame_format_for_guid(uint8_t guid[16]);
+enum uvc_frame_format uvc_frame_format_for_desc(const uvc_format_desc_t *desc);
 
 uvc_error_t uvc_probe_stream_ctrl(
     uvc_device_handle_t *devh,

@@ -14,7 +14,7 @@ set_source_files_properties(${_libuvc_sources} PROPERTIES
   COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-sign-compare;-Wno-unused-variable;-Wno-deprecated-declarations;-Wno-shorten-64-to-32"
 )
 
-target_sources(android-capture PRIVATE uvc-input.c uvc-bulk-pump.c uvc-iso-pump.c uvc-backend-libuvc.c ${_libuvc_sources})
+target_sources(android-capture PRIVATE uvc-input.c uvc-bulk-pump.c uvc-iso-pump.c uvc-backend-libuvc.c uvc-codec-dec.c ${_libuvc_sources})
 target_include_directories(android-capture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuvc/include")
 target_link_libraries(android-capture PRIVATE OBS::libobs $<$<PLATFORM_ID:Android>:log>)
 
@@ -59,8 +59,8 @@ if(OS_ANDROID)
             NO_DEFAULT_PATH REQUIRED)
 
   target_include_directories(android-capture PRIVATE "${ANDROID_USB_INCLUDE_DIR}")
-  # 链接 TurboJPEG、libusb 与 AAudio，沿用 libobs 的 Android 音频设备接口
-  target_link_libraries(android-capture PRIVATE "${ANDROID_TURBOJPEG_LIBRARY}" "${ANDROID_LIBUSB_LIBRARY}" aaudio)
+  # 链接 TurboJPEG、libusb、AAudio 与 NDK mediandk（H.264/HEVC 硬解）
+  target_link_libraries(android-capture PRIVATE "${ANDROID_TURBOJPEG_LIBRARY}" "${ANDROID_LIBUSB_LIBRARY}" aaudio mediandk)
 endif()
 
 set_target_properties_obs(android-capture PROPERTIES FOLDER plugins/android-capture PREFIX "")
