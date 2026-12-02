@@ -27,6 +27,11 @@ static QString callDescribe()
 static std::mutex g_keepAliveMutex;
 static bool g_running = false;
 static QString g_state;
+static bool g_captureSynced = false;
+static bool g_cameraActive = false;
+static bool g_microphoneActive = false;
+static bool g_screenOnSynced = false;
+static bool g_screenOnActive = false;
 
 struct CaptureSources { bool camera = false; bool microphone = false; };
 
@@ -49,15 +54,31 @@ void obsAndroidKeepAliveSetLocale(const char *locale)
 
 bool obsAndroidKeepAliveSetRunning(bool running, const char *state, QString *detail)
 {
-    CaptureSources sources;
-    obs_enum_sources(collectCaptureSource, &sources);
-    const QJniObject activity = obsAndroidActivity();
-    const bool capture = activity.isValid() &&
-        QJniObject::callStaticMethod<jboolean>(kServiceClass, "setCaptureSources",
-            "(Landroid/content/Context;ZZ)Z", activity.object<jobject>(),
-            jboolean(sources.camera), jboolean(sources.microphone));
-    if (!running && capture) state = "capturing";
-    running = running || capture;
+	CaptureSources sources;
+	obs_enum_sources(collectCaptureSource, &sources);
+	bool needCaptureSync = false;
+	{
+		std::lock_guard<std::mutex> lk(g_keepAliveMutex);
+		needCaptureSync = !g_captureSynced || sources.camera || sources.microphone ||
+				  g_cameraActive || g_microphoneActive;
+	}
+	bool capture = false;
+	if (needCaptureSync) {
+		const QJniObject activity = obsAndroidActivity();
+		if (activity.isValid()) {
+			capture = QJniObject::callStaticMethod<jboolean>(
+				kServiceClass, "setCaptureSources", "(Landroid/content/Context;ZZ)Z",
+				activity.object<jobject>(), jboolean(sources.camera),
+				jboolean(sources.microphone)) != 0;
+			std::lock_guard<std::mutex> lk(g_keepAliveMutex);
+			g_captureSynced = true;
+			g_cameraActive = sources.camera;
+			g_microphoneActive = sources.microphone;
+		}
+	}
+	if (!running && capture)
+		state = "capturing";
+	running = running || capture;
 	const QString what = state ? QString::fromUtf8(state) : QStringLiteral("running");
 	QString jstatus;
 	bool repeat = false;
@@ -124,10 +145,6 @@ bool obsAndroidKeepAliveSetRunning(bool running, const char *state, QString *det
 
 void obsAndroidKeepAliveSetScreenOn(bool enabled, bool outputActive)
 {
-	const QJniObject act = obsAndroidActivity();
-	if (!act.isValid())
-		return;
-
 	bool wantOn = false;
 	if (enabled) {
 		wantOn = outputActive;
@@ -137,8 +154,22 @@ void obsAndroidKeepAliveSetScreenOn(bool enabled, bool outputActive)
 		}
 	}
 
+	{
+		std::lock_guard<std::mutex> lk(g_keepAliveMutex);
+		if (g_screenOnSynced && g_screenOnActive == wantOn)
+			return;
+	}
+
+	const QJniObject act = obsAndroidActivity();
+	if (!act.isValid())
+		return;
+
 	QJniObject::callStaticMethod<void>(kServiceClass, "setKeepScreenOn", "(Landroid/app/Activity;Z)V",
 					   act.object<jobject>(), jboolean(wantOn));
+
+	std::lock_guard<std::mutex> lk(g_keepAliveMutex);
+	g_screenOnSynced = true;
+	g_screenOnActive = wantOn;
 }
 
 QString obsAndroidKeepAliveStatus()
