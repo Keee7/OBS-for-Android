@@ -99,6 +99,12 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	// Mark the window as a projector so SetDisplayAffinity
 	// can skip it
 	windowHandle()->setProperty("isOBSProjectorWindow", true);
+#ifdef __ANDROID__
+	if (monitor == -1 && androidDisplayId < 0) {
+		if (OBSBasic *main = OBSBasic::Get(); main && main->windowHandle() && windowHandle())
+			windowHandle()->setTransientParent(main->windowHandle());
+	}
+#endif
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
 	// Prevents resizing of projector windows

@@ -2142,6 +2142,25 @@ bool OBSBasic::nativeEvent(const QByteArray &, void *message, qintptr *)
 
 void OBSBasic::changeEvent(QEvent *event)
 {
+#ifdef __ANDROID__
+	if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
+		/* On Android, all Qt top-level windows share one Activity and OBSBasic
+		 * fills the entire screen. Raising OBSBasic on touch or preview box-select
+		 * would otherwise bury floating windowed projectors and the floating stats
+		 * window behind OBSBasic with no taskbar to bring them back. */
+		QTimer::singleShot(0, this, [this]() {
+			if (!isActiveWindow() || QApplication::activeModalWidget() ||
+			    QApplication::activePopupWidget())
+				return;
+			for (OBSProjector *p : projectors) {
+				if (p && p->isVisible() && p->GetMonitor() == -1)
+					p->raise();
+			}
+			if (stats && stats->isVisible())
+				stats->raise();
+		});
+	}
+#endif
 	if (event->type() == QEvent::WindowStateChange) {
 		QWindowStateChangeEvent *stateEvent = (QWindowStateChangeEvent *)event;
 
