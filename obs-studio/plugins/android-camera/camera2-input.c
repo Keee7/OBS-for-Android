@@ -45,8 +45,11 @@
    NdkImageReader.h 会带进 ANativeWindow 的声明，不需要单独 include android/native_window.h。 */
 #include <media/NdkImageReader.h>
 #include <media/NdkImage.h>
+#include <media/NdkMediaError.h>
 #include <android/data_space.h>
+#include <android/hardware_buffer.h>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -60,6 +63,8 @@
 #include <aimage-source.h>
 
 #include <obs-module.h>
+#include <graphics/graphics.h>
+#include <graphics/math-defs.h>
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h> /* os_atomic_*（拆除协议那两个计数靠它）+ pthread_mutex_init_value */
@@ -90,6 +95,7 @@
  *   尝试的间隔，1 s 起翻倍、封顶 5 s。不给退避的话 tick 会以帧率反复 openCamera：相机是独占设备，
  *   反复请求无法抢占其他应用，还会频繁记录失败。 */
 #define FRAME_STALL_NS (2000ULL * 1000000ULL)
+#define GPU_HIDDEN_DRAIN_NS (500ULL * 1000000ULL)
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 5000ULL
 
@@ -127,6 +133,13 @@ struct camera2_info {
  *   device 由 ACameraDevice_close 释放；session 由 ACameraCaptureSession_close 释放（异步）*/
 struct camera2_stream {
 	struct android_image_source img;
+	/* GPU 零拷贝直通路径的 AImageReader（无回调线程，由渲染线程按需 acquireLatestImageAsync）。
+	 * 生命周期由 c->mtx 串行创建/销毁，并由 c->gpu_mx 与 video_render / video_tick 同步。 */
+	AImageReader *gpu_reader;
+	ANativeWindow *gpu_window;
+	bool gpu_mode;
+	int32_t gpu_format;
+
 	ACameraDevice *device;
 	ACameraCaptureSession *session;
 	ACaptureSessionOutput *output;
@@ -151,6 +164,7 @@ struct camera2_source {
 	int facing_pref;                // -1 不挑 / 0 前 / 1 后
 	volatile long color_space_pref; // enum video_colorspace
 	volatile long color_range_pref; // enum video_range_type
+	volatile long gpu_passthrough_pref;
 	uint8_t *chroma;
 	size_t chroma_capacity;
 
@@ -166,8 +180,26 @@ struct camera2_source {
 	 * 未必对，瞎猜会把本来正的画面转歪。这里给用户一个显式旋钮：默认 0 = 与本插件
 	 * 历史行为完全一致（不转），要转的人在属性页里对着预览调到正为止。 */
 	int rotation;
+	volatile long rotation_atomic;
 
 	pthread_mutex_t mtx;
+
+	/* GPU 零拷贝状态：锁序始终为 c->mtx -> c->gpu_mx；video_render / get_width / get_height
+	 * 仅获取 gpu_mx，永不获取 c->mtx；obs_enter_graphics() 永不在持有 c->mtx 或 gpu_mx 时调用。 */
+	pthread_mutex_t gpu_mx;
+	gs_android_external_texture_t *gpu_external;
+	gs_texture_t *gpu_image;
+	uint32_t gpu_width;
+	uint32_t gpu_height;
+	uint32_t gpu_tex_width;
+	uint32_t gpu_tex_height;
+	uint64_t gpu_last_render_ns;
+	bool gpu_external_stale;
+	volatile long gpu_active;
+	volatile long gpu_disabled;
+	volatile long gpu_fallback_pending;
+	volatile long cpu_width;
+	volatile long cpu_height;
 
 	struct camera2_stream s;
 
@@ -681,17 +713,51 @@ static bool crop_plane(int length, int row_stride, int pixel_stride, int left, i
 	return true;
 }
 
-static void pack_uv(uint8_t *dst, const uint8_t *u, const uint8_t *v, int row_stride, int width, int height)
+enum camera2_chroma_layout {
+	CAMERA2_CHROMA_PLANAR,
+	CAMERA2_CHROMA_NV12,
+	CAMERA2_CHROMA_NV21,
+	CAMERA2_CHROMA_STRIDED,
+};
+
+static const char *const camera2_chroma_layout_names[] = {
+	[CAMERA2_CHROMA_PLANAR] = "planar",
+	[CAMERA2_CHROMA_NV12] = "NV12",
+	[CAMERA2_CHROMA_NV21] = "NV21",
+	[CAMERA2_CHROMA_STRIDED] = "strided U/V",
+};
+
+static enum camera2_chroma_layout camera2_chroma_layout(const uint8_t *u, const uint8_t *v, size_t u_size,
+							 size_t v_size, int u_row, int v_row, int u_px, int v_px)
+{
+	if (u_px == 1 && v_px == 1)
+		return CAMERA2_CHROMA_PLANAR;
+	if (u_px != 2 || v_px != 2 || u_row != v_row)
+		return CAMERA2_CHROMA_STRIDED;
+
+	/* AImage planes 1 and 2 are Cb and Cr. A shared interleaved row has
+	 * overlapping views one byte apart. Pixel stride 2 alone is ambiguous. */
+	const uintptr_t u_addr = (uintptr_t)u;
+	const uintptr_t v_addr = (uintptr_t)v;
+	if (v_addr > u_addr && v_addr - u_addr == 1 && u_size > 1)
+		return CAMERA2_CHROMA_NV12;
+	if (u_addr > v_addr && u_addr - v_addr == 1 && v_size > 1)
+		return CAMERA2_CHROMA_NV21;
+	return CAMERA2_CHROMA_STRIDED;
+}
+
+static void pack_uv(uint8_t *dst, const uint8_t *u, const uint8_t *v, int u_row, int v_row, int u_px, int v_px,
+		    int width, int height)
 {
 	for (int row = 0; row < height; row++) {
 		for (int col = 0; col < width; col++) {
-			dst[2 * col] = u[2 * col];
-			dst[2 * col + 1] = v[2 * col];
+			dst[2 * col] = u[col * u_px];
+			dst[2 * col + 1] = v[col * v_px];
 		}
 		dst += 2 * width;
 		if (row + 1 < height) {
-			u += row_stride;
-			v += row_stride;
+			u += u_row;
+			v += v_row;
 		}
 	}
 }
@@ -768,34 +834,38 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 		drop_frame(c, "Y 平面按裁剪后不够读", y_row, y_len);
 		return;
 	}
-	if ((u_px != 1 && u_px != 2) || v_px != u_px || v_row != u_row ||
-	    !crop_plane(u_len, u_row, u_px, l / 2, t / 2, half_cw, half_ch, &u_base) ||
+	if (!crop_plane(u_len, u_row, u_px, l / 2, t / 2, half_cw, half_ch, &u_base) ||
 	    !crop_plane(v_len, v_row, v_px, l / 2, t / 2, half_cw, half_ch, &v_base)) {
 		drop_frame(c, "色度平面行距、步长或长度无效", u_px, v_px);
 		return;
 	}
 
+	uint8_t *cb = u + u_base;
+	uint8_t *cr = v + v_base;
+	const enum camera2_chroma_layout layout =
+		camera2_chroma_layout(cb, cr, (size_t)u_len - u_base, (size_t)v_len - v_base, u_row, v_row, u_px, v_px);
+
 	out.data[0] = y + y_base;
 	out.linesize[0] = (uint32_t)y_row;
-	out.data[1] = u + u_base;
+	out.data[1] = cb;
 	out.linesize[1] = (uint32_t)u_row;
-	const bool planar = u_px == 1;
+	const bool planar = layout == CAMERA2_CHROMA_PLANAR;
 	bool packed = false;
 	if (planar) {
 		out.format = VIDEO_FORMAT_I420;
-		out.data[2] = v + v_base;
+		out.data[2] = cr;
 		out.linesize[2] = (uint32_t)v_row;
 	} else {
 		out.format = VIDEO_FORMAT_NV12;
-		/* Pixel stride 2 also occurs with VU ordering or separate planes. */
-		if ((uintptr_t)(v + v_base) != (uintptr_t)out.data[1] + 1 ||
+		/* The Cb view may end at its last Cb sample, before the final Cr byte. */
+		if (layout != CAMERA2_CHROMA_NV12 ||
 		    !crop_plane(u_len, u_row, 1, 2 * (l / 2), t / 2, cw, half_ch, NULL)) {
 			const size_t size = (size_t)cw * half_ch;
 			if (size > c->chroma_capacity) {
 				c->chroma = brealloc(c->chroma, size);
 				c->chroma_capacity = size;
 			}
-			pack_uv(c->chroma, out.data[1], v + v_base, u_row, half_cw, half_ch);
+			pack_uv(c->chroma, cb, cr, u_row, v_row, u_px, v_px, half_cw, half_ch);
 			out.data[1] = c->chroma;
 			out.linesize[1] = (uint32_t)cw;
 			packed = true;
@@ -821,6 +891,8 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 
 	/* src 是回调在进入工作区时取的强引用，不是 c->source：c->source 只在源存活期间有效，
 	 * 而这条线程可能活过源销毁（见 reader-ctx.h）。 */
+	os_atomic_set_long(&c->cpu_width, (long)out.width);
+	os_atomic_set_long(&c->cpu_height, (long)out.height);
 	obs_source_output_video(src, &out);
 
 	c->frames_out++;
@@ -837,11 +909,12 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 		uint8_t ymn, ymx, umn, umx, vmn, vmx;
 		double yavg, uavg, vavg;
 		blog(LOG_INFO,
-		     "android-camera: 第 %llu 帧（输出=%ux%u，fmt=%s，行距 Y=%u/U=%u，裁剪=(%d,%d,%d,%d)，原始=%dx%d，色彩=%s/%s，dataspace=0x%08x）",
+		     "android-camera: 第 %llu 帧（输出=%ux%u，fmt=%s，行距 Y=%u/U=%u，裁剪=(%d,%d,%d,%d)，原始=%dx%d，色彩=%s/%s，dataspace=0x%08x，chroma_layout=%s，Cb/Cr row=%d/%d pixel=%d/%d）",
 		     (unsigned long long)c->frames_out, (unsigned)cw, (unsigned)ch,
 		     planar ? "I420" : packed ? "NV12 (repacked)" : "NV12", out.linesize[0], out.linesize[1],
 		     crop.left, crop.top, crop.right, crop.bottom, fw, fh, cs == VIDEO_CS_601 ? "Rec.601" : "Rec.709",
-		     out.full_range ? "Full" : "Limited", (unsigned int)dataspace);
+		     out.full_range ? "Full" : "Limited", (unsigned int)dataspace, camera2_chroma_layout_names[layout],
+		     u_row, v_row, u_px, v_px);
 
 		scan_plane(out.data[0], y_row, cw, ch, 1, &ymn, &ymx, &yavg);
 		scan_plane(out.data[1], out.linesize[1], half_cw, half_ch, planar ? 1 : 2, &umn, &umx, &uavg);
@@ -914,12 +987,98 @@ static void on_session_active(void *context, ACameraCaptureSession *session)
 	UNUSED_PARAMETER(session);
 }
 
-/* 这次采集到底开没开。只问那三个句柄、不另立一个"我开着呢"的布尔位：多一个标志就是多一处
+/* ============================ GPU 零拷贝直通判定与渲染 ============================ */
+
+static const char *gpu_format_name(int32_t fmt)
+{
+	switch (fmt) {
+	case AIMAGE_FORMAT_PRIVATE:
+		return "PRIVATE";
+	case AIMAGE_FORMAT_YUV_420_888:
+		return "YUV_420_888(GPU)";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static bool android_camera_gpu_supported(void)
+{
+	static pthread_mutex_t probe_mx = PTHREAD_MUTEX_INITIALIZER;
+	static bool probed = false;
+	static bool supported = false;
+
+	pthread_mutex_lock(&probe_mx);
+	if (!probed) {
+		struct obs_video_info ovi;
+		if (obs_get_video_info(&ovi)) {
+			probed = true;
+			obs_enter_graphics();
+			gs_android_external_texture_t *probe = gs_android_external_texture_create(4, 4);
+			if (probe) {
+				gs_android_external_texture_destroy(probe);
+				supported = true;
+			}
+			obs_leave_graphics();
+			if (!supported)
+				blog(LOG_WARNING,
+				     "android-camera: 设备不支持 Android GPU External Texture 互操作，将使用 CPU 路径");
+		}
+	}
+	const bool ok = supported;
+	pthread_mutex_unlock(&probe_mx);
+	return ok;
+}
+
+static void check_async_filter_cb(obs_source_t *parent, obs_source_t *filter, void *param)
+{
+	UNUSED_PARAMETER(parent);
+	bool *found = param;
+	if (*found || !obs_source_enabled(filter))
+		return;
+	const uint32_t flags = obs_source_get_output_flags(filter);
+	if ((flags & OBS_SOURCE_ASYNC) != 0 && (flags & OBS_SOURCE_VIDEO) != 0)
+		*found = true;
+}
+
+static bool has_active_async_video_filter(obs_source_t *source)
+{
+	if (!source)
+		return false;
+	bool found = false;
+	obs_source_enum_filters(source, check_async_filter_cb, &found);
+	return found;
+}
+
+static bool has_deinterlacing(const obs_source_t *source)
+{
+	return source && obs_source_get_deinterlace_mode(source) != OBS_DEINTERLACE_MODE_DISABLE;
+}
+
+static bool should_use_gpu_passthrough(const struct camera2_source *c)
+{
+	if (!c)
+		return false;
+	if (!os_atomic_load_long(&c->gpu_passthrough_pref))
+		return false;
+	if (os_atomic_load_long(&c->gpu_disabled))
+		return false;
+	if (os_atomic_load_long(&c->color_space_pref) != VIDEO_CS_DEFAULT)
+		return false;
+	if (os_atomic_load_long(&c->color_range_pref) != VIDEO_RANGE_DEFAULT)
+		return false;
+	if (has_deinterlacing(c->source))
+		return false;
+	if (has_active_async_video_filter(c->source))
+		return false;
+	return true;
+}
+
+/* 这次采集到底开没开。只问那几个句柄、不另立一个"我开着呢"的布尔位：多一个标志就是多一处
  * 会和 close_capture_locked 说不同话的地方（而 open_capture_locked 的失败分支自己走
  * close_capture_locked 收尾，"半开"这种状态留不到外面来）。 */
 static bool capture_is_open(const struct camera2_source *c)
 {
-	return c->s.img.reader || c->s.device || c->s.session || c->s.request;
+	return c->s.img.reader || c->s.gpu_reader || c->s.device || c->s.session || c->s.request;
 }
 
 /* 看门狗重新计时。开好一次会话就挂一次 —— 首帧本来就比后续慢（AE 起来、缓冲填满），
@@ -934,9 +1093,10 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 {
 	struct camera2_stream *s = &c->s;
 
-	if (!s->img.reader && !s->device && !s->session && !s->request)
+	if (!s->img.reader && !s->gpu_reader && !s->device && !s->session && !s->request)
 		return;
 
+	os_atomic_set_long(&c->gpu_active, 0);
 	os_atomic_set_long(&s->img.shutting_down, 1);
 
 	if (s->session) {
@@ -958,6 +1118,22 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 	}
 
 	android_image_source_close(&s->img, "android-camera", 2000);
+
+	pthread_mutex_lock(&c->gpu_mx);
+	if (s->gpu_reader) {
+		AImageReader_delete(s->gpu_reader);
+		s->gpu_reader = NULL;
+	}
+	s->gpu_window = NULL;
+	s->gpu_mode = false;
+	s->gpu_format = 0;
+	c->gpu_image = NULL;
+	c->gpu_width = 0;
+	c->gpu_height = 0;
+	c->gpu_last_render_ns = 0;
+	if (c->gpu_external)
+		c->gpu_external_stale = true;
+	pthread_mutex_unlock(&c->gpu_mx);
 
 	if (s->request) {
 		ACaptureRequest_free(s->request);
@@ -992,7 +1168,7 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 	     (unsigned long long) c->frames_out, (unsigned long long) c->frames_dropped);
 }
 
-static bool open_capture_locked(struct camera2_source *c)
+static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 {
 	struct camera2_stream *s = &c->s;
 	struct camera2_info cam;
@@ -1046,26 +1222,79 @@ static bool open_capture_locked(struct camera2_source *c)
 	ACameraCaptureSession_stateCallbacks sess_cb = {
 		NULL, on_session_closed, on_session_ready, on_session_active};
 
-	const enum android_image_open_err ierr = android_image_source_open(
-		&s->img, w, h, AIMAGE_FORMAT_YUV_420_888, MAX_IMAGES, "android-camera");
-	if (ierr != ANDROID_IMAGE_OK) {
-		if (ierr == ANDROID_IMAGE_ERR_BUSY) {
-			set_error_key(c, "Err.CallbackBusy", NULL, 0);
-		} else if (ierr == ANDROID_IMAGE_ERR_READER) {
-			char wb[16], hb[16];
-			snprintf(wb, sizeof(wb), "%d", (int) w);
-			snprintf(hb, sizeof(hb), "%d", (int) h);
-			const char *args[] = {wb, hb};
-			set_error_key(c, "Err.ImageReader", args, 2);
-		} else if (ierr == ANDROID_IMAGE_ERR_CTX) {
-			set_error_key(c, "Err.CallbackAlloc", NULL, 0);
-		} else if (ierr == ANDROID_IMAGE_ERR_LISTENER) {
-			set_error_key(c, "Err.ImageListener", NULL, 0);
-		} else {
-			set_error_key(c, "Err.NoWindow", NULL, 0);
+	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
+	ANativeWindow *target_window = NULL;
+
+	if (want_gpu) {
+		AImageReader *reader = NULL;
+		ANativeWindow *win = NULL;
+		int32_t fmt = AIMAGE_FORMAT_PRIVATE;
+		media_status_t rst = AImageReader_newWithUsage(
+			w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES, &reader);
+		if (rst != AMEDIA_OK || !reader) {
+			blog(LOG_WARNING,
+			     "android-camera: GPU 直通 AImageReader(PRIVATE %dx%d) 创建失败（%d），尝试 YUV_420_888(GPU)",
+			     (int)w, (int)h, (int)rst);
+			reader = NULL;
+			fmt = AIMAGE_FORMAT_YUV_420_888;
+			rst = AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_YUV_420_888,
+							AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES, &reader);
 		}
-		ok = false;
-		goto fail;
+		if (rst == AMEDIA_OK && reader) {
+			if (AImageReader_getWindow(reader, &win) != AMEDIA_OK || !win) {
+				blog(LOG_WARNING,
+				     "android-camera: GPU 直通 AImageReader_getWindow 失败，回退 CPU 路径");
+				AImageReader_delete(reader);
+				reader = NULL;
+				win = NULL;
+			}
+		} else {
+			blog(LOG_WARNING,
+			     "android-camera: GPU 直通 AImageReader_newWithUsage(%dx%d) 失败（%d），回退 CPU 路径",
+			     (int)w, (int)h, (int)rst);
+			reader = NULL;
+		}
+
+		if (reader && win) {
+			pthread_mutex_lock(&c->gpu_mx);
+			s->gpu_reader = reader;
+			s->gpu_window = win;
+			s->gpu_mode = true;
+			s->gpu_format = fmt;
+			c->gpu_width = (uint32_t)w;
+			c->gpu_height = (uint32_t)h;
+			c->gpu_image = NULL;
+			c->gpu_last_render_ns = os_gettime_ns();
+			pthread_mutex_unlock(&c->gpu_mx);
+			target_window = win;
+		} else {
+			os_atomic_set_long(&c->gpu_disabled, 1);
+		}
+	}
+
+	if (!target_window) {
+		const enum android_image_open_err ierr = android_image_source_open(
+			&s->img, w, h, AIMAGE_FORMAT_YUV_420_888, MAX_IMAGES, "android-camera");
+		if (ierr != ANDROID_IMAGE_OK) {
+			if (ierr == ANDROID_IMAGE_ERR_BUSY) {
+				set_error_key(c, "Err.CallbackBusy", NULL, 0);
+			} else if (ierr == ANDROID_IMAGE_ERR_READER) {
+				char wb[16], hb[16];
+				snprintf(wb, sizeof(wb), "%d", (int) w);
+				snprintf(hb, sizeof(hb), "%d", (int) h);
+				const char *args[] = {wb, hb};
+				set_error_key(c, "Err.ImageReader", args, 2);
+			} else if (ierr == ANDROID_IMAGE_ERR_CTX) {
+				set_error_key(c, "Err.CallbackAlloc", NULL, 0);
+			} else if (ierr == ANDROID_IMAGE_ERR_LISTENER) {
+				set_error_key(c, "Err.ImageListener", NULL, 0);
+			} else {
+				set_error_key(c, "Err.NoWindow", NULL, 0);
+			}
+			ok = false;
+			goto fail;
+		}
+		target_window = s->img.window;
 	}
 
 	const camera_status_t ost = ACameraManager_openCamera(c->manager, cam.raw, &dev_cb, &s->device);
@@ -1084,7 +1313,7 @@ static bool open_capture_locked(struct camera2_source *c)
 		ok = false;
 		goto fail;
 	}
-	if (ACaptureSessionOutput_create(s->img.window, &s->output) != ACAMERA_OK) {
+	if (ACaptureSessionOutput_create(target_window, &s->output) != ACAMERA_OK) {
 		set_error_key(c, "Err.SessionOutput", NULL, 0);
 		ok = false;
 		goto fail;
@@ -1119,6 +1348,16 @@ static bool open_capture_locked(struct camera2_source *c)
 	else
 		sst = ACameraDevice_createCaptureSession(s->device, s->container, &sess_cb, &s->session);
 	if (sst != ACAMERA_OK || !s->session) {
+		if (s->gpu_mode &&
+		    (sst == ACAMERA_ERROR_STREAM_CONFIGURE_FAIL || sst == ACAMERA_ERROR_UNSUPPORTED_OPERATION ||
+		     sst == ACAMERA_ERROR_INVALID_PARAMETER)) {
+			blog(LOG_WARNING,
+			     "android-camera: GPU 直通会话配置失败（fmt=%s %dx%d，状态=%d %s），自动回退 CPU 路径",
+			     gpu_format_name(s->gpu_format), (int)w, (int)h, (int)sst, camera_status_text(sst));
+			os_atomic_set_long(&c->gpu_disabled, 1);
+			close_capture_locked(c, "GPU流配置失败回退CPU");
+			return open_capture_locked(c, false);
+		}
 		char sb[16], wb[16], hb[16], flb[16], fhb[16];
 		snprintf(sb, sizeof(sb), "%d", (int) sst);
 		snprintf(wb, sizeof(wb), "%d", (int) w);
@@ -1136,7 +1375,7 @@ static bool open_capture_locked(struct camera2_source *c)
 		ok = false;
 		goto fail;
 	}
-	if (ACameraOutputTarget_create(s->img.window, &s->target) != ACAMERA_OK || !s->target) {
+	if (ACameraOutputTarget_create(target_window, &s->target) != ACAMERA_OK || !s->target) {
 		set_error_key(c, "Err.OutputTarget", NULL, 0);
 		ok = false;
 		goto fail;
@@ -1173,6 +1412,16 @@ static bool open_capture_locked(struct camera2_source *c)
 	s->fps_hi = have_fps ? fhi : 0;
 	c->frames_out = 0;
 	c->frames_dropped = 0;
+	os_atomic_set_long(&c->gpu_fallback_pending, 0);
+	if (s->gpu_mode) {
+		/* 清空旧 CPU 异步帧，避免 GPU 首帧到达前或切换瞬间混出旧画面。 */
+		os_atomic_set_long(&c->cpu_width, 0);
+		os_atomic_set_long(&c->cpu_height, 0);
+		obs_source_output_video(c->source, NULL);
+		os_atomic_set_long(&c->gpu_active, 1);
+	} else {
+		os_atomic_set_long(&c->gpu_active, 0);
+	}
 	arm_watchdog(c); // 首帧慢是常态（AE 起来、缓冲填满），基准必须跟着这次重开走
 
 	/* 把"这次真的在用哪颗镜头"回写进源的 facing。理由：camera_id 允许留空走自动档，所以"当前是前置
@@ -1198,14 +1447,16 @@ static bool open_capture_locked(struct camera2_source *c)
 		snprintf(fps_text, sizeof(fps_text), "%d-%d（%s）", (int) flo, (int) fhi,
 			 s->session_params ? "会话参数 + 重复请求" : "只重复请求");
 
-	blog(LOG_INFO, "android-camera: 源 '%s' 开始采集 —— 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
-			       "格式=YUV_420_888 缓冲 maxImages=%d 画面旋转=%d°",
-	     obs_source_get_name(c->source), cam.id, facing_name(cam.facing), cam.orientation, (int) w, (int) h,
-	     fps_text, MAX_IMAGES, c->rotation);
+	blog(LOG_INFO, "android-camera: 源 '%s' 开始采集 —— 路径=%s 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
+			       "格式=%s 缓冲 maxImages=%d 画面旋转=%d°",
+	     obs_source_get_name(c->source), s->gpu_mode ? "GPU直通" : "CPU转换", cam.id, facing_name(cam.facing),
+	     cam.orientation, (int) w, (int) h, fps_text,
+	     s->gpu_mode ? gpu_format_name(s->gpu_format) : "YUV_420_888", MAX_IMAGES, c->rotation);
 
 	/* 旋转项每帧读的一次落地：libobs 在渲染异步帧时按 source->async_rotation 转画面，
-	 * 这里把用户选的角度写进去（0 = 不转，与本插件历史行为一致）。放最后、放在所有可能
+	 * GPU 路径则在 video_render 中按 rotation_atomic 做完全等价的矩阵变换。放最后、放在所有可能
 	 * 失败的分支之后 —— 采集没起来就别改这个全局态，否则失败一次会把旧值也带歪。 */
+	os_atomic_set_long(&c->rotation_atomic, c->rotation);
 	obs_source_set_async_rotation(c->source, c->rotation);
 	return true;
 
@@ -1215,11 +1466,19 @@ fail:
 }
 
 /* 四个调用点（activate / deactivate / update / destroy）都走这两个外壳。
- * 锁的粒度就是"一次完整的开或拆"，不在锁里跑采集回调 —— 那条线程从来不拿这把锁。 */
+ * 锁的粒度就是"一次完整的开或拆"，不在锁里跑采集回调 —— 那条线程从来不拿这把锁。
+ * android_camera_gpu_supported() 内部会调用 obs_enter_graphics()，因此在拿 c->mtx 之前先探测。 */
 static bool open_capture(struct camera2_source *c)
 {
+	bool allow_gpu = false;
+	if (should_use_gpu_passthrough(c)) {
+		if (android_camera_gpu_supported())
+			allow_gpu = true;
+		else
+			os_atomic_set_long(&c->gpu_disabled, 1);
+	}
 	pthread_mutex_lock(&c->mtx);
-	const bool ok = open_capture_locked(c);
+	const bool ok = open_capture_locked(c, allow_gpu);
 	pthread_mutex_unlock(&c->mtx);
 	return ok;
 }
@@ -1229,6 +1488,265 @@ static void close_capture(struct camera2_source *c, const char *why)
 	pthread_mutex_lock(&c->mtx);
 	close_capture_locked(c, why);
 	pthread_mutex_unlock(&c->mtx);
+}
+
+static uint32_t camera2_get_dim(struct camera2_source *c, bool height)
+{
+	uint32_t raw_w = 0, raw_h = 0;
+
+	if (os_atomic_load_long(&c->gpu_active)) {
+		pthread_mutex_lock(&c->gpu_mx);
+		raw_w = c->gpu_tex_width ? c->gpu_tex_width : c->gpu_width;
+		raw_h = c->gpu_tex_height ? c->gpu_tex_height : c->gpu_height;
+		pthread_mutex_unlock(&c->gpu_mx);
+	} else {
+		raw_w = (uint32_t)os_atomic_load_long(&c->cpu_width);
+		raw_h = (uint32_t)os_atomic_load_long(&c->cpu_height);
+	}
+
+	const long rot = os_atomic_load_long(&c->rotation_atomic);
+	if ((rot % 180) != 0)
+		return height ? raw_w : raw_h;
+	return height ? raw_h : raw_w;
+}
+
+static uint32_t camera2_get_width(void *data)
+{
+	return camera2_get_dim(data, false);
+}
+
+static uint32_t camera2_get_height(void *data)
+{
+	return camera2_get_dim(data, true);
+}
+
+static void camera2_video_render(void *data, gs_effect_t *effect)
+{
+	UNUSED_PARAMETER(effect);
+	struct camera2_source *c = data;
+
+	if (!os_atomic_load_long(&c->gpu_active)) {
+		gs_android_external_texture_t *stale_ext = NULL;
+		pthread_mutex_lock(&c->gpu_mx);
+		if (c->gpu_external && (c->gpu_external_stale || !c->s.gpu_reader)) {
+			stale_ext = c->gpu_external;
+			c->gpu_external = NULL;
+			c->gpu_image = NULL;
+			c->gpu_tex_width = 0;
+			c->gpu_tex_height = 0;
+			c->gpu_external_stale = false;
+		}
+		pthread_mutex_unlock(&c->gpu_mx);
+		if (stale_ext)
+			gs_android_external_texture_destroy(stale_ext);
+
+		obs_source_draw_async_frame(c->source);
+		return;
+	}
+
+	const uint64_t now_ns = os_gettime_ns();
+	bool gpu_failed = false;
+	bool first_frame = false;
+	bool log_milestone = false;
+	uint64_t milestone_num = 0;
+	int32_t log_iw = 0, log_ih = 0, log_fmt = 0;
+	uint32_t log_vw = 0, log_vh = 0;
+	AImageCropRect log_crop = {0};
+	bool log_had_acq_fence = false;
+	bool log_had_rel_fence = false;
+
+	pthread_mutex_lock(&c->gpu_mx);
+	c->gpu_last_render_ns = now_ns;
+
+	if (c->gpu_external_stale && c->gpu_external) {
+		gs_android_external_texture_destroy(c->gpu_external);
+		c->gpu_external = NULL;
+		c->gpu_image = NULL;
+		c->gpu_tex_width = 0;
+		c->gpu_tex_height = 0;
+		c->gpu_external_stale = false;
+	}
+
+	AImageReader *reader = c->s.gpu_reader;
+	AImage *new_img = NULL;
+	int acquire_fence_fd = -1;
+	if (reader) {
+		const media_status_t acq = AImageReader_acquireLatestImageAsync(reader, &new_img, &acquire_fence_fd);
+		if (acq != AMEDIA_OK || !new_img) {
+			if (acquire_fence_fd >= 0) {
+				close(acquire_fence_fd);
+				acquire_fence_fd = -1;
+			}
+			new_img = NULL;
+			if (acq != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+				blog(LOG_WARNING,
+				     "android-camera: GPU 直通 acquireLatestImageAsync 失败（%d），回退 CPU 路径",
+				     (int)acq);
+				gpu_failed = true;
+			}
+		}
+	}
+
+	if (new_img) {
+		AHardwareBuffer *hb = NULL;
+		int32_t iw = 0, ih = 0;
+		AImageCropRect crop = {0};
+		bool meta_ok = AImage_getHardwareBuffer(new_img, &hb) == AMEDIA_OK && hb != NULL &&
+			       AImage_getWidth(new_img, &iw) == AMEDIA_OK &&
+			       AImage_getHeight(new_img, &ih) == AMEDIA_OK && iw > 0 && ih > 0;
+		if (meta_ok) {
+			if (AImage_getCropRect(new_img, &crop) != AMEDIA_OK || crop.right <= crop.left ||
+			    crop.bottom <= crop.top || crop.left < 0 || crop.top < 0 || crop.right > iw ||
+			    crop.bottom > ih) {
+				crop.left = 0;
+				crop.top = 0;
+				crop.right = iw;
+				crop.bottom = ih;
+			}
+			const uint32_t vis_w = (uint32_t)(crop.right - crop.left);
+			const uint32_t vis_h = (uint32_t)(crop.bottom - crop.top);
+
+			if (c->gpu_external && (c->gpu_tex_width != vis_w || c->gpu_tex_height != vis_h)) {
+				gs_android_external_texture_t *replacement =
+					gs_android_external_texture_create(vis_w, vis_h);
+				if (replacement) {
+					gs_android_external_texture_destroy(c->gpu_external);
+					c->gpu_external = replacement;
+					c->gpu_image = NULL;
+					c->gpu_tex_width = vis_w;
+					c->gpu_tex_height = vis_h;
+				} else {
+					blog(LOG_WARNING,
+					     "android-camera: GPU 直通调整外部纹理尺寸(%ux%u)失败，回退 CPU 路径",
+					     vis_w, vis_h);
+					gpu_failed = true;
+				}
+			}
+
+			if (!gpu_failed && !c->gpu_external) {
+				c->gpu_external = gs_android_external_texture_create(vis_w, vis_h);
+				c->gpu_tex_width = c->gpu_external ? vis_w : 0;
+				c->gpu_tex_height = c->gpu_external ? vis_h : 0;
+				if (!c->gpu_external) {
+					blog(LOG_WARNING,
+					     "android-camera: GPU 直通创建外部纹理(%ux%u)失败，回退 CPU 路径", vis_w,
+					     vis_h);
+					gpu_failed = true;
+				}
+			}
+
+			if (!gpu_failed && c->gpu_external &&
+			    gs_android_external_texture_set_buffer(c->gpu_external, hb)) {
+				const float u0 = (float)crop.left / (float)iw;
+				const float du = (float)vis_w / (float)iw;
+				const float v0 = (float)crop.top / (float)ih;
+				const float dv = (float)vis_h / (float)ih;
+				const float matrix[16] = {
+					du,   0.0f, 0.0f, 0.0f,
+					0.0f, -dv,  0.0f, 0.0f,
+					0.0f, 0.0f, 1.0f, 0.0f,
+					u0,   v0 + dv, 0.0f, 1.0f,
+				};
+				const int in_fence = acquire_fence_fd;
+				acquire_fence_fd = -1;
+				int release_fence_fd = -1;
+				gs_texture_t *rendered = gs_android_external_texture_render_fenced(
+					c->gpu_external, matrix, in_fence, &release_fence_fd);
+				if (rendered) {
+					c->gpu_image = rendered;
+					c->frames_out++;
+					os_atomic_inc_long(&c->frame_seq);
+					if (c->frames_out == 1)
+						first_frame = true;
+					if (c->frames_out == 1 || (c->frames_out % 300) == 0) {
+						log_milestone = true;
+						milestone_num = c->frames_out;
+						log_iw = iw;
+						log_ih = ih;
+						log_vw = vis_w;
+						log_vh = vis_h;
+						log_crop = crop;
+						log_fmt = c->s.gpu_format;
+						log_had_acq_fence = in_fence >= 0;
+						log_had_rel_fence = release_fence_fd >= 0;
+					}
+				} else {
+					blog(LOG_WARNING,
+					     "android-camera: GPU 直通 OES->2D 渲染失败（buf=%dx%d vis=%ux%u had_fence=%s），回退 CPU 路径",
+					     iw, ih, vis_w, vis_h, in_fence >= 0 ? "yes" : "no");
+					gpu_failed = true;
+				}
+				AImage_deleteAsync(new_img, release_fence_fd);
+				new_img = NULL;
+			} else if (!gpu_failed) {
+				blog(LOG_WARNING,
+				     "android-camera: GPU 直通导入 AHardwareBuffer 失败（buf=%dx%d vis=%ux%u），回退 CPU 路径",
+				     iw, ih, vis_w, vis_h);
+				gpu_failed = true;
+			}
+		} else {
+			blog(LOG_WARNING,
+			     "android-camera: GPU 直通读取 AImage/AHardwareBuffer 失败（iw=%d ih=%d hb=%p），回退 CPU 路径",
+			     iw, ih, (void *)hb);
+			gpu_failed = true;
+		}
+
+		if (new_img) {
+			AImage_deleteAsync(new_img, acquire_fence_fd);
+			acquire_fence_fd = -1;
+		}
+	}
+
+	if (gpu_failed) {
+		os_atomic_set_long(&c->gpu_disabled, 1);
+		os_atomic_set_long(&c->gpu_active, 0);
+		os_atomic_set_long(&c->gpu_fallback_pending, 1);
+	}
+
+	gs_texture_t *tex = c->gpu_image;
+	const uint32_t draw_w = c->gpu_tex_width;
+	const uint32_t draw_h = c->gpu_tex_height;
+	pthread_mutex_unlock(&c->gpu_mx);
+
+	if (first_frame)
+		obs_source_update_properties(c->source);
+
+	const long rot = os_atomic_load_long(&c->rotation_atomic);
+	if (log_milestone) {
+		blog(LOG_INFO,
+		     "android-camera: 第 %llu 帧（GPU直通，输出=%ux%u，原始=%dx%d，裁剪=(%d,%d,%d,%d)，格式=%s，acquire_fence=%s，release_fence=%s，画面旋转=%ld°）",
+		     (unsigned long long)milestone_num, draw_w ? draw_w : log_vw, draw_h ? draw_h : log_vh, log_iw,
+		     log_ih, log_crop.left, log_crop.top, log_crop.right, log_crop.bottom, gpu_format_name(log_fmt),
+		     log_had_acq_fence ? "yes" : "no", log_had_rel_fence ? "yes" : "no", rot);
+	}
+
+	if (tex && draw_w && draw_h) {
+		const bool prev_linear = gs_set_linear_srgb(false);
+		if (rot) {
+			float tx = 0.0f, ty = 0.0f;
+			switch (rot) {
+			case 90:
+				ty = (float)draw_w;
+				break;
+			case 270:
+				tx = (float)draw_h;
+				break;
+			case 180:
+				tx = (float)draw_w;
+				ty = (float)draw_h;
+				break;
+			}
+			gs_matrix_push();
+			gs_matrix_translate3f(tx, ty, 0.0f);
+			gs_matrix_rotaa4f(0.0f, 0.0f, -1.0f, RAD((float)rot));
+		}
+		gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		while (gs_effect_loop(draw, "Draw"))
+			obs_source_draw(tex, 0, 0, draw_w, draw_h, false);
+		if (rot)
+			gs_matrix_pop();
+		gs_set_linear_srgb(prev_linear);
+	}
 }
 
 /* ---------------------------- f 腿：生命周期 ---------------------------- */
@@ -1260,6 +1778,55 @@ static void camera2_video_tick(void *data, float seconds)
 		close_capture(c, "面已离开");
 		set_error_key(c, "Err.Backgrounded", NULL, 0);
 		return;
+	}
+
+	/* 1.5) GPU 运行时回退、去隔行/异步滤镜兼容与隐藏源排空。 */
+	if (capture_is_open(c)) {
+		if (os_atomic_load_long(&c->gpu_fallback_pending)) {
+			os_atomic_set_long(&c->gpu_fallback_pending, 0);
+			close_capture(c, "GPU直通回退CPU");
+		} else if (os_atomic_load_long(&c->gpu_active) && has_deinterlacing(c->source)) {
+			blog(LOG_INFO, "android-camera: 源 '%s' 已启用去隔行，自动切换为 CPU 转换路径",
+			     obs_source_get_name(c->source));
+			close_capture(c, "去隔行回退CPU");
+		} else if (os_atomic_load_long(&c->gpu_active) && has_active_async_video_filter(c->source)) {
+			blog(LOG_INFO, "android-camera: 源 '%s' 检测到异步视频滤镜，自动切换为 CPU 转换路径",
+			     obs_source_get_name(c->source));
+			close_capture(c, "异步滤镜回退CPU");
+		} else if (!os_atomic_load_long(&c->gpu_active) && should_use_gpu_passthrough(c)) {
+			blog(LOG_INFO, "android-camera: 源 '%s' 已满足 GPU 直通条件，自动切回 GPU 直通路径",
+			     obs_source_get_name(c->source));
+			close_capture(c, "恢复GPU直通");
+		} else if (os_atomic_load_long(&c->gpu_active)) {
+			bool drain_failed = false;
+			pthread_mutex_lock(&c->gpu_mx);
+			if (c->s.gpu_reader && c->gpu_last_render_ns > 0 && now > c->gpu_last_render_ns &&
+			    now - c->gpu_last_render_ns > GPU_HIDDEN_DRAIN_NS) {
+				AImage *img = NULL;
+				int acq_fence = -1;
+				const media_status_t acq =
+					AImageReader_acquireLatestImageAsync(c->s.gpu_reader, &img, &acq_fence);
+				if (acq == AMEDIA_OK && img) {
+					AImage_deleteAsync(img, acq_fence);
+					os_atomic_inc_long(&c->frame_seq);
+				} else {
+					if (acq_fence >= 0)
+						close(acq_fence);
+					if (acq != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+						blog(LOG_WARNING,
+						     "android-camera: GPU 直通后台排空失败（%d），回退 CPU 路径",
+						     (int)acq);
+						drain_failed = true;
+					}
+				}
+			}
+			pthread_mutex_unlock(&c->gpu_mx);
+			if (drain_failed) {
+				os_atomic_set_long(&c->gpu_disabled, 1);
+				os_atomic_set_long(&c->gpu_active, 0);
+				close_capture(c, "GPU排空失败回退CPU");
+			}
+		}
 	}
 
 	/* 2) 认活：这一拍比上一拍多出了帧，就把基准、退避、失联计数一起清零。 */
@@ -1322,6 +1889,7 @@ static void camera2_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "camera_id", "");
 	obs_data_set_default_int(settings, "facing", -1);
+	obs_data_set_default_bool(settings, "gpu_passthrough", true);
 	obs_data_set_default_int(settings, "colorspace", VIDEO_CS_DEFAULT);
 	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 	/* d 腿：这两把都是**串**而不是拆成四个 int —— 属性下拉是一把 key 对一个控件，而串本身人眼可读
@@ -1337,6 +1905,8 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 
 	const long long f = obs_data_get_int(settings, "facing");
 	data->facing_pref = (f == ACAMERA_LENS_FACING_FRONT || f == ACAMERA_LENS_FACING_BACK) ? (int) f : -1;
+
+	os_atomic_set_long(&data->gpu_passthrough_pref, obs_data_get_bool(settings, "gpu_passthrough") ? 1 : 0);
 
 	const long long cs = obs_data_get_int(settings, "colorspace");
 	os_atomic_set_long(&data->color_space_pref, cs == VIDEO_CS_601 || cs == VIDEO_CS_709 ? (long)cs : VIDEO_CS_DEFAULT);
@@ -1363,6 +1933,7 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 	 * libobs 的 rotate_async_video 只实现了这四档的平移补偿，喂别的角度会得到错位画面。 */
 	const long long rot = obs_data_get_int(settings, "rotation");
 	data->rotation = (rot == 90 || rot == 180 || rot == 270) ? (int) rot : 0;
+	os_atomic_set_long(&data->rotation_atomic, data->rotation);
 }
 
 static void *camera2_create(obs_data_t *settings, obs_source_t *source)
@@ -1376,6 +1947,9 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 	pthread_mutex_init_value(&data->mtx);
 	if (pthread_mutex_init(&data->mtx, NULL) != 0)
 		blog(LOG_ERROR, "android-camera: 初始化互斥锁失败，采集状态同步将受影响");
+	pthread_mutex_init_value(&data->gpu_mx);
+	if (pthread_mutex_init(&data->gpu_mx, NULL) != 0)
+		blog(LOG_ERROR, "android-camera: 初始化 GPU 互斥锁失败");
 	camera2_load_settings(data, settings);
 
 	android_image_source_init(&data->s.img, source, data, camera2_on_frame, camera2_on_acquire_error);
@@ -1401,9 +1975,23 @@ static void camera2_destroy(void *data)
 	if (!c)
 		return;
 	/* 顺序是有讲究的：设备是从 manager 上开的，所以先把采集拆干净（session → device → reader），
-	 * 再关 manager。反过来的话这里就是拿一个已释放的 manager 去关设备。
+	 * 再释放 GPU 外部纹理（必须在 graphics 上下文中），最后关 manager。
 	 * deactivate 正常走完时这里是空转（close_capture 见什么都没建就直接返回）。 */
 	close_capture(c, "destroy");
+
+	obs_enter_graphics();
+	pthread_mutex_lock(&c->gpu_mx);
+	gs_android_external_texture_t *ext = c->gpu_external;
+	c->gpu_external = NULL;
+	c->gpu_image = NULL;
+	c->gpu_tex_width = 0;
+	c->gpu_tex_height = 0;
+	c->gpu_external_stale = false;
+	pthread_mutex_unlock(&c->gpu_mx);
+	if (ext)
+		gs_android_external_texture_destroy(ext);
+	obs_leave_graphics();
+
 	if (!android_image_source_destroy(&c->s.img)) {
 		/* 那条 reader 回调线程仍握着 owner=c ⇒ data、锁、manager 一样都不能放。
 		 * 这是故意泄漏：比随机崩在一个已被复用的堆块上便宜得多。 */
@@ -1413,6 +2001,7 @@ static void camera2_destroy(void *data)
 	}
 	if (c->manager)
 		ACameraManager_delete(c->manager);
+	pthread_mutex_destroy(&c->gpu_mx);
 	pthread_mutex_destroy(&c->mtx);
 	bfree(c->chroma);
 	bfree(c);
@@ -1445,13 +2034,13 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const int32_t old_w = c->cap_w_pref, old_h = c->cap_h_pref;
 	const int32_t old_flo = c->fps_lo_pref, old_fhi = c->fps_hi_pref;
 	const int old_rotation = c->rotation;
+	const bool was_gpu = os_atomic_load_long(&c->gpu_active) != 0;
 
 	memcpy(old_id, c->camera_id, sizeof(old_id));
 	camera2_load_settings(c, settings);
 
-	/* 旋转不重建会话：libobs 每帧读 source->async_rotation，改这里当场生效。
-	 * 和色彩偏好同一档处理（下面那条注释说的就是它们）。采集没在跑时不用设 ——
-	 * open_capture 起流那次会按当时的 c->rotation 写进去。 */
+	/* 旋转不重建会话：CPU 路径由 libobs 每帧读 source->async_rotation，
+	 * GPU 路径由 video_render 每帧读 rotation_atomic，改这里当场生效。 */
 	if (old_rotation != c->rotation)
 		obs_source_set_async_rotation(c->source, c->rotation);
 
@@ -1460,17 +2049,24 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const bool size_changed = old_w != c->cap_w_pref || old_h != c->cap_h_pref;
 	const bool fps_changed = old_flo != c->fps_lo_pref || old_fhi != c->fps_hi_pref;
 
-	if (!id_changed && !facing_changed && !size_changed && !fps_changed)
-		return; // 色彩偏好与旋转是渲染期每帧读的，不用重建会话
+	if (id_changed || facing_changed || size_changed)
+		os_atomic_set_long(&c->gpu_disabled, 0);
+
+	const bool want_gpu = should_use_gpu_passthrough(c);
+	const bool mode_changed = capture_is_open(c) && (want_gpu != was_gpu);
+
+	if (!id_changed && !facing_changed && !size_changed && !fps_changed && !mode_changed)
+		return; // 旋转以及 CPU 路径下的色彩偏好调整是渲染期每帧读的，不用重建会话
 
 	/* 换相机要换那台独占设备，换尺寸要重配流（reader 和 session 都是按尺寸建的），换帧率虽然在
-	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上 —— 三件并成一条"拆了重开"，日志里那句
-	 * 变了什么写全，别只报相机名。 */
+	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上，切换 GPU 直通/CPU 路径也需要重配
+	 * AImageReader —— 并成一条"拆了重开"，日志里那句变了什么写全，别只报相机名。 */
 	blog(LOG_INFO,
-	     "android-camera: 采集配置已变更：相机 '%s'->'%s'，朝向 %d->%d，分辨率 %dx%d->%dx%d，帧率 %d-%d->%d-%d"
-	     "（0/空 = 自动）",
+	     "android-camera: 采集配置已变更：相机 '%s'->'%s'，朝向 %d->%d，分辨率 %dx%d->%dx%d，帧率 %d-%d->%d-%d，"
+	     "GPU直通 %s->%s（0/空 = 自动）",
 	     old_id, c->camera_id, old_facing, c->facing_pref, (int) old_w, (int) old_h, (int) c->cap_w_pref,
-	     (int) c->cap_h_pref, (int) old_flo, (int) old_fhi, (int) c->fps_lo_pref, (int) c->fps_hi_pref);
+	     (int) c->cap_h_pref, (int) old_flo, (int) old_fhi, (int) c->fps_lo_pref, (int) c->fps_hi_pref,
+	     was_gpu ? "开" : "关", want_gpu ? "开" : "关");
 
 	/* 换相机 = 换独占设备，只能拆了重开；正在采集才要重开，没 activate 的时候留着不动，
 	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
@@ -1618,6 +2214,9 @@ static obs_properties_t *camera2_properties(void *data)
 	}
 	obs_property_set_long_description(fpsl, obs_module_text("FrameRate.Description"));
 
+	obs_property_t *gpu = obs_properties_add_bool(props, "gpu_passthrough", obs_module_text("GpuPassthrough"));
+	obs_property_set_long_description(gpu, obs_module_text("GpuPassthrough.Description"));
+
 	obs_property_t *cs = obs_properties_add_list(props, "colorspace", obs_module_text("ColorSpace"),
 						     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(cs, obs_module_text("ColorSpace.Auto"), VIDEO_CS_DEFAULT);
@@ -1633,12 +2232,16 @@ static obs_properties_t *camera2_properties(void *data)
 
 	if (c) {
 		struct dstr state;
-		char asked_fps[64];
+		char asked_fps[128];
+		const char *mode_text = os_atomic_load_long(&c->gpu_active) ? obs_module_text("Mode.Gpu")
+									    : obs_module_text("Mode.Cpu");
 		if (c->s.fps_hi > 0)
-			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps", (int) c->s.fps_lo, (int) c->s.fps_hi);
+			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s", (int) c->s.fps_lo, (int) c->s.fps_hi,
+				 mode_text);
 		else
-			snprintf(asked_fps, sizeof(asked_fps), "%s", obs_module_text("State.DefaultFps"));
-		if (c->s.img.reader && c->s.session) {
+			snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
+				 mode_text);
+		if ((c->s.img.reader || c->s.gpu_reader) && c->s.session) {
 			char wb[16], hb[16], fob[24], fdb[24];
 			snprintf(wb, sizeof(wb), "%d", (int) c->s.width);
 			snprintf(hb, sizeof(hb), "%d", (int) c->s.height);
@@ -1669,18 +2272,19 @@ static obs_properties_t *camera2_properties(void *data)
 struct obs_source_info camera2_input_info = {
 	.id = "android_camera_input",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	/* 与 UVC 那路同一条理由：靠 obs_source_output_video 推裸帧的异步源必须带 ASYNC，
-	 * 否则 obs_register_source 会因为"非异步视频源得自己给 get_width/get_height"而拒掉。 */
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE,
+	/* 混合架构：默认走 GPU 零拷贝直通（OBS_SOURCE_CUSTOM_DRAW + video_render）；
+	 * 手动色彩覆写、启用异步视频滤镜或设备不支持时无缝回退 CPU 异步帧路径（OBS_SOURCE_ASYNC_VIDEO）。 */
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.get_name = camera2_getname,
 	.create = camera2_create,
 	.destroy = camera2_destroy,
 	.activate = camera2_activate,
 	.deactivate = camera2_deactivate,
-	/* f 腿的驱动：交还/重开/失联重建全在这一拍里（见 camera2_video_tick 上面那三条规矩）。
-	 * 它必须挂在 video_tick 而不是别的钩子上 —— 源没有"面变了"这类回调，而视频线程
-	 * 是唯一一根既天天回来、又已经被允许碰采集句柄的线程。 */
+	/* f 腿的驱动：交还/重开/失联重建/GPU回退全在这一拍里（见 camera2_video_tick 上面那三条规矩）。 */
 	.video_tick = camera2_video_tick,
+	.video_render = camera2_video_render,
+	.get_width = camera2_get_width,
+	.get_height = camera2_get_height,
 	.update = camera2_update,
 	.get_defaults = camera2_get_defaults,
 	.get_properties = camera2_properties,
