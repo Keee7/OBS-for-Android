@@ -857,8 +857,16 @@ void OBSPropertiesView::AddEditableList(obs_property_t *prop, QFormLayout *layou
 
 	WidgetInfo *info = new WidgetInfo(this, prop, list);
 
+#ifdef __ANDROID__
+	/* Android single-finger touch should scroll the list rather than starting
+	 * drag-and-drop reordering; users can reorder with the up/down buttons. */
+	list->setDragDropMode(QAbstractItemView::NoDragDrop);
+	list->setDragEnabled(false);
+	list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+#else
 	list->setDragDropMode(QAbstractItemView::InternalMove);
 	connect(list->model(), &QAbstractItemModel::rowsMoved, info, [info]() { info->EditableListChanged(); });
+#endif
 
 	QVBoxLayout *sideLayout = new QVBoxLayout();
 	NewButton(sideLayout, info, "icon-plus", &WidgetInfo::EditListAdd);

@@ -137,19 +137,26 @@ inline AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
 	r.avail = avail;
 	r.before = before;
 
-	/* 满屏窗口（投影仪 / Multiview）不要压：它们本来就该铺满，压到 avail-16
-	 * 再居中的话四周会留一圈黑边。判据必须是"相等"而不是"不小于" —— 后者会把
-	 * 981x512 的设置对话框也当成满屏窗，导致它完全不被压。 */
-	if (w->isFullScreen() || before == scr->geometry().size())
+	/* 满屏窗口（投影仪 / Multiview / 主窗）不要压：它们本来就该铺满，压到 avail-16
+	 * 再居中的话四周会留一圈黑边。但插件 QDialog（如 obs-websocket SettingsDialog、
+	 * frontend-tools OutputTimer）在 Android QPA 下若未预先 resize，会被系统拉伸成整屏
+	 * 尺寸，必须按 sizeHint 收缩回可用区并居中，不能被此处的整屏豁免放过。 */
+	const bool isDialog = w->inherits("QDialog");
+	if (w->isFullScreen() || (!isDialog && before == scr->geometry().size()))
 		return r;
 
 	QSize target = before;
+	if (isDialog && before == scr->geometry().size()) {
+		const QSize hint = w->sizeHint();
+		if (hint.isValid())
+			target = hint;
+	}
 	if (target.width() > maxSize.width())
 		target.setWidth(maxSize.width());
 	if (target.height() > maxSize.height())
 		target.setHeight(maxSize.height());
 
-	if (target == before)
+	if (target == before && !(isDialog && before == scr->geometry().size()))
 		return r; /* 本来就装得下，不动 */
 
 	w->resize(target);

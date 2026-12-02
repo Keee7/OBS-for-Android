@@ -1,4 +1,13 @@
 #include "OBSBasicStats.hpp"
+#ifdef __ANDROID__
+#include <utility/android-window-fit.hpp>
+#include <QJniObject>
+#include <QMouseEvent>
+#include <QSizeGrip>
+#include <QWindow>
+#include <algorithm>
+#include <cmath>
+#endif
 
 #include <widgets/OBSBasic.hpp>
 #ifdef __ANDROID__
@@ -84,9 +93,11 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	recordTimeLeft = new QLabel(this);
 	memUsage = new QLabel(this);
 
+#ifndef __ANDROID__
 	QString str = MakeTimeLeftText(99999, 59);
 	int textWidth = recordTimeLeft->fontMetrics().boundingRect(str).width();
 	recordTimeLeft->setMinimumWidth(textWidth);
+#endif
 
 	newStat("CPUUsage", cpuUsage, 0);
 	newStat("HDDSpaceAvailable", hddSpace, 0);
@@ -98,9 +109,11 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	skippedFrames = new QLabel(this);
 	missedFrames = new QLabel(this);
 
+#ifndef __ANDROID__
 	str = MakeMissedFramesText(999999, 999999, 99.99);
 	textWidth = missedFrames->fontMetrics().boundingRect(str).width();
 	missedFrames->setMinimumWidth(textWidth);
+#endif
 
 	row = 0;
 
@@ -145,8 +158,20 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	/* --------------------------------------------- */
 
 	QVBoxLayout *outputContainerLayout = new QVBoxLayout();
+#ifdef __ANDROID__
+	topLayout->setHorizontalSpacing(10);
+	topLayout->setVerticalSpacing(4);
+	outputLayout->setHorizontalSpacing(10);
+	outputLayout->setVerticalSpacing(4);
+	outputContainerLayout->setContentsMargins(4, 4, 4, 4);
+	outputContainerLayout->setSpacing(8);
+	outputContainerLayout->addLayout(topLayout);
 	outputContainerLayout->addLayout(outputLayout);
 	outputContainerLayout->addStretch();
+#else
+	outputContainerLayout->addLayout(outputLayout);
+	outputContainerLayout->addStretch();
+#endif
 
 	QWidget *widget = new QWidget(this);
 	widget->setLayout(outputContainerLayout);
@@ -154,11 +179,29 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	QScrollArea *scrollArea = new QScrollArea(this);
 	scrollArea->setWidget(widget);
 	scrollArea->setWidgetResizable(true);
+#ifdef __ANDROID__
+	scrollArea->setFrameShape(QFrame::NoFrame);
+#endif
 
 	/* --------------------------------------------- */
 
+#ifdef __ANDROID__
+	if (!parent) {
+		setWindowFlag(Qt::Dialog, true);
+		setFrameShape(QFrame::StyledPanel);
+		setMinimumSize(280, 180);
+		QLabel *titleLabel = new QLabel(QTStr("Basic.Stats"), this);
+		titleLabel->setStyleSheet("font-weight: bold; padding: 2px 4px;");
+		mainLayout->setContentsMargins(8, 6, 8, 6);
+		mainLayout->setSpacing(4);
+		mainLayout->addWidget(titleLabel);
+		buttonLayout->addWidget(new QSizeGrip(this), 0, Qt::AlignBottom | Qt::AlignRight);
+	}
+	mainLayout->addWidget(scrollArea, 1);
+#else
 	mainLayout->addLayout(topLayout);
 	mainLayout->addWidget(scrollArea);
+#endif
 	mainLayout->addLayout(buttonLayout);
 	setLayout(mainLayout);
 
@@ -609,9 +652,97 @@ void OBSBasicStats::OutputLabels::Reset(obs_output_t *output)
 void OBSBasicStats::showEvent(QShowEvent *)
 {
 	timer.start(TIMER_INTERVAL);
+#ifdef __ANDROID__
+	if (!parentWidget()) {
+		const QRect avail = androidAvailableWindowRect(this);
+		if (!avail.isEmpty()) {
+			const int maxW = std::max(280, avail.width() - 24);
+			const int maxH = std::max(180, avail.height() - 24);
+			const int targetW = std::clamp(width(), 280, std::min(680, maxW));
+			const int targetH = std::clamp(height(), 180, std::min(300, maxH));
+			if (width() != targetW || height() != targetH)
+				resize(targetW, targetH);
+			QRect g = geometry();
+			if (!avail.intersects(g) || g.left() < avail.left() || g.top() < avail.top() ||
+			    g.right() > avail.right() || g.bottom() > avail.bottom()) {
+				move(avail.left() + std::max(0, (avail.width() - width()) / 2),
+				     avail.top() + std::max(0, (avail.height() - height()) / 2));
+			}
+		}
+		if (QWindow *wh = windowHandle(); wh && wh->handle()) {
+			QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost",
+							   "attachRawTouchTracker", "(Landroid/view/View;)V",
+							   reinterpret_cast<jobject>(wh->winId()));
+		}
+	}
+#endif
 }
 
 void OBSBasicStats::hideEvent(QHideEvent *)
 {
 	timer.stop();
 }
+
+#ifdef __ANDROID__
+static QPoint statsTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
+{
+	if (w) {
+		const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+								       "getLastRawX");
+		const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+								       "getLastRawY");
+		if (!std::isnan(rx) && !std::isnan(ry)) {
+			const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
+			return QPoint(static_cast<int>(std::lround(rx / dpr)),
+				      static_cast<int>(std::lround(ry / dpr)));
+		}
+	}
+	return event->globalPosition().toPoint();
+}
+
+void OBSBasicStats::mousePressEvent(QMouseEvent *event)
+{
+	if (!parentWidget() && event->button() == Qt::LeftButton) {
+		if (QWindow *wh = windowHandle(); wh && wh->handle()) {
+			QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost",
+							   "attachRawTouchTracker", "(Landroid/view/View;)V",
+							   reinterpret_cast<jobject>(wh->winId()));
+		}
+		androidDragging = true;
+		androidDragStartGlobal = statsTrueGlobalPos(this, event);
+		androidDragStartPos = pos();
+		event->accept();
+		return;
+	}
+	QFrame::mousePressEvent(event);
+}
+
+void OBSBasicStats::mouseMoveEvent(QMouseEvent *event)
+{
+	if (androidDragging && (event->buttons() & Qt::LeftButton)) {
+		QPoint target = androidDragStartPos + (statsTrueGlobalPos(this, event) - androidDragStartGlobal);
+		QRect avail = androidAvailableWindowRect(this);
+		if (!avail.isEmpty()) {
+			const int keepX = std::min(64, width() / 2);
+			const int keepY = std::min(48, height() / 2);
+			target.setX(std::clamp(target.x(), avail.left() - width() + keepX, avail.right() - keepX));
+			target.setY(std::clamp(target.y(), avail.top(), avail.bottom() - keepY));
+		}
+		if (target != pos())
+			move(target);
+		event->accept();
+		return;
+	}
+	QFrame::mouseMoveEvent(event);
+}
+
+void OBSBasicStats::mouseReleaseEvent(QMouseEvent *event)
+{
+	if (androidDragging && event->button() == Qt::LeftButton) {
+		androidDragging = false;
+		event->accept();
+		return;
+	}
+	QFrame::mouseReleaseEvent(event);
+}
+#endif

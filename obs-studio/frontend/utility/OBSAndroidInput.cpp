@@ -17,11 +17,15 @@
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCursor>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QElapsedTimer>
 #include <QGestureEvent>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QInputMethod>
 #include <QKeyEvent>
+#include <QLayout>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMetaObject>
@@ -29,12 +33,14 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QScreen>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
 #include <QSlider>
 #include <QTextEdit>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QWidget>
 #include <QWindow>
 
@@ -64,11 +70,107 @@
  * 2) resize() 受控件最小尺寸约束（minimumSize / 布局的 minimumSizeHint）。
  *    压不下去时"实际"会大于"目标"——日志里两个数都打出来，一眼能看出是不是被挡住了。
  *    那种情况需要单独处理（内部套 QScrollArea，或放宽布局约束）。 */
+static bool wrapOversizedDialogInScrollArea(QWidget *w)
+{
+	auto *dlg = qobject_cast<QDialog *>(w);
+	if (!dlg || dlg->property("_obsAndroidScrollWrapped").toBool())
+		return false;
+	QLayout *oldLayout = dlg->layout();
+	if (!oldLayout)
+		return false;
+
+	dlg->setProperty("_obsAndroidScrollWrapped", true);
+
+	QWidget *container = new QWidget();
+	QDialogButtonBox *pinnedButtons = nullptr;
+
+	if (auto *oldGrid = qobject_cast<QGridLayout *>(oldLayout)) {
+		struct GridEntry {
+			QLayoutItem *item;
+			int r, c, rs, cs;
+		};
+		QList<GridEntry> entries;
+		while (oldGrid->count() > 0) {
+			int r = 0, c = 0, rs = 1, cs = 1;
+			oldGrid->getItemPosition(0, &r, &c, &rs, &cs);
+			QLayoutItem *it = oldGrid->takeAt(0);
+			if (!it)
+				continue;
+			if (!pinnedButtons) {
+				if (auto *bb = qobject_cast<QDialogButtonBox *>(it->widget())) {
+					pinnedButtons = bb;
+					delete it;
+					continue;
+				}
+			}
+			entries.push_back({it, r, c, rs, cs});
+		}
+		auto *newGrid = new QGridLayout(container);
+		newGrid->setContentsMargins(oldGrid->contentsMargins());
+		newGrid->setHorizontalSpacing(oldGrid->horizontalSpacing());
+		newGrid->setVerticalSpacing(oldGrid->verticalSpacing());
+		for (const auto &e : entries) {
+			if (QWidget *cw = e.item->widget())
+				cw->setParent(container);
+			newGrid->addItem(e.item, e.r, e.c, e.rs, e.cs, e.item->alignment());
+		}
+	} else {
+		auto *oldBox = qobject_cast<QBoxLayout *>(oldLayout);
+		auto *newBox = new QBoxLayout(oldBox ? oldBox->direction() : QBoxLayout::TopToBottom, container);
+		newBox->setContentsMargins(oldLayout->contentsMargins());
+		newBox->setSpacing(oldLayout->spacing());
+		while (oldLayout->count() > 0) {
+			QLayoutItem *it = oldLayout->takeAt(0);
+			if (!it)
+				continue;
+			if (!pinnedButtons) {
+				if (auto *bb = qobject_cast<QDialogButtonBox *>(it->widget())) {
+					pinnedButtons = bb;
+					delete it;
+					continue;
+				}
+			}
+			if (QWidget *cw = it->widget())
+				cw->setParent(container);
+			newBox->addItem(it);
+		}
+	}
+
+	delete oldLayout;
+
+	QScrollArea *scroll = new QScrollArea(dlg);
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setWidget(container);
+
+	QVBoxLayout *root = new QVBoxLayout(dlg);
+	root->setContentsMargins(0, 0, 0, 0);
+	root->setSpacing(0);
+	root->addWidget(scroll, 1);
+	if (pinnedButtons) {
+		pinnedButtons->setParent(dlg);
+		QVBoxLayout *btnWrap = new QVBoxLayout();
+		btnWrap->setContentsMargins(8, 4, 8, 8);
+		btnWrap->addWidget(pinnedButtons);
+		root->addLayout(btnWrap);
+	}
+	dlg->setMinimumSize(0, 0);
+	return true;
+}
+
 static void clampTopLevelToScreen(QWidget *w)
 {
-	const AndroidFitResult r = androidFitTopLevelToScreen(w);
+	AndroidFitResult r = androidFitTopLevelToScreen(w);
 	if (!r.resized)
 		return; /* 尺寸已经合适（或本来就不该压），不产生任何可见动作 */
+
+	if (r.actual != r.target && wrapOversizedDialogInScrollArea(w)) {
+		r = androidFitTopLevelToScreen(w);
+		obsAndroidDisplayLog("CLAMP-SCROLL-WRAPPED %s -> 目标 %dx%d 实际 %dx%d（可用 %dx%d）",
+				     w->metaObject()->className(), r.target.width(), r.target.height(),
+				     r.actual.width(), r.actual.height(), r.avail.width(), r.avail.height());
+		return;
+	}
 
 	/* resize 被挡住，说明这个对话框还带着"桌面尺寸假设"（.ui 里写死的 minimumSize
 	 * 或某个子控件的 minimumHeight），需要在它的构造函数里放宽 —— 见

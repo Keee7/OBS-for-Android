@@ -547,7 +547,24 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	SETUP_DOCK(ui->mixerDock);
 	SETUP_DOCK(ui->transitionsDock);
 	SETUP_DOCK(controlsDock);
+#ifdef __ANDROID__
+	/* Keep statsDock hidden on Android so opening Stats from the Docks menu
+	 * never auto-embeds it into the narrow main-window dock strip. Instead,
+	 * open the movable, resizable standalone OBSBasicStats floating window. */
+	statsDock->setVisible(false);
+	androidStatsMenuAction = ui->menuDocks->addAction(QTStr("Basic.Stats"));
+	androidStatsMenuAction->setCheckable(true);
+	androidStatsMenuAction->setChecked(false);
+	connect(androidStatsMenuAction, &QAction::triggered, this, [this](bool checked) {
+		if (checked) {
+			on_stats_triggered();
+		} else if (!stats.isNull()) {
+			stats->close();
+		}
+	});
+#else
 	SETUP_DOCK(statsDock);
+#endif
 #undef SETUP_DOCK
 
 	// Register shortcuts for Undo/Redo
@@ -790,7 +807,9 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_bool(activeConfiguration, "AdvOut", "UseRescale", false);
 	config_set_default_uint(activeConfiguration, "AdvOut", "TrackIndex", 1);
 	config_set_default_uint(activeConfiguration, "AdvOut", "VodTrackIndex", 2);
+#ifndef __ANDROID__
 	config_set_default_string(activeConfiguration, "AdvOut", "Encoder", "obs_x264");
+#endif
 
 	config_set_default_string(activeConfiguration, "AdvOut", "RecType", "Standard");
 
@@ -976,6 +995,8 @@ void OBSBasic::InitBasicConfigDefaults2()
 		OBSAndroidAvcAvailable(uint32_t(config_get_uint(activeConfiguration, "Video", "OutputCX")),
 				       uint32_t(config_get_uint(activeConfiguration, "Video", "OutputCY")), fpsNum, fpsDen);
 	const char *defaultEncoder = useAndroid ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+	config_set_default_string(activeConfiguration, "AdvOut", "Encoder",
+				  useAndroid ? "android_mediacodec_h264" : "obs_x264");
 #else
 	const char *defaultEncoder = useNV ? SIMPLE_ENCODER_NVENC : SIMPLE_ENCODER_X264;
 #endif

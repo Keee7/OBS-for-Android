@@ -711,11 +711,29 @@ void OBSBasic::on_stats_triggered()
 	if (!stats.isNull()) {
 		stats->show();
 		stats->raise();
+#ifdef __ANDROID__
+		if (androidStatsMenuAction) {
+			QSignalBlocker block(androidStatsMenuAction);
+			androidStatsMenuAction->setChecked(true);
+		}
+#endif
 		return;
 	}
 
 	OBSBasicStats *statsDlg;
 	statsDlg = new OBSBasicStats(nullptr);
+#ifdef __ANDROID__
+	if (androidStatsMenuAction) {
+		QSignalBlocker block(androidStatsMenuAction);
+		androidStatsMenuAction->setChecked(true);
+	}
+	connect(statsDlg, &QObject::destroyed, this, [this]() {
+		if (androidStatsMenuAction) {
+			QSignalBlocker block(androidStatsMenuAction);
+			androidStatsMenuAction->setChecked(false);
+		}
+	});
+#endif
 	statsDlg->show();
 	stats = statsDlg;
 }

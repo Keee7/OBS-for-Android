@@ -107,6 +107,7 @@ void OBSBasic::InitAndroidResponsiveLayout()
 		statsDock->setMinimumSize(0, 0);
 		if (statsDock->isFloating())
 			statsDock->setFloating(false);
+		statsDock->setVisible(false);
 		statsDock->installEventFilter(this);
 	}
 	connect(controlsDock, &QDockWidget::dockLocationChanged, this, [this] {
@@ -297,8 +298,11 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 				if (dock->isFloating())
 					dock->setFloating(false);
 			}
-			if (statsDock && statsDock->isFloating())
-				statsDock->setFloating(false);
+			if (statsDock) {
+				if (statsDock->isFloating())
+					statsDock->setFloating(false);
+				statsDock->setVisible(false);
+			}
 			androidRestoredPhoneDockState = true;
 			on_lockDocks_toggled(ui->lockDocks->isChecked());
 			return;

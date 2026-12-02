@@ -83,4 +83,14 @@ public slots:
 protected:
 	virtual void showEvent(QShowEvent *event) override;
 	virtual void hideEvent(QHideEvent *event) override;
+#ifdef __ANDROID__
+	void mousePressEvent(QMouseEvent *event) override;
+	void mouseMoveEvent(QMouseEvent *event) override;
+	void mouseReleaseEvent(QMouseEvent *event) override;
+
+private:
+	bool androidDragging = false;
+	QPoint androidDragStartGlobal;
+	QPoint androidDragStartPos;
+#endif
 };

@@ -133,8 +133,13 @@ struct SavedProjectorInfo {
 	int monitor;
 	std::string geometry;
 	std::string name;
-	bool alwaysOnTop;
-	bool alwaysOnTopOverridden;
+	bool alwaysOnTop = false;
+	bool alwaysOnTopOverridden = false;
+#ifdef __ANDROID__
+	int androidDisplayId = -1;
+	std::string androidDisplayName;
+	bool restoredFromSaved = false;
+#endif
 };
 
 struct SourceCopyInfo {
@@ -488,6 +493,9 @@ public slots:
 	 */
 private:
 	QPointer<QDockWidget> statsDock;
+#ifdef __ANDROID__
+	QPointer<QAction> androidStatsMenuAction;
+#endif
 	QByteArray startingDockLayout;
 	QStringList extraDockNames;
 	QList<std::shared_ptr<QDockWidget>> extraDocks;
@@ -1050,7 +1058,7 @@ private:
 
 	void updateMultiviewProjectorMenu();
 	void ClearProjectors();
-	OBSProjector *OpenProjector(obs_source_t *source, int monitor, ProjectorType type);
+	OBSProjector *OpenProjector(obs_source_t *source, int monitor, ProjectorType type, int androidDisplayId = -1);
 
 	obs_data_array_t *SaveProjectors();
 	void LoadSavedProjectors(obs_data_array_t *savedProjectors);
@@ -1072,15 +1080,28 @@ public:
 	void DeleteProjector(OBSProjector *projector);
 
 	static QList<QString> GetProjectorMenuMonitorsFormatted();
+#ifdef __ANDROID__
+	static QList<std::pair<QString, int>> GetProjectorMenuMonitorsAndroid();
+	static int ExtractAndroidProjectorDisplayId(QObject *actionSender);
+#endif
 	template<typename Receiver, typename... Args>
 	static void AddProjectorMenuMonitors(QMenu *parent, Receiver *target, void (Receiver::*slot)(Args...))
 	{
+#ifdef __ANDROID__
+		auto projectors = GetProjectorMenuMonitorsAndroid();
+		for (int i = 0; i < projectors.size(); i++) {
+			QAction *action = parent->addAction(projectors[i].first, target, slot);
+			action->setProperty("monitor", i);
+			action->setProperty("androidDisplayId", projectors[i].second);
+		}
+#else
 		auto projectors = GetProjectorMenuMonitorsFormatted();
 		for (int i = 0; i < projectors.size(); i++) {
 			QString str = projectors[i];
 			QAction *action = parent->addAction(str, target, slot);
 			action->setProperty("monitor", i);
 		}
+#endif
 	}
 
 	/* -------------------------------------
