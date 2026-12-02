@@ -1,20 +1,36 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java b/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
-index 32034f8..07a900f 100644
+index 32034f8..9189a08 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
 @@ -4,6 +4,7 @@
  package org.qtproject.qt.android;
  
  import java.util.List;
-+import com.obsproject.studio.ObsImeFocus;
++import java.util.concurrent.atomic.AtomicLong;
  import android.app.Activity;
  import android.content.Context;
  import android.graphics.Rect;
-@@ -51,7 +52,19 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -51,7 +52,35 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
      static native void handleLocationChanged(int id, int x, int y);
      // handle methods
  
 -    private QtEditText m_currentEditText = null;
++    private static final AtomicLong s_focusGeneration = new AtomicLong();
++
++    @UsedFromNativeCode
++    public static void notifyFocusObjectChanged()
++    {
++        s_focusGeneration.incrementAndGet();
++    }
++
++    private static boolean shouldSkipKeyboardShow(boolean visible, boolean focused, boolean sameView,
++                                                  long requestGeneration, long currentGeneration,
++                                                  long lastGeneration, boolean sameOptions)
++    {
++        return visible && focused && sameView && sameOptions
++                && requestGeneration == currentGeneration && requestGeneration == lastGeneration;
++    }
++
 +    private volatile QtEditText m_currentEditText = null;
 +    private QtEditText m_handleOwner;
 +    private final View.OnAttachStateChangeListener m_handleOwnerAttachment =
@@ -31,7 +47,7 @@ index 32034f8..07a900f 100644
      private InputMethodManager m_imm;
  
      // We can't rely on a hardcoded value, because screens have different resolutions.
-@@ -155,13 +168,30 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -155,13 +184,30 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          }
      }
  
@@ -50,10 +66,10 @@ index 32034f8..07a900f 100644
              Window window = activity.getWindow();
              View decorView = window.getDecorView();
 +            WindowInsets insets = decorView.getRootWindowInsets();
-+            if (ObsImeFocus.shouldSkip(insets != null && insets.isVisible(WindowInsets.Type.ime()),
++            if (shouldSkipKeyboardShow(insets != null && insets.isVisible(WindowInsets.Type.ime()),
 +                    m_currentEditText != null && m_currentEditText.hasFocus(),
 +                    m_currentEditText == m_lastShownEditText, focusGeneration,
-+                    ObsImeFocus.generation(), m_lastShownFocusGeneration,
++                    s_focusGeneration.get(), m_lastShownFocusGeneration,
 +                    inputHints == m_lastShownHints && enterKeyType == m_lastShownEnterKeyType))
 +                return;
 +            m_lastShownEditText = m_currentEditText;
@@ -63,15 +79,15 @@ index 32034f8..07a900f 100644
              decorView.setWindowInsetsAnimationCallback(
                  new WindowInsetsAnimation.Callback(
                      WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-@@ -219,6 +249,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -219,6 +265,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          if (m_imm == null)
              return;
  
-+        final long focusGeneration = ObsImeFocus.generation();
++        final long focusGeneration = s_focusGeneration.get();
          QtNative.runAction(() -> {
              if (m_imm == null || m_currentEditText == null)
                  return;
-@@ -230,7 +261,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -230,7 +277,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
              m_currentEditText.setLayoutParams(new QtLayout.LayoutParams(width, height, x, y));
              m_currentEditText.requestFocus();
              m_currentEditText.postDelayed(() -> {
@@ -80,11 +96,11 @@ index 32034f8..07a900f 100644
                  if (m_currentEditText.m_optionsChanged) {
                      m_imm.restartInput(m_currentEditText);
                      m_currentEditText.m_optionsChanged = false;
-@@ -253,12 +284,37 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -253,12 +300,37 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
      public void updateHandles(int mode, int editX, int editY, int editButtons,
                                int x1, int y1, int x2, int y2, boolean rtl)
      {
-+        final long focusGeneration = ObsImeFocus.generation();
++        final long focusGeneration = s_focusGeneration.get();
          QtNative.runAction(() -> {
 -            if (m_currentEditText != null)
 -                m_currentEditText.updateHandles(mode, editX, editY, editButtons, x1, y1, x2, y2, rtl);
@@ -93,7 +109,7 @@ index 32034f8..07a900f 100644
 +                return;
 +            }
 +            QtEditText editText = m_currentEditText;
-+            if (focusGeneration != ObsImeFocus.generation() || editText == null
++            if (focusGeneration != s_focusGeneration.get() || editText == null
 +                    || !editText.isAttachedToWindow())
 +                return;
 +            if (m_handleOwner != editText) {
@@ -120,7 +136,7 @@ index 32034f8..07a900f 100644
      @Override
      public QtInputConnection.QtInputConnectionListener getInputConnectionListener()
      {
-@@ -416,6 +472,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -416,6 +488,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          setKeyboardTransitionInProgress(visibility);
  
          if (!visibility) {
@@ -128,7 +144,7 @@ index 32034f8..07a900f 100644
              // Hiding the keyboard clears the immersive mode, so we need to set it again.
              m_keyboardVisibilityListener.onKeyboardVisibilityChange();
              if (m_currentEditText != null)
-@@ -426,7 +483,17 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -426,7 +499,17 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
      void setFocusedView(QtEditText currentEditText)
      {
          setKeyboardTransitionInProgress(false);

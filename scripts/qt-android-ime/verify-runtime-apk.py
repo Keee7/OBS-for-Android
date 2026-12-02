@@ -15,7 +15,7 @@ with ZipFile(args.apk) as apk:
     if b'QAndroidRhiBackingStore: Failed to build graphics pipeline' not in platform:
         parser.exit(1, 'FAIL: Qt platform plugin is missing the partial backingstore patch\n')
 for marker in (b'm_lastShownFocusGeneration', b'dismissEditingHandles', b'reportReadySize', b'hideLandscapeStatusBar',
-               b'Lcom/obsproject/studio/ObsImeFocus;'):
+               b'notifyFocusObjectChanged'):
     if not any(marker in blob for blob in dex):
         parser.exit(1, 'FAIL: Android Qt runtime patch missing: ' + marker.decode() + '\n')
 print('PASS: packaged Qt Android accessibility, backingstore, IME, root layout, and status bar fixes.')
