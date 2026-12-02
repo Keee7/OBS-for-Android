@@ -23,6 +23,7 @@
 #include <QStandardItem>
 #include <QFileDialog>
 #include <QColorDialog>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QMenu>
 #include <QMessageBox>
@@ -125,6 +126,10 @@ void OBSPropertiesView::ReloadProperties()
 
 void OBSPropertiesView::RefreshProperties()
 {
+	if (auto dialog = findChild<QDialog *>()) {
+		dialog->reject();
+	}
+
 	OBSImeDiagnostics::refresh("rebuild", this);
 	int h, v, hend, vend;
 	GetScrollPos(h, v, hend, vend);
