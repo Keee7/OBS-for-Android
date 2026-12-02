@@ -287,6 +287,19 @@ def main():
                                     break
                             if not matched:
                                 errors.append(path + ' differs from authoritative compiler output (including fresh strip)')
+                if path.startswith('assets/obs-plugins/'):
+                    temp_plug = Path(tmp) / f'plug-{short}'
+                    temp_plug.write_bytes(payload)
+                    dyn_out = run_tool([readelf, '-d', temp_plug])
+                    needed = re.findall(r'\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]', dyn_out)
+                    ndk_system = {
+                        'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libz.so', 'libandroid.so',
+                        'libEGL.so', 'libGLESv2.so', 'libGLESv3.so', 'libmediandk.so', 'libcamera2ndk.so',
+                        'libaaudio.so', 'libOpenSLES.so', 'libjnigraphics.so', 'libnativewindow.so',
+                    }
+                    for dep in needed:
+                        if dep not in ndk_system and f'lib/arm64-v8a/{dep}' not in names:
+                            errors.append(f'{path} requires {dep}, which is missing from lib/arm64-v8a/')
                 if short not in REQUIRED:
                     continue
                 temp = Path(tmp) / short

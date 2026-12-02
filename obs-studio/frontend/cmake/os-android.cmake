@@ -188,6 +188,23 @@ foreach(_hx_target OBS::obs_ndi_avutil59 OBS::obs_ndi_avcodec61)
   endif()
 endforeach()
 
+# Scripting runtime libraries are loaded indirectly: frontend-tools.so links
+# libobs-scripting.so (DT_NEEDED) and libobs-scripting.so dlopens libobslua.so.
+# Because libobs_arm64-v8a.so does not link them directly, androiddeployqt only
+# packages them into lib/<abi>/ when listed in QT_ANDROID_EXTRA_LIBS.
+if(TARGET OBS::scripting)
+  add_dependencies(obs-studio OBS::scripting)
+  get_target_property(_scripting_dir OBS::scripting BINARY_DIR)
+  list(APPEND _extra_libs "${_scripting_dir}/libobs-scripting.so")
+  message(STATUS "obs-scripting: bundling ${_scripting_dir}/libobs-scripting.so")
+endif()
+if(TARGET OBS::lua)
+  add_dependencies(obs-studio OBS::lua)
+  get_target_property(_obslua_dir OBS::lua BINARY_DIR)
+  list(APPEND _extra_libs "${_obslua_dir}/libobslua.so")
+  message(STATUS "obs-scripting: bundling ${_obslua_dir}/libobslua.so")
+endif()
+
 # Optional verification-build hook: bundle official arm64-v8a libndi.so when
 # -DOBS_ANDROID_NDI_SDK_DIR=<path> is explicitly passed. Default CI leaves it unset.
 if(DEFINED OBS_ANDROID_NDI_SDK_DIR AND NOT OBS_ANDROID_NDI_SDK_DIR STREQUAL "")
