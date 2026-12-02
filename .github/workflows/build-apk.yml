@@ -141,7 +141,7 @@ jobs:
           # 命中 obsdeps-v3 时无需构建第三方依赖，只装 OBS 主构建与 Qt 打包所需的最小工具集；
           # 并先检查 dpkg 状态，若全部已存在则跳过 apt-get update。
           host_packages=(
-            ninja-build ccache
+            ninja-build ccache swig
             libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
           )
           if [ "${DEPS_CACHE_HIT:-}" != "true" ]; then

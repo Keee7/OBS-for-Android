@@ -247,6 +247,8 @@ if ($ccache) {
     New-Item -ItemType Directory -Force -Path $env:CCACHE_DIR | Out-Null
 }
 
+$wsSource = if ($env:OBS_ANDROID_WEBSOCKET_SOURCE) { $env:OBS_ANDROID_WEBSOCKET_SOURCE } else { Join-Path $tools 'sources/obs-websocket' }
+$wsDepsDir = if ($env:OBS_ANDROID_WEBSOCKET_DEPS_DIR) { $env:OBS_ANDROID_WEBSOCKET_DEPS_DIR } else { Join-Path $tools 'sources/obs-websocket-deps' }
 $cacheFile = Join-Path $build 'CMakeCache.txt'
 $expectedCcache = if ($ccache) { Normalize-CachePath $ccache } else { '' }
 $needConfigure = $Action -in @('configure','all') -or !(Test-Path -LiteralPath $cacheFile)
@@ -255,6 +257,8 @@ if (!$needConfigure) {
     $expectedCache = @{
         'OBS_ANDROID_PACKAGE_NAME' = $packageId
         'OBS_ANDROID_COMPILE_SDK_VERSION' = "$CompileSdkVersion"
+        'OBS_ANDROID_WEBSOCKET_SOURCE' = Normalize-CachePath $wsSource
+        'OBS_ANDROID_WEBSOCKET_DEPS_DIR' = Normalize-CachePath $wsDepsDir
         'CMAKE_PREFIX_PATH' = "$(Normalize-CachePath $prefix);$(Normalize-CachePath $qt)"
         'CMAKE_TOOLCHAIN_FILE' = Normalize-CachePath "$ndk/build/cmake/android.toolchain.cmake"
         'ANDROID_SDK_ROOT' = Normalize-CachePath $sdk
@@ -278,9 +282,11 @@ if ($needConfigure) {
         '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-29', '-DANDROID_STL=c++_shared',
         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DCMAKE_PREFIX_PATH=$prefix;$qt", "-DQT_HOST_PATH=$hostQt",
         '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DENABLE_PLUGINS=ON', '-DENABLE_FRONTEND=ON',
-        '-DENABLE_SCRIPTING=OFF', '-DENABLE_HEVC=ON', "-DANDROID_SDK_ROOT=$sdk", "-DCMAKE_INSTALL_PREFIX=$build/install")
+        '-DENABLE_SCRIPTING=ON', '-DENABLE_SCRIPTING_LUA=ON', '-DENABLE_SCRIPTING_PYTHON=OFF',
+        '-DENABLE_LIBFDK=ON', '-DENABLE_HEVC=ON', "-DANDROID_SDK_ROOT=$sdk", "-DCMAKE_INSTALL_PREFIX=$build/install")
     $argsConfigure += "-DOBS_ANDROID_COMPILE_SDK_VERSION=$CompileSdkVersion"
     $argsConfigure += "-DOBS_ANDROID_PACKAGE_NAME=$packageId", "-DOBS_ANDROID_PACKAGE_SOURCE_DIR=$($packageSource.Replace('\','/'))"
+    $argsConfigure += '-DENABLE_WEBSOCKET=ON', "-DOBS_ANDROID_WEBSOCKET_SOURCE=$($wsSource.Replace('\','/'))", "-DOBS_ANDROID_WEBSOCKET_DEPS_DIR=$($wsDepsDir.Replace('\','/'))"
     if ($ccache) {
         $ccachePath = $ccache.Replace('\', '/')
         $argsConfigure += "-DCMAKE_C_COMPILER_LAUNCHER=$ccachePath", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccachePath"

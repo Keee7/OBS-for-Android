@@ -28,6 +28,23 @@
 
 #define curl_obs_set_revoke_setting(handle) curl_easy_setopt(handle, CURLOPT_SSL_OPTIONS, CURL_OBS_REVOKE_SETTING)
 
+#elif defined(__ANDROID__)
+
+#include <unistd.h>
+
+static inline void curl_obs_set_android_ca_path(CURL *handle)
+{
+	if (!handle)
+		return;
+	if (access("/apex/com.android.conscrypt/cacerts", R_OK | X_OK) == 0) {
+		curl_easy_setopt(handle, CURLOPT_CAPATH, "/apex/com.android.conscrypt/cacerts");
+	} else if (access("/system/etc/security/cacerts", R_OK | X_OK) == 0) {
+		curl_easy_setopt(handle, CURLOPT_CAPATH, "/system/etc/security/cacerts");
+	}
+}
+
+#define curl_obs_set_revoke_setting(handle) curl_obs_set_android_ca_path(handle)
+
 #else
 
 #define curl_obs_set_revoke_setting(handle)

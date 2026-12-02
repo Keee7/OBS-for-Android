@@ -9,7 +9,8 @@ from zipfile import ZipFile
 ASSETS = 'assets/obs-plugins/'
 NAME = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*[.]so')
 REQUIRED = {'android-browser.so', 'android-mediacodec.so', 'android-capture.so',
-            'obs-ffmpeg.so', 'obs-outputs.so', 'obs-x264.so'}
+            'frontend-tools.so', 'obs-ffmpeg.so', 'obs-libfdk.so', 'obs-outputs.so',
+            'obs-websocket.so', 'obs-x264.so'}
 
 
 def describe(name, stream):

@@ -149,6 +149,8 @@ check_cmake() {
         exit 1
     fi
     echo "CMake     : $sys_ver ($(command -v cmake))"
+    command -v swig >/dev/null 2>&1 || { echo "FATAL: 找不到 swig（ENABLE_SCRIPTING_LUA=ON 需要宿主 swig）" >&2; exit 1; }
+    echo "SWIG      : $(swig -version 2>/dev/null | awk '/SWIG Version/{print $3; exit}') ($(command -v swig))"
 }
 
 check_ndk() {
@@ -250,7 +252,11 @@ verify_deps_complete() {
     [ -f "$PREFIX/lib/cmake/OpenSSL/OpenSSLConfig.cmake" ] &&
     [ -f "$PREFIX/lib/libusb-1.0.a" ] &&
     [ -f "$PREFIX/lib/libturbojpeg.a" ] &&
-    [ -f "$PREFIX/share/cmake/nlohmann_json/nlohmann_jsonConfig.cmake" ]
+    [ -f "$PREFIX/share/cmake/nlohmann_json/nlohmann_jsonConfig.cmake" ] &&
+    ( [ -f "$PREFIX/lib/libluajit-5.1.a" ] || [ -f "$PREFIX/lib/libluajit.a" ] ) &&
+    [ -f "$PREFIX/include/luajit-2.1/luajit.h" ] &&
+    [ -f "$PREFIX/lib/libfdk-aac.a" ] &&
+    [ -f "$PREFIX/include/fdk-aac/aacenc_lib.h" ]
 }
 
 build_deps() {
@@ -276,6 +282,42 @@ fetch_libdatachannel() {
         return 1
     fi
     git -C "$LIBDATACHANNEL_SOURCE" submodule update --init --recursive --depth 1
+}
+
+OBS_WEBSOCKET_COMMIT="bbd1ef0af54598f3f9f105b2d1a79986afcfa910"
+OBS_WEBSOCKET_SOURCE="${OBS_ANDROID_WEBSOCKET_SOURCE:-$DL_ROOT/obs-websocket}"
+OBS_WEBSOCKET_DEPS_DIR="${OBS_ANDROID_WEBSOCKET_DEPS_DIR:-$DL_ROOT/obs-websocket-deps}"
+
+fetch_obs_websocket() {
+    mkdir -p "$DL_ROOT" "$OBS_WEBSOCKET_DEPS_DIR"
+    if [ ! -f "$OBS_WEBSOCKET_SOURCE/CMakeLists.txt" ]; then
+        git clone --depth 1 https://github.com/obsproject/obs-websocket.git "$OBS_WEBSOCKET_SOURCE"
+        if [ "$(git -C "$OBS_WEBSOCKET_SOURCE" rev-parse HEAD)" != "$OBS_WEBSOCKET_COMMIT" ]; then
+            git -C "$OBS_WEBSOCKET_SOURCE" fetch --depth 1 origin "$OBS_WEBSOCKET_COMMIT"
+            git -C "$OBS_WEBSOCKET_SOURCE" checkout --detach "$OBS_WEBSOCKET_COMMIT"
+        fi
+    fi
+    if [ ! -f "$OBS_WEBSOCKET_DEPS_DIR/json/single_include/nlohmann/json.hpp" ]; then
+        git clone --depth 1 --branch v3.11.3 https://github.com/nlohmann/json.git "$OBS_WEBSOCKET_DEPS_DIR/json"
+    fi
+    if [ ! -f "$OBS_WEBSOCKET_DEPS_DIR/asio/asio/include/asio.hpp" ]; then
+        git clone --depth 1 --branch asio-1-30-2 https://github.com/chriskohlhoff/asio.git "$OBS_WEBSOCKET_DEPS_DIR/asio"
+    fi
+    if [ ! -f "$OBS_WEBSOCKET_DEPS_DIR/websocketpp/websocketpp/server.hpp" ]; then
+        git clone --depth 1 --branch 0.8.2 https://github.com/zaphoyd/websocketpp.git "$OBS_WEBSOCKET_DEPS_DIR/websocketpp"
+    fi
+    if [ ! -f "$OBS_WEBSOCKET_DEPS_DIR/qrcodegencpp/cpp/qrcodegen.cpp" ]; then
+        git clone --depth 1 --branch v1.8.0 https://github.com/nayuki/QR-Code-generator.git "$OBS_WEBSOCKET_DEPS_DIR/qrcodegencpp"
+    fi
+    local ws_patch="$ROOT/scripts/android-native-deps/obs-websocket-android-connectinfo.patch"
+    if [ -f "$ws_patch" ]; then
+        if git -C "$OBS_WEBSOCKET_SOURCE" apply --reverse --check "$ws_patch" >/dev/null 2>&1; then
+            echo "obs-websocket Android ConnectInfo patch already applied"
+        else
+            git -C "$OBS_WEBSOCKET_SOURCE" apply "$ws_patch"
+            echo "Applied obs-websocket Android ConnectInfo patch"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------- OBS
@@ -305,10 +347,16 @@ configure_obs() {
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DENABLE_CORE_MODULES=ON \
         -DENABLE_FRONTEND=ON \
-        -DENABLE_SCRIPTING=OFF \
+        -DENABLE_SCRIPTING=ON \
+        -DENABLE_SCRIPTING_LUA=ON \
+        -DENABLE_SCRIPTING_PYTHON=OFF \
+        -DENABLE_LIBFDK=ON \
         -DENABLE_HEVC=ON \
         -DENABLE_WEBRTC=ON \
+        -DENABLE_WEBSOCKET=ON \
         -DOBS_ANDROID_LIBDATACHANNEL_SOURCE="$LIBDATACHANNEL_SOURCE" \
+        -DOBS_ANDROID_WEBSOCKET_SOURCE="$OBS_WEBSOCKET_SOURCE" \
+        -DOBS_ANDROID_WEBSOCKET_DEPS_DIR="$OBS_WEBSOCKET_DEPS_DIR" \
         -DOpenSSL_DIR="$PREFIX/lib/cmake/OpenSSL" \
         -DANDROID_SDK_ROOT="$SDK" \
         -DOBS_ANDROID_COMPILE_SDK_VERSION="${PLATFORM#android-}" \
@@ -416,6 +464,7 @@ check_gradle
 
 build_deps
 fetch_libdatachannel
+fetch_obs_websocket
 
 configure_obs
 [ "$STEP" = "configure" ] && { log "只配置，完成"; exit 0; }

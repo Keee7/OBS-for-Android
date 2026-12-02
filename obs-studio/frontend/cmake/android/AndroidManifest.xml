@@ -49,6 +49,7 @@
   因为 requestStartup 把缺的都并成一次 requestPermissions。
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.obsproject.studio"
     android:installLocation="auto"
     android:versionCode="38"
@@ -74,6 +75,9 @@
          栈停在 MediaProjectionManager.getMediaProjection() —— 门在取令牌这一步，不在建 VirtualDisplay。
          原文与处置抄在 ObsProjectionHost.takeToken 上方。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"  />
+    <!-- Optional: enables automatic toggling of system "Show taps" (show_touches) during screen capture
+         when granted via ADB or Shizuku (pm grant com.obsproject.studio android.permission.WRITE_SECURE_SETTINGS). -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.WAKE_LOCK"  />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"  />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -101,6 +105,7 @@
     <application
         android:name="org.qtproject.qt.android.bindings.QtApplication"
         android:hardwareAccelerated="true"
+        android:usesCleartextTraffic="true"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"

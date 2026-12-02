@@ -331,3 +331,44 @@ build_mbedtls() {
     -DGEN_FILES=OFF \
     -DMBEDTLS_FATAL_WARNINGS=OFF
 }
+
+build_luajit() {
+  local s; s=$(src_dir luajit)
+  local host_cc="gcc"
+  case "$ABI" in
+    armeabi-v7a) host_cc="gcc -m32" ;;
+  esac
+  (
+    cd "$s"
+    make -C src clean >/dev/null 2>&1 || true
+    make -C src -j"$JOBS" \
+      HOST_CC="$host_cc" \
+      CROSS="" \
+      STATIC_CC="$CC -fPIC" \
+      DYNAMIC_CC="$CC -fPIC" \
+      TARGET_LD="$CC" \
+      TARGET_AR="$AR rcus" \
+      TARGET_STRIP="$STRIP" \
+      TARGET_SYS=Linux \
+      BUILDMODE=static \
+      amalg &&
+    make install \
+      PREFIX="$PREFIX" \
+      HOST_CC="$host_cc" \
+      CROSS="" \
+      STATIC_CC="$CC -fPIC" \
+      DYNAMIC_CC="$CC -fPIC" \
+      TARGET_LD="$CC" \
+      TARGET_AR="$AR rcus" \
+      TARGET_STRIP="$STRIP" \
+      TARGET_SYS=Linux \
+      BUILDMODE=static
+  )
+}
+
+build_fdk_aac() {
+  # -U__ANDROID__ 避免 fdk-aac 误引入 AOSP 内部头文件 log/log.h
+  _run_cmake "$(src_dir fdk-aac)" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_CXX_FLAGS="-U__ANDROID__"
+}

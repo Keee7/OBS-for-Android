@@ -35,6 +35,7 @@ struct update_info {
 
 	pthread_t thread;
 	bool thread_created;
+	bool files_failed;
 	char *log_prefix;
 };
 
@@ -102,10 +103,39 @@ static size_t http_header(char *buffer, size_t size, size_t nitems, void *info_p
 	return nitems * size;
 }
 
+static void redact_url_for_log(const char *url, char *buf, size_t cap)
+{
+	if (!buf || cap == 0)
+		return;
+	if (!url || !*url) {
+		buf[0] = '\0';
+		return;
+	}
+	const char *p = strstr(url, "://");
+	const char *end = NULL;
+	if (p) {
+		p += 3;
+		end = p;
+		while (*end && *end != '/' && *end != '?' && *end != '#')
+			end++;
+	} else {
+		end = url;
+		while (*end && *end != '/' && *end != '?' && *end != '#')
+			end++;
+	}
+	size_t n = (size_t)(end - url);
+	if (n >= cap)
+		n = cap - 1;
+	memcpy(buf, url, n);
+	buf[n] = '\0';
+}
+
 static bool do_http_request(struct update_info *info, const char *url, long *response_code)
 {
 	CURLcode code;
 	uint8_t null_terminator = 0;
+	char safe_url[256];
+	redact_url_for_log(url, safe_url, sizeof(safe_url));
 
 	da_resize(info->file_data, 0);
 	curl_easy_setopt(info->curl, CURLOPT_URL, url);
@@ -116,6 +146,20 @@ static bool do_http_request(struct update_info *info, const char *url, long *res
 	curl_easy_setopt(info->curl, CURLOPT_FAILONERROR, 1L);
 	curl_easy_setopt(info->curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(info->curl, CURLOPT_ACCEPT_ENCODING, "");
+#ifdef __ANDROID__
+	curl_easy_setopt(info->curl, CURLOPT_CONNECTTIMEOUT, 10L);
+	curl_easy_setopt(info->curl, CURLOPT_TIMEOUT, 15L);
+	curl_easy_setopt(info->curl, CURLOPT_FOLLOWLOCATION, 1L);
+	if (url && strncmp(url, "https://", 8) == 0) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+		curl_easy_setopt(info->curl, CURLOPT_PROTOCOLS_STR, "https");
+		curl_easy_setopt(info->curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+		curl_easy_setopt(info->curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+		curl_easy_setopt(info->curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+	}
+#endif
 	curl_obs_set_revoke_setting(info->curl);
 
 	if (!info->remote_url) {
@@ -126,7 +170,7 @@ static bool do_http_request(struct update_info *info, const char *url, long *res
 
 	code = curl_easy_perform(info->curl);
 	if (code != CURLE_OK) {
-		warn("Remote update of URL \"%s\" failed: %s", url, info->error);
+		warn("Remote update of \"%s\" failed: %s", safe_url, info->error);
 		return false;
 	}
 
@@ -134,7 +178,7 @@ static bool do_http_request(struct update_info *info, const char *url, long *res
 		return false;
 
 	if (*response_code >= 400) {
-		warn("Remote update of URL \"%s\" failed: HTTP/%ld", url, *response_code);
+		warn("Remote update of \"%s\" failed: HTTP/%ld", safe_url, *response_code);
 		return false;
 	}
 
@@ -308,25 +352,29 @@ static inline bool do_relative_http_request(struct update_info *info, const char
 	return success && response_code == 200;
 }
 
-static inline void write_file_data(struct update_info *info, const char *base_path, const char *file)
+static inline bool write_file_data(struct update_info *info, const char *base_path, const char *file)
 {
 	char *full_path = get_path(base_path, file);
-	os_quick_write_utf8_file(full_path, (char *)info->file_data.array, info->file_data.num - 1, false);
+	bool ok = full_path &&
+		  os_quick_write_utf8_file(full_path, (char *)info->file_data.array, info->file_data.num - 1, false);
 	bfree(full_path);
+	return ok;
 }
 
-static inline void replace_file(const char *src_base_path, const char *dst_base_path, const char *file)
+static inline bool replace_file(const char *src_base_path, const char *dst_base_path, const char *file)
 {
 	char *src_path = get_path(src_base_path, file);
 	char *dst_path = get_path(dst_base_path, file);
+	bool ok = false;
 
 	if (src_path && dst_path) {
 		os_unlink(dst_path);
-		os_rename(src_path, dst_path);
+		ok = (os_rename(src_path, dst_path) == 0);
 	}
 
 	bfree(dst_path);
 	bfree(src_path);
+	return ok;
 }
 
 static bool update_remote_files(void *param, obs_data_t *remote_file)
@@ -340,8 +388,10 @@ static bool update_remote_files(void *param, obs_data_t *remote_file)
 	if (!data.newer && data.found)
 		return true;
 
-	if (!do_relative_http_request(info, info->remote_url, data.name))
-		return true;
+	if (!do_relative_http_request(info, info->remote_url, data.name)) {
+		info->files_failed = true;
+		return false;
+	}
 
 	if (info->callback) {
 		struct file_download_data download_data;
@@ -357,12 +407,16 @@ static bool update_remote_files(void *param, obs_data_t *remote_file)
 
 		if (!confirm) {
 			info("Update file '%s' (version %d) rejected", data.name, data.version);
-			return true;
+			info->files_failed = true;
+			return false;
 		}
 	}
 
-	write_file_data(info, info->temp, data.name);
-	replace_file(info->temp, info->cache, data.name);
+	if (!write_file_data(info, info->temp, data.name) || !replace_file(info->temp, info->cache, data.name)) {
+		warn("Failed to write update file '%s' (version %d)", data.name, data.version);
+		info->files_failed = true;
+		return false;
+	}
 
 	info("Successfully updated file '%s' (version %d)", data.name, data.version);
 	return true;
@@ -403,8 +457,6 @@ static void update_remote_version(struct update_info *info, int cur_version)
 		return;
 	}
 
-	update_save_metadata(info);
-
 	info->remote_package = obs_data_create_from_json((char *)info->file_data.array);
 	if (!info->remote_package) {
 		warn("Failed to initialize remote package json");
@@ -412,10 +464,15 @@ static void update_remote_version(struct update_info *info, int cur_version)
 	}
 
 	remote_version = (int)obs_data_get_int(info->remote_package, "version");
-	if (remote_version <= cur_version)
+	if (remote_version <= cur_version) {
+		update_save_metadata(info);
 		return;
+	}
 
-	write_file_data(info, info->temp, "package.json");
+	if (!write_file_data(info, info->temp, "package.json")) {
+		warn("Failed to stage remote package.json");
+		return;
+	}
 
 	info->remote_url = obs_data_get_string(info->remote_package, "url");
 	if (!info->remote_url) {
@@ -424,9 +481,23 @@ static void update_remote_version(struct update_info *info, int cur_version)
 	}
 
 	/* download new files */
+	info->files_failed = false;
 	enum_files(info->remote_package, update_remote_files, info);
+	if (info->files_failed) {
+		char *temp_pkg = get_path(info->temp, "package.json");
+		if (temp_pkg) {
+			os_unlink(temp_pkg);
+			bfree(temp_pkg);
+		}
+		warn("Aborted package update (version %d) due to file download or validation failure", remote_version);
+		return;
+	}
 
-	replace_file(info->temp, info->cache, "package.json");
+	if (!replace_file(info->temp, info->cache, "package.json")) {
+		warn("Failed to commit remote package.json (version %d)", remote_version);
+		return;
+	}
+	update_save_metadata(info);
 
 	info("Successfully updated package (version %d)", remote_version);
 	return;

@@ -3,8 +3,7 @@
 # 网络：fetch.sh 默认使用 curl 的网络配置；需要额外代理时设置 OBS_PROXY。
 #
 # zlib 不在此列：直接使用 NDK sysroot 自带的 libz.a / zlib.h。
-# fdk-aac 已移除：其授权与 GPLv2+ 不兼容，且 obs-libfdk 默认 ENABLE_LIBFDK=OFF
-# （plugins/obs-libfdk/CMakeLists.txt 会 target_disable），不随包分发。
+# luajit / fdk-aac：供 frontend-tools Lua 脚本与 obs-libfdk 音频编码器使用。
 
 # 依赖分组（按移植阶段）：
 #   core    -> 阶段1 libobs 必需
@@ -35,6 +34,8 @@ dep_version() {
     mbedtls)  echo 3.6.4 ;;
     openssl)  echo 3.5.9 ;;
     curl)     echo 8.15.0 ;;
+    luajit)   echo b82d612fe6d4d9901e63cb9fb9d7ddd201b03180 ;;
+    fdk-aac)  echo 2.0.3 ;;
     *)        echo "" ;;
   esac
 }
@@ -63,6 +64,8 @@ dep_url() {
     mbedtls)  echo "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${v}/mbedtls-${v}.tar.bz2" ;;
     openssl)  echo "https://github.com/openssl/openssl/releases/download/openssl-${v}/openssl-${v}.tar.gz" ;;
     curl)     echo "https://github.com/curl/curl/archive/refs/tags/curl-$(echo "$v" | tr '.' '_').tar.gz" ;;
+    luajit)   echo "https://github.com/LuaJIT/LuaJIT/archive/${v}.tar.gz" ;;
+    fdk-aac)  echo "https://github.com/mstorsjo/fdk-aac/archive/refs/tags/v${v}.tar.gz" ;;
     *)        echo "" ;;
   esac
 }
@@ -73,7 +76,7 @@ dep_batch() {
     simde|uthash|nlohmann-json|jansson|x264|x265|aom|mbedtls|srt|cjson|librist|libxml2|ffmpeg) echo core ;;
     libusb|libjpeg-turbo)            echo usb ;;
     speexdsp|rnnoise|freetype)       echo filters ;;
-    curl|openssl)                   echo output ;;
+    curl|openssl|luajit|fdk-aac)     echo output ;;
     *)                               echo unknown ;;
   esac
 }
@@ -84,7 +87,7 @@ batch_deps() {
     core)    echo "simde uthash nlohmann-json jansson x264 x265 aom mbedtls srt cjson librist libxml2 ffmpeg" ;;
     usb)     echo "libusb libjpeg-turbo" ;;
     filters) echo "speexdsp rnnoise freetype" ;;
-    output)  echo "curl openssl" ;;
+    output)  echo "curl openssl luajit fdk-aac" ;;
     *)       echo "" ;;
   esac
 }

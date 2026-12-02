@@ -93,29 +93,12 @@ if(OS_ANDROID)
   add_subdirectory(obs-transitions)
   add_subdirectory(obs-filters)
   add_subdirectory(text-freetype2)
+  add_subdirectory(frontend-tools)
   #   rtmp-services    —— 阶段 4 P-2：注册 rtmp_common / rtmp_custom 两个服务源类型。
-  #                       设置对话框的"流"页要 obs_get_source_by_id("rtmp_common") 才建得起来，
-  #                       没有它 OBSBasic::GetService() 返回 NULL（P-3 的闪退地雷就埋在那）。
-  #                       CMake 侧三处裁剪：①OS_ANDROID 强制 ENABLE_SERVICE_UPDATES=OFF；
-  #                       ②不 add_subdirectory(shared/file-updater)（那是个 INTERFACE 目标，
-  #                       要把 file-updater.c 整份编进消费者并链 CURL::libcurl —— 不编它（联网更新器
-  #                       本体），curl 本体 deps-android 里有、缺的只是随包 CA 信任链）；③改用 plugins/rtmp-services/file-updater-android-stub.c
-  #                       顶住 update_info_create/create_single/destroy —— 其中 destroy 在
-  #                       service-specific/{service-ingest,dacast}.c 与 obs_module_unload() 里是
-  #                       无条件引用的（不受 ENABLE_SERVICE_UPDATES 门禁），"不链更新器"会直接
-  #                       变成链接错误，替身一律返回 NULL 表示"没有本地列表可读"。
-  #                       第二个坑：跳过一个 INTERFACE 目标会连带丢掉它的**传递依赖** —— libcurl 原本
-  #                       正是经手 file-updater 的 INTERFACE_LINK_LIBRARIES 流进 rtmp-services 的，
-  #                       而 service-specific/{nimotv,showroom}.c 里的 curl_easy_* 是无条件编译的，
-  #                       实测报 8 个 `undefined symbol: curl_easy_*` ⇒ Android 档自己
-  #                       find_package(CURL REQUIRED) 补链 CURL::libcurl（deps-android 里有现成的
-  #                       libcurl.a / mbedtls 后端；curl_obs_set_revoke_setting 不在此列，它是宏）。
-  #                       实测纠正：services.json **是**随包的（data/services.json，127,825 字节，
-  #                       format_version=5，83 个服务；设备上 32-PKG 列出 package.json + services.json），
-  #                       所以服务下拉有内容 —— 连带让 rtmp_common_url() 里 Twitch/IVS "auto" 和 Dacast
-  #                       那三支可达，撞上替身造成的空等。插件源码里另有三处 __ANDROID__ 裁剪
-  #                       （load_*_data 挪出 ENABLE_SERVICE_UPDATES 门禁、service_ingests_refresh 与
-  #                       dacast_ingests_load_data 跳过 busy-wait），已进 P-3 回退清单。
+  #                       现已在 Android 上开启 ENABLE_SERVICE_UPDATES=ON 并直接链接
+  #                       OBS::file-updater（libcurl/mbedTLS + curl-helper.h 自动挂载 Android 系统
+  #                       CA 信任目录 /apex/com.android.conscrypt/cacerts 或 /system/etc/security/cacerts），
+  #                       同时保留随包 data/services.json 作为离线与首次启动兜底。
   add_subdirectory(rtmp-services)
   #   obs-outputs      —— 阶段 4 P-5：核心输出集。`obs_module_load()` 注册 5 个输出
   #                       rtmp_output / null_output / flv_output / mp4_output / mov_output
@@ -140,12 +123,10 @@ if(OS_ANDROID)
   #                       （OBSBasicSettings.cpp:5004）导致"确定"永远弹 CodecMissingOnExit（P-4 实测）
   #                       也是同一件事。顺带带来 ffmpeg_source（媒体文件源）与
   #                       ffmpeg_output/ffmpeg_muxer/ffmpeg_mpegts_muxer/ffmpeg_hls_muxer/replay_buffer。
-  #                       CMake 侧三处裁剪（见 plugins/obs-ffmpeg/CMakeLists.txt）：
-  #                       ①OS_ANDROID 强制 ENABLE_NEW_MPEGTS_OUTPUT=OFF —— 它的
-  #                          cmake/dependencies.cmake 无条件 find_package(Librist/Libsrt REQUIRED)
-  #                          而 deps-android 没有；关掉后 obs-ffmpeg-mpegts.c 不编，
-  #                          ffmpeg_mpegts_muxer 改由 obs-ffmpeg-mux.c:884 的
-  #                          #ifndef NEW_MPEGTS_OUTPUT 那份提供（同一个 id 的另一条实现）。
+  #                       CMake 侧说明（见 plugins/obs-ffmpeg/CMakeLists.txt）：
+  #                       ①OS_ANDROID 已开启 ENABLE_NEW_MPEGTS_OUTPUT=ON，由 android-deps-main
+  #                          里的 libsrt.a / librist.a 提供原生 SRT / RIST 进程内推流，并附带
+  #                          android-srt-lifecycle.c 管理 Android 侧 SRT 生命周期。
   #                       ②不 add_subdirectory(ffmpeg-mux)（决策 8：Android 上 fork+exec 起不了
   #                          伴生可执行文件）。没有任何 target 链 OBS::ffmpeg-mux，所以跳过这个
   #                          INTERFACE 目标不会重演 rtmp-services 丢传递依赖的坑。
@@ -159,11 +140,63 @@ if(OS_ANDROID)
   #                       （P-5 已闭环），设置里那 7 个只有 ffmpeg muxer 才支持的封装格式
   #                       （mkv/flv/mov/mpegts/hls…）在 Android 上仍不可选 —— 归 P-6 前端清单。
   add_subdirectory(obs-ffmpeg)
+  add_subdirectory(obs-libfdk)
 
   set(OBS_ANDROID_LIBDATACHANNEL_SOURCE "$ENV{OBS_ANDROID_LIBDATACHANNEL_SOURCE}" CACHE PATH
     "Android WHIP dependency: libdatachannel checkout with its submodules")
   if(OBS_ANDROID_LIBDATACHANNEL_SOURCE)
     add_subdirectory(obs-webrtc)
+  endif()
+
+  option(ENABLE_WEBSOCKET "Enable building OBS with websocket plugin" ON)
+  set(OBS_ANDROID_WEBSOCKET_SOURCE "$ENV{OBS_ANDROID_WEBSOCKET_SOURCE}" CACHE PATH
+    "Android obs-websocket plugin source checkout")
+  set(OBS_ANDROID_WEBSOCKET_DEPS_DIR "$ENV{OBS_ANDROID_WEBSOCKET_DEPS_DIR}" CACHE PATH
+    "Android obs-websocket dependencies root (json, asio, websocketpp, qrcodegencpp)")
+  if(NOT OBS_ANDROID_WEBSOCKET_SOURCE AND NOT "$ENV{OBS_ANDROID_WEBSOCKET_SOURCE}" STREQUAL "")
+    set(OBS_ANDROID_WEBSOCKET_SOURCE "$ENV{OBS_ANDROID_WEBSOCKET_SOURCE}" CACHE PATH
+      "Android obs-websocket plugin source checkout" FORCE)
+  endif()
+  if(NOT OBS_ANDROID_WEBSOCKET_DEPS_DIR AND NOT "$ENV{OBS_ANDROID_WEBSOCKET_DEPS_DIR}" STREQUAL "")
+    set(OBS_ANDROID_WEBSOCKET_DEPS_DIR "$ENV{OBS_ANDROID_WEBSOCKET_DEPS_DIR}" CACHE PATH
+      "Android obs-websocket dependencies root (json, asio, websocketpp, qrcodegencpp)" FORCE)
+  endif()
+  if(ENABLE_WEBSOCKET)
+    if(NOT OBS_ANDROID_WEBSOCKET_SOURCE OR NOT EXISTS "${OBS_ANDROID_WEBSOCKET_SOURCE}/CMakeLists.txt")
+      message(FATAL_ERROR
+        "ENABLE_WEBSOCKET=ON on Android requires OBS_ANDROID_WEBSOCKET_SOURCE pointing to a valid "
+        "obs-websocket checkout (missing: '${OBS_ANDROID_WEBSOCKET_SOURCE}/CMakeLists.txt'). "
+        "Pass -DENABLE_WEBSOCKET=OFF to disable.")
+    endif()
+    if(OBS_ANDROID_WEBSOCKET_DEPS_DIR)
+      set(_ws_cmake_dir "${CMAKE_CURRENT_BINARY_DIR}/obs-websocket-cmake")
+      file(MAKE_DIRECTORY "${_ws_cmake_dir}")
+      set(Asio_INCLUDE_DIR "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/asio/asio/include" CACHE PATH "" FORCE)
+      set(Websocketpp_INCLUDE_DIR "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/websocketpp" CACHE PATH "" FORCE)
+      if(NOT TARGET nlohmann_json::nlohmann_json
+         AND EXISTS "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/json/single_include/nlohmann/json.hpp")
+        add_library(obs_android_nlohmann_json INTERFACE)
+        target_include_directories(obs_android_nlohmann_json INTERFACE
+          "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/json/single_include")
+        add_library(nlohmann_json::nlohmann_json ALIAS obs_android_nlohmann_json)
+        file(WRITE "${_ws_cmake_dir}/nlohmann_jsonConfig.cmake" "set(nlohmann_json_FOUND TRUE)\n")
+        file(WRITE "${_ws_cmake_dir}/nlohmann_jsonConfigVersion.cmake"
+          "set(PACKAGE_VERSION \"3.11.3\")\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\n")
+        set(nlohmann_json_DIR "${_ws_cmake_dir}" CACHE PATH "" FORCE)
+      endif()
+      if(NOT TARGET qrcodegencpp::qrcodegencpp
+         AND EXISTS "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/qrcodegencpp/cpp/qrcodegen.cpp")
+        add_library(obs_android_qrcodegencpp STATIC
+          "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/qrcodegencpp/cpp/qrcodegen.cpp")
+        set_target_properties(obs_android_qrcodegencpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(obs_android_qrcodegencpp PUBLIC
+          "${OBS_ANDROID_WEBSOCKET_DEPS_DIR}/qrcodegencpp/cpp")
+        add_library(qrcodegencpp::qrcodegencpp ALIAS obs_android_qrcodegencpp)
+        file(WRITE "${_ws_cmake_dir}/qrcodegencppConfig.cmake" "set(qrcodegencpp_FOUND TRUE)\n")
+        set(qrcodegencpp_DIR "${_ws_cmake_dir}" CACHE PATH "" FORCE)
+      endif()
+    endif()
+    add_subdirectory("${OBS_ANDROID_WEBSOCKET_SOURCE}" obs-websocket)
   endif()
 
   # 可选采集插件不进 core 清单：core 模块会被 PluginManager 跳过（不进插件管理器）、
@@ -175,7 +208,7 @@ if(OS_ANDROID)
   # 完整清单另存一份：frontend/cmake/os-android.cmake 要用它收集**插件数据**资源
   # （可选插件虽不进 core，但它们的 data/ 仍必须打进 APK）。
   set_property(GLOBAL PROPERTY OBS_ANDROID_ALL_MODULES ${_android_noncore_modules})
-  list(REMOVE_ITEM _android_noncore_modules android-audio android-camera android-capture android-screen nikon-source)
+  list(REMOVE_ITEM _android_noncore_modules android-audio android-camera android-capture android-screen nikon-source obslua)
   set_property(GLOBAL PROPERTY OBS_MODULES_ENABLED ${_android_noncore_modules})
   # OBS 33.0 起 obs-core-modules.c 由 set_obs_core_modules() 用 configure_file 生成到 libobs 的
   # binary 目录，而 libobs/cmake/obs-core-modules.cmake:4 的 target_sources 引用的是相对名
