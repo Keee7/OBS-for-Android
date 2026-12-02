@@ -86,6 +86,16 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 	}
 
 	const char *format = config_get_string(config, isSimpleMode ? "SimpleOutput" : "AdvOut", "RecFormat2");
+	if (!format) {
+		return;
+	}
+
+	const obs_encoder_t *videoEncoder =
+		outputHandler->fileOutput ? obs_output_get_video_encoder(outputHandler->fileOutput) : nullptr;
+	if (!videoEncoder && outputHandler->replayBuffer) {
+		videoEncoder = obs_output_get_video_encoder(outputHandler->replayBuffer);
+	}
+	const char *vCodecName = videoEncoder ? obs_encoder_get_codec(videoEncoder) : nullptr;
 
 #ifdef __ANDROID__
 	if (input.startsWith(QStringLiteral("content://"))) {
@@ -94,17 +104,32 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 		const QString directory = QString::fromUtf8(GetCurrentOutputPath());
 		if (!obsAndroidStorageManaged(directory))
 			return;
-		const obs_encoder_t *encoder = obs_output_get_video_encoder(outputHandler->fileOutput);
-		const char *codec = obs_encoder_get_codec(encoder);
-		const QString extension = codec && strcmp(codec, "prores") == 0 ? QStringLiteral(".mov")
-									 : QStringLiteral(".mp4");
-		const QString name = QFileInfo(input).completeBaseName();
+		const QString targetExt =
+			vCodecName && strcmp(vCodecName, "prores") == 0 ? QStringLiteral("mov") : QStringLiteral("mp4");
+		QString docDisplayName;
+		QString docMimeType;
+		obsAndroidStorageDocumentInfo(input, &docDisplayName, &docMimeType);
+		const QFileInfo inputInfo(docDisplayName.isEmpty() ? input : docDisplayName);
+		const QString actualSuffix = inputInfo.suffix();
+		bool alreadyTargetContainer = false;
+		if (!actualSuffix.isEmpty()) {
+			alreadyTargetContainer = (actualSuffix.compare(targetExt, Qt::CaseInsensitive) == 0);
+		} else if (!docMimeType.isEmpty()) {
+			alreadyTargetContainer =
+				(targetExt == QStringLiteral("mp4") &&
+				 docMimeType.compare(QStringLiteral("video/mp4"), Qt::CaseInsensitive) == 0) ||
+				(targetExt == QStringLiteral("mov") &&
+				 docMimeType.compare(QStringLiteral("video/quicktime"), Qt::CaseInsensitive) == 0);
+		}
+		if (alreadyTargetContainer)
+			return;
+		const QString name = inputInfo.completeBaseName();
 		if (name.isEmpty())
 			return;
 		OBSRemux *remux = new OBSRemux(nullptr, this, true);
 		if (!no_show)
 			remux->show();
-		remux->AutoRemux(input, directory, name + extension);
+		remux->AutoRemux(input, directory, name + QLatin1Char('.') + targetExt);
 		return;
 	}
 	if (strcmp(format, "hls") == 0)
@@ -119,21 +144,41 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 		return;
 	}
 
-	QString path = fi.path();
-
-	QString output = input;
-	output.resize(output.size() - suffix.size());
-
-	const obs_encoder_t *videoEncoder = obs_output_get_video_encoder(outputHandler->fileOutput);
-	const char *vCodecName = obs_encoder_get_codec(videoEncoder);
-
+	const bool isFragmented = strncmp(format, "fragmented", 10) == 0;
+	QString targetSuffix;
 	/* Retain original container for fMP4/fMOV */
-	if (strncmp(format, "fragmented", 10) == 0) {
-		output += "remuxed." + suffix;
-	} else if (strcmp(vCodecName, "prores") == 0) {
-		output += "mov";
+	if (isFragmented) {
+		targetSuffix = QStringLiteral("remuxed.") + suffix;
+	} else if (vCodecName && strcmp(vCodecName, "prores") == 0) {
+		targetSuffix = QStringLiteral("mov");
 	} else {
-		output += "mp4";
+		targetSuffix = QStringLiteral("mp4");
+	}
+
+	/* Skip if the replay/recording is already in the target container. */
+	if (!isFragmented && suffix.compare(targetSuffix, Qt::CaseInsensitive) == 0) {
+		return;
+	}
+
+	QString path = fi.path();
+	QString base = input;
+	if (!suffix.isEmpty())
+		base.resize(base.size() - suffix.size() - 1);
+
+	QString output = base + QLatin1Char('.') + targetSuffix;
+	if (QFileInfo::exists(output)) {
+		bool foundFree = false;
+		for (int idx = 1; idx <= 9999; ++idx) {
+			QString candidate = QStringLiteral("%1 (%2).%3").arg(base).arg(idx).arg(targetSuffix);
+			if (!QFileInfo::exists(candidate)) {
+				output = candidate;
+				foundFree = true;
+				break;
+			}
+		}
+		if (!foundFree) {
+			return;
+		}
 	}
 
 	OBSRemux *remux = new OBSRemux(QT_TO_UTF8(path), this, true);

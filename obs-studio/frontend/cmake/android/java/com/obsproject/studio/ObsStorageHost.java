@@ -14,6 +14,7 @@ import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import java.io.File;
 import java.io.FileInputStream;
@@ -398,6 +399,98 @@ public final class ObsStorageHost {
             return fd.detachFd(); // fclose in libobs owns this descriptor.
         } catch (Exception e) { Log.e(TAG, "Cannot open document (" + pfdMode + ")", e); return -1; }
     }
+    /** Return "displayName|mimeType" for a content:// document or MediaStore URI, or "" if unavailable. */
+    public static String queryDocumentInfo(Context context, String path) {
+        if (context == null || path == null || !path.startsWith("content://"))
+            return "";
+        try {
+            Uri uri = resolveContentUri(context, path, false);
+            ContentResolver resolver = context.getContentResolver();
+            String displayName = "";
+            String mimeType = "";
+            try (Cursor cursor = resolver.query(uri,
+                    new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                    String name = cursor.getString(0);
+                    if (name != null)
+                        displayName = name;
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                String type = resolver.getType(uri);
+                if (type != null)
+                    mimeType = type;
+            } catch (Exception ignored) {
+            }
+            if (displayName.isEmpty() && mimeType.isEmpty())
+                return "";
+            return displayName.replace('|', ' ') + "|" + mimeType.replace('|', ' ');
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot query document info: " + path, e);
+            return "";
+        }
+    }
+
+    /** List immediate non-directory children of a SAF tree or subdirectory URI as "displayName|documentUri".
+     *  Returns null when path is not a SAF directory URI (e.g. a single file inside a tree). */
+    public static String[] listDirectoryChildren(Context context, String path) {
+        if (context == null || path == null || !path.startsWith("content://"))
+            return null;
+        try {
+            Uri uri = resolveContentUri(context, path, false);
+            if (!DocumentsContract.isTreeUri(uri))
+                return null;
+            String targetDocId = DocumentsContract.isDocumentUri(context, uri)
+                    ? DocumentsContract.getDocumentId(uri)
+                    : DocumentsContract.getTreeDocumentId(uri);
+            if (targetDocId == null || targetDocId.isEmpty())
+                return null;
+            ContentResolver resolver = context.getContentResolver();
+            Uri targetDocUri = DocumentsContract.buildDocumentUriUsingTree(uri, targetDocId);
+            boolean isDir = false;
+            try (Cursor selfCursor = resolver.query(targetDocUri,
+                    new String[] { DocumentsContract.Document.COLUMN_MIME_TYPE }, null, null, null)) {
+                if (selfCursor != null && selfCursor.moveToFirst()) {
+                    isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(selfCursor.getString(0));
+                }
+            }
+            if (!isDir)
+                return null;
+
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, targetDocId);
+            String[] projection = new String[] {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+            };
+            java.util.ArrayList<String> out = new java.util.ArrayList<>();
+            try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+                if (cursor != null) {
+                    while (cursor.moveToNext()) {
+                        String docId = cursor.getString(0);
+                        String displayName = cursor.getString(1);
+                        String mime = cursor.getString(2);
+                        if (docId == null || displayName == null || displayName.isEmpty()
+                                || displayName.startsWith(".")) {
+                            continue;
+                        }
+                        if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
+                            continue;
+                        Uri childUri = DocumentsContract.buildDocumentUriUsingTree(uri, docId);
+                        if (childUri != null) {
+                            out.add(displayName.replace('|', ' ') + "|" + childUri.toString());
+                        }
+                    }
+                }
+            }
+            return out.toArray(new String[0]);
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot list SAF directory: " + path, e);
+            return new String[0];
+        }
+    }
+
     public static long space(Context context, String path) {
         try {
             if (relative(path) != null) return new StatFs(Environment.getExternalStorageDirectory().getAbsolutePath()).getAvailableBytes();

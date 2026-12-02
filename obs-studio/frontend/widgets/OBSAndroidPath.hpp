@@ -28,4 +28,5 @@ bool obsAndroidStorageWritable(const QString &path);
 QString obsAndroidStorageCreate(const QString &path, const QString &name);
 void obsAndroidStorageRemove(const QString &path);
 qint64 obsAndroidStorageSpace(const QString &path);
+bool obsAndroidStorageDocumentInfo(const QString &uri, QString *displayName, QString *mimeType);
 bool obsAndroidRecFormatSupported(const char *format);

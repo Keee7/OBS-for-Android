@@ -284,6 +284,17 @@ struct obs_android_screen_host {
 
 	/** Hint target frame rate (0 = auto/uncapped) on the active capture Surface (API 30+). */
 	void (*set_frame_rate)(void *param, uint32_t fps);
+
+	/** Toggle Android system touch indicator ("show_touches"). Requires WRITE_SECURE_SETTINGS. */
+	bool (*set_show_touches)(void *param, bool enable);
+	/** Whether the app currently holds WRITE_SECURE_SETTINGS to toggle show_touches automatically. */
+	bool (*can_control_touches)(void *param);
+	/** Read current system show_touches state: 1=on, 0=off, -1=unknown. */
+	int (*get_show_touches)(void *param);
+	/** Open Android Developer Options (or Settings fallback) so the user can toggle Show taps manually. */
+	bool (*open_dev_settings)(void *param);
+	/** Query default display refresh rate in Hz (0 if unavailable). */
+	float (*get_refresh_rate)(void *param);
 };
 
 /** App 启动时调用；传 NULL 可注销。 */
@@ -307,6 +318,11 @@ EXPORT bool obs_android_screen_start_display(void *native_window);
 EXPORT void obs_android_screen_stop_display(void);
 EXPORT void obs_android_screen_capture_error(char *out, size_t size);
 EXPORT void obs_android_screen_set_frame_rate(uint32_t fps);
+EXPORT bool obs_android_screen_set_show_touches(bool enable);
+EXPORT bool obs_android_screen_can_control_touches(void);
+EXPORT int obs_android_screen_get_show_touches(void);
+EXPORT bool obs_android_screen_open_dev_settings(void);
+EXPORT float obs_android_screen_get_refresh_rate(void);
 
 /* 同样 fail-closed：没接线或 cb 为空时 start 返回 false，stop 空转。 */
 EXPORT bool obs_android_screen_start_audio(obs_android_screen_audio_cb cb, void *cb_param, uint32_t *sample_rate,
@@ -370,6 +386,9 @@ extern "C" {
 #endif
 EXPORT void obs_android_set_storage_open(int (*open_document)(const char *, const char *));
 EXPORT int obs_android_storage_open(const char *uri, const char *mode);
+typedef void (*obs_android_storage_entry_cb)(const char *display_name, const char *uri, void *opaque);
+EXPORT void obs_android_set_storage_list(bool (*list_dir)(const char *, obs_android_storage_entry_cb, void *));
+EXPORT bool obs_android_storage_list(const char *uri, obs_android_storage_entry_cb cb, void *opaque);
 /* create returns true with a NULL URI for ordinary filesystem directories.
  * Otherwise the caller owns the URI (bfree) and must publish or discard it. */
 EXPORT void obs_android_set_replay_storage(bool (*create)(const char *, const char *, char **),

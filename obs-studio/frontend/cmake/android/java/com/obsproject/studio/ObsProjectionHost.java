@@ -25,14 +25,17 @@
 package com.obsproject.studio;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Surface;
 
@@ -168,6 +171,129 @@ public final class ObsProjectionHost {
         captureFps = Math.max(0, fps);
         if (captureSurface != null)
             applySurfaceFrameRate(captureSurface, captureFps);
+    }
+
+    public static float getDisplayRefreshRate(Context context) {
+        if (context == null)
+            return 0f;
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = (dm == null) ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            if (d != null) {
+                float rate = d.getRefreshRate();
+                if (rate >= 1.0f && Float.isFinite(rate))
+                    return rate;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "getDisplayRefreshRate failed: " + t.getMessage());
+        }
+        return 0f;
+    }
+
+    /* ===================== 触摸光标显示（系统 show_touches） ===================== */
+
+    private static final String SETTING_SHOW_TOUCHES = "show_touches";
+    private static boolean touchCursorOwned = false;
+    private static boolean touchCursorWriteBlocked = false;
+    private static int touchCursorSavedValue = 0;
+    private static Context touchCursorAppCtx;
+
+    public static synchronized boolean canControlTouchCursor(Context ctx) {
+        if (ctx == null || touchCursorWriteBlocked)
+            return false;
+        return ctx.getApplicationContext().checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static synchronized int getTouchCursorState(Context ctx) {
+        if (ctx == null)
+            return -1;
+        try {
+            return Settings.System.getInt(ctx.getApplicationContext().getContentResolver(), SETTING_SHOW_TOUCHES, 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "getTouchCursorState 失败: " + t.getMessage());
+            return -1;
+        }
+    }
+
+    public static synchronized boolean setTouchCursorEnabled(Context ctx, boolean enable) {
+        if (ctx == null)
+            return false;
+        final Context app = ctx.getApplicationContext();
+        touchCursorAppCtx = app;
+        if (!enable) {
+            restoreTouchCursor(app);
+            return true;
+        }
+        if (getTouchCursorState(app) == 1 && !touchCursorOwned) {
+            Log.i(TAG, "触摸光标：系统点按反馈已处于开启状态，保持用户设置");
+            return true;
+        }
+        if (!canControlTouchCursor(app)) {
+            Log.i(TAG, "触摸光标：无法自动控制 show_touches（缺少权限或被系统版本限制），请在开发者选项中手动开启“显示点按操作反馈”");
+            return false;
+        }
+        try {
+            if (!touchCursorOwned) {
+                touchCursorSavedValue = Settings.System.getInt(app.getContentResolver(), SETTING_SHOW_TOUCHES, 0);
+            }
+            Settings.System.putInt(app.getContentResolver(), SETTING_SHOW_TOUCHES, 1);
+            touchCursorOwned = true;
+            Log.i(TAG, "触摸光标：已自动开启系统点按反馈（原值=" + touchCursorSavedValue + "）");
+            return true;
+        } catch (SecurityException se) {
+            touchCursorWriteBlocked = true;
+            Log.w(TAG, "触摸光标：系统拒绝写入 show_touches=1（Android 16+ 限制非系统应用修改此项），请前往开发者选项手动开启: " + se.getMessage());
+            return false;
+        } catch (Throwable t) {
+            Log.w(TAG, "触摸光标：写入 show_touches=1 失败: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static synchronized void restoreTouchCursor(Context ctx) {
+        if (!touchCursorOwned)
+            return;
+        final Context app = (ctx != null) ? ctx.getApplicationContext() : touchCursorAppCtx;
+        touchCursorOwned = false;
+        if (app == null || !canControlTouchCursor(app))
+            return;
+        try {
+            Settings.System.putInt(app.getContentResolver(), SETTING_SHOW_TOUCHES, touchCursorSavedValue);
+            Log.i(TAG, "触摸光标：已还原系统点按反馈为 " + touchCursorSavedValue);
+        } catch (Throwable t) {
+            Log.w(TAG, "触摸光标：还原 show_touches 失败: " + t.getMessage());
+        }
+    }
+
+    public static synchronized boolean openDeveloperOptions(Context ctx) {
+        if (ctx == null)
+            return false;
+        final Context app = ctx.getApplicationContext();
+        try {
+            Intent it = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+            android.os.Bundle args = new android.os.Bundle();
+            args.putString(":settings:fragment_args_key", SETTING_SHOW_TOUCHES);
+            it.putExtra(":settings:fragment_args_key", SETTING_SHOW_TOUCHES);
+            it.putExtra(":settings:show_fragment_args", args);
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            app.startActivity(it);
+            return true;
+        } catch (ActivityNotFoundException ignored) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(fallback);
+                return true;
+            } catch (Throwable t) {
+                Log.w(TAG, "打开系统设置失败: " + t.getMessage());
+                return false;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "打开开发者选项失败: " + t.getMessage());
+            return false;
+        }
     }
 
     private static android.view.Display defaultDisplay(Context ctx) {
@@ -371,6 +497,7 @@ public final class ObsProjectionHost {
             return false;
         ++consentGen;
         consentRequestPending = false;
+        restoreTouchCursor(null);
         releaseDisplay();
         if (projection != null) {
             try {
@@ -512,6 +639,7 @@ public final class ObsProjectionHost {
                     synchronized (ObsProjectionHost.class) {
                         current = (projection == mine);
                         if (current) {
+                            restoreTouchCursor(null);
                             releaseDisplay();
                             projection = null;
                             wantProjection = false;

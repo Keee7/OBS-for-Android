@@ -189,9 +189,7 @@ void OBSBasic::ReplayBufferSaved(QString path)
 	lastReplay = path.toUtf8().toStdString();
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED);
 
-#ifndef __ANDROID__
 	AutoRemux(path);
-#endif
 }
 
 #ifdef __ANDROID__

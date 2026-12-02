@@ -71,10 +71,12 @@ struct screen_source {
 	volatile long custom_height;
 	volatile long fill_mode;
 	volatile long target_fps;
+	volatile long show_touches;
 	volatile long gpu_requested;
 	volatile long alpha_mode;
 	int applied_fill_mode;
 	uint32_t applied_fps;
+	bool show_touches_applied;
 	bool gpu_applied;
 	_Atomic bool gpu_received;
 	_Atomic bool gpu_failed;
@@ -296,6 +298,11 @@ static void close_capture(struct screen_source *c, const char *why)
 		c->display_started = false;
 	}
 
+	if (c->show_touches_applied) {
+		obs_android_screen_set_show_touches(false);
+		c->show_touches_applied = false;
+	}
+
 	android_image_source_close(&c->img, "android-screen", 2000);
 
 	c->cpu_next_frame_ns = 0;
@@ -347,6 +354,14 @@ static bool open_capture(struct screen_source *c)
 	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
 	obs_android_screen_set_frame_rate(fps);
 	c->applied_fps = fps;
+	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
+	if (want_touches) {
+		obs_android_screen_set_show_touches(true);
+		c->show_touches_applied = true;
+	} else if (c->show_touches_applied) {
+		obs_android_screen_set_show_touches(false);
+		c->show_touches_applied = false;
+	}
 	const uint64_t crop = pack_crop(g.crop_x, g.crop_y, g.crop_w, g.crop_h);
 
 	if (c->gpu_applied) {
@@ -498,6 +513,12 @@ static void check_live(struct screen_source *c)
 		blog(LOG_INFO, "android-screen: 采集帧率上限已更新为 %u fps（0=自动）", fps);
 	}
 
+	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
+	if (want_touches != c->show_touches_applied) {
+		c->show_touches_applied = want_touches;
+		obs_android_screen_set_show_touches(want_touches);
+	}
+
 	struct screen_geometry g = {0};
 	uint32_t dpi = 0;
 	int fill_mode = SCREEN_FILL_FIT_CONTENT;
@@ -569,6 +590,7 @@ static void apply_screen_settings(struct screen_source *c, obs_data_t *settings)
 		fps = (uint32_t)(fps_mode > SCREEN_FPS_MAX ? SCREEN_FPS_MAX : fps_mode);
 	}
 	os_atomic_set_long(&c->target_fps, (long)fps);
+	os_atomic_set_long(&c->show_touches, obs_data_get_bool(settings, "show_touches"));
 
 	long alpha = (long)obs_data_get_int(settings, "alpha_mode");
 	os_atomic_set_long(&c->alpha_mode,
@@ -900,6 +922,7 @@ static void screen_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "custom_fill_mode", SCREEN_FILL_FIT_CONTENT);
 	obs_data_set_default_int(settings, "fps_mode", 0);
 	obs_data_set_default_int(settings, "custom_fps", 60);
+	obs_data_set_default_bool(settings, "show_touches", false);
 	obs_data_set_default_bool(settings, "gpu_capture", SCREEN_GPU_DEFAULT);
 	obs_data_set_default_int(settings, "alpha_mode", SCREEN_ALPHA_COMPAT);
 }
@@ -929,6 +952,25 @@ static bool on_fps_mode_modified(obs_properties_t *props, obs_property_t *proper
 	return true;
 }
 
+static bool on_show_touches_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	const bool want = obs_data_get_bool(settings, "show_touches");
+	const bool can_control = obs_android_screen_can_control_touches();
+	obs_property_set_visible(obs_properties_get(props, "show_touches_info"), want);
+	obs_property_set_visible(obs_properties_get(props, "open_dev_settings"), want && !can_control);
+	return true;
+}
+
+static bool on_open_dev_settings(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	UNUSED_PARAMETER(data);
+	obs_android_screen_open_dev_settings();
+	return false;
+}
+
 static bool on_request_screen_consent(obs_properties_t *props, obs_property_t *property, void *data)
 {
 	UNUSED_PARAMETER(props);
@@ -938,6 +980,18 @@ static bool on_request_screen_consent(obs_properties_t *props, obs_property_t *p
 	if (c && result > 0)
 		os_atomic_set_long(&c->manual_consent_requested, 1);
 	return result < 0;
+}
+
+static void format_fps_value(char *buf, size_t size, double val)
+{
+	long long rounded = (long long)(val + 0.5);
+	double diff = val - (double)rounded;
+	if (diff < 0.0)
+		diff = -diff;
+	if (diff < 0.05)
+		snprintf(buf, size, "%lld", rounded);
+	else
+		snprintf(buf, size, "%.2f", val);
 }
 
 static obs_properties_t *screen_properties(void *data)
@@ -973,7 +1027,31 @@ static obs_properties_t *screen_properties(void *data)
 
 	obs_property_t *fps = obs_properties_add_list(props, "fps_mode", obs_module_text("FpsMode"),
 						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(fps, obs_module_text("FpsMode.Auto"), 0);
+	{
+		const double display_hz = (double)obs_android_screen_get_refresh_rate();
+		struct obs_video_info ovi;
+		const double canvas_fps =
+			(obs_get_video_info(&ovi) && ovi.fps_den > 0) ? ((double)ovi.fps_num / (double)ovi.fps_den) : 0.0;
+		struct dstr auto_label = {0};
+		char neg_s[24], disp_s[24], canv_s[24];
+		if (display_hz >= 1.0 && canvas_fps >= 1.0) {
+			const double negotiated = (display_hz < canvas_fps) ? display_hz : canvas_fps;
+			format_fps_value(neg_s, sizeof(neg_s), negotiated);
+			format_fps_value(disp_s, sizeof(disp_s), display_hz);
+			format_fps_value(canv_s, sizeof(canv_s), canvas_fps);
+			const char *args[] = {neg_s, disp_s, canv_s};
+			obs_android_format_locale(&auto_label, obs_module_text("FpsMode.AutoNegotiated"), args, 3);
+		} else if (canvas_fps >= 1.0 || display_hz >= 1.0) {
+			format_fps_value(neg_s, sizeof(neg_s), canvas_fps >= 1.0 ? canvas_fps : display_hz);
+			const char *args[] = {neg_s};
+			obs_android_format_locale(&auto_label, obs_module_text("FpsMode.AutoSingle"), args, 1);
+		}
+		obs_property_list_add_int(fps,
+					  (auto_label.array && *auto_label.array) ? auto_label.array
+										  : obs_module_text("FpsMode.Auto"),
+					  0);
+		dstr_free(&auto_label);
+	}
 	obs_property_list_add_int(fps, "120 fps", 120);
 	obs_property_list_add_int(fps, "90 fps", 90);
 	obs_property_list_add_int(fps, "60 fps", 60);
@@ -987,6 +1065,30 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_t *cfps =
 		obs_properties_add_int(props, "custom_fps", obs_module_text("FpsMode.CustomValue"), 1, SCREEN_FPS_MAX, 1);
 	obs_property_set_visible(cfps, false);
+
+	obs_property_t *touches = obs_properties_add_bool(props, "show_touches", obs_module_text("ShowTouches"));
+	obs_property_set_long_description(touches, obs_module_text("ShowTouches.Description"));
+	obs_property_set_modified_callback(touches, on_show_touches_modified);
+
+	const bool can_control_touches = obs_android_screen_can_control_touches();
+	const int touch_state = obs_android_screen_get_show_touches();
+	const char *touch_state_label = obs_module_text(
+		touch_state > 0 ? "ShowTouches.StateOn" : (touch_state == 0 ? "ShowTouches.StateOff" : "ShowTouches.StateUnknown"));
+	struct dstr touch_info = {0};
+	const char *touch_args[] = {touch_state_label};
+	obs_android_format_locale(&touch_info,
+				  obs_module_text(can_control_touches ? "ShowTouches.InfoAuto" : "ShowTouches.InfoManual"),
+				  touch_args, 1);
+	obs_property_t *touch_info_prop =
+		obs_properties_add_text(props, "show_touches_info", touch_info.array ? touch_info.array : "", OBS_TEXT_INFO);
+	dstr_free(&touch_info);
+	obs_property_t *open_dev = obs_properties_add_button2(props, "open_dev_settings",
+							      obs_module_text("ShowTouches.OpenDevSettings"),
+							      on_open_dev_settings, data);
+	const bool show_touches_on = c && (os_atomic_load_long(&c->show_touches) != 0);
+	obs_property_set_visible(touch_info_prop, show_touches_on);
+	obs_property_set_visible(open_dev, show_touches_on && !can_control_touches);
+
 	obs_property_t *alpha = obs_properties_add_list(props, "alpha_mode", obs_module_text("AlphaMode"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Compatible"), SCREEN_ALPHA_COMPAT);

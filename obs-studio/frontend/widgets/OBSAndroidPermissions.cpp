@@ -516,6 +516,52 @@ static void screenSetFrameRate(void *, uint32_t fps)
 	QJniObject::callStaticMethod<void>(kProjectionClass, "setCaptureFrameRate", "(I)V", jint(fps));
 }
 
+static bool screenSetShowTouches(void *, bool enable)
+{
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return false;
+	return QJniObject::callStaticMethod<jboolean>(kProjectionClass, "setTouchCursorEnabled",
+						      "(Landroid/content/Context;Z)Z", ctx.object<jobject>(),
+						      jboolean(enable ? 1 : 0)) != 0;
+}
+
+static bool screenCanControlTouches(void *)
+{
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return false;
+	return QJniObject::callStaticMethod<jboolean>(kProjectionClass, "canControlTouchCursor",
+						      "(Landroid/content/Context;)Z", ctx.object<jobject>()) != 0;
+}
+
+static int screenGetShowTouches(void *)
+{
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return -1;
+	return int(QJniObject::callStaticMethod<jint>(kProjectionClass, "getTouchCursorState",
+						      "(Landroid/content/Context;)I", ctx.object<jobject>()));
+}
+
+static bool screenOpenDevSettings(void *)
+{
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return false;
+	return QJniObject::callStaticMethod<jboolean>(kProjectionClass, "openDeveloperOptions",
+						      "(Landroid/content/Context;)Z", ctx.object<jobject>()) != 0;
+}
+
+static float screenGetRefreshRate(void *)
+{
+	const QJniObject ctx = obsAndroidContext();
+	if (!ctx.isValid())
+		return 0.0f;
+	return float(QJniObject::callStaticMethod<jfloat>(kProjectionClass, "getDisplayRefreshRate",
+							  "(Landroid/content/Context;)F", ctx.object<jobject>()));
+}
+
 static constexpr auto kScreenGpuClass = "com/obsproject/studio/ObsScreenGpuHost";
 struct ScreenGpuHandle { QJniObject object; };
 static void *screenGpuCreate(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
@@ -561,6 +607,11 @@ static const struct obs_android_screen_host kScreenHost = {
 	screenStopAudio,
 	screenCaptureError,
 	screenSetFrameRate,
+	screenSetShowTouches,
+	screenCanControlTouches,
+	screenGetShowTouches,
+	screenOpenDevSettings,
+	screenGetRefreshRate,
 };
 
 void obsAndroidPermissionsRegisterScreenBus()

@@ -579,6 +579,46 @@ void obs_android_screen_set_frame_rate(uint32_t fps)
 		h->set_frame_rate(h->param, fps);
 }
 
+bool obs_android_screen_set_show_touches(bool enable)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (!h || !h->set_show_touches)
+		return false;
+	return h->set_show_touches(h->param, enable);
+}
+
+bool obs_android_screen_can_control_touches(void)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (!h || !h->can_control_touches)
+		return false;
+	return h->can_control_touches(h->param);
+}
+
+int obs_android_screen_get_show_touches(void)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (!h || !h->get_show_touches)
+		return -1;
+	return h->get_show_touches(h->param);
+}
+
+bool obs_android_screen_open_dev_settings(void)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (!h || !h->open_dev_settings)
+		return false;
+	return h->open_dev_settings(h->param);
+}
+
+float obs_android_screen_get_refresh_rate(void)
+{
+	const struct obs_android_screen_host *h = screen_host;
+	if (!h || !h->get_refresh_rate)
+		return 0.0f;
+	return h->get_refresh_rate(h->param);
+}
+
 /* ---- 系统内录两格（Java 直推 PCM 给回调）。全部 fail-closed，理由写在 obs-android.h 那一段里。 ---- */
 
 bool obs_android_screen_start_audio(obs_android_screen_audio_cb cb, void *cb_param, uint32_t *sample_rate,
@@ -612,6 +652,16 @@ void obs_android_screen_stop_audio(void)
 static int (*storage_open)(const char *, const char *);
 void obs_android_set_storage_open(int (*open_document)(const char *, const char *)) { storage_open = open_document; }
 int obs_android_storage_open(const char *uri, const char *mode) { return storage_open ? storage_open(uri, mode) : -1; }
+
+static bool (*storage_list)(const char *, obs_android_storage_entry_cb, void *);
+void obs_android_set_storage_list(bool (*list_dir)(const char *, obs_android_storage_entry_cb, void *))
+{
+	storage_list = list_dir;
+}
+bool obs_android_storage_list(const char *uri, obs_android_storage_entry_cb cb, void *opaque)
+{
+	return storage_list ? storage_list(uri, cb, opaque) : false;
+}
 
 static bool (*replay_storage_create)(const char *, const char *, char **);
 static bool (*replay_storage_finish)(const char *, bool);

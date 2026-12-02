@@ -107,9 +107,77 @@ static bool finishReplayDocument(const char *uri, bool publish)
 		context.object<jobject>(), path.object<jstring>(), jboolean(publish));
 }
 
+static bool listDirectory(const char *uri, obs_android_storage_entry_cb cb, void *opaque)
+{
+	if (!uri || !*uri || strncmp(uri, "content://", 10) != 0)
+		return false;
+	auto context = obsAndroidContext();
+	if (!context.isValid())
+		return false;
+	auto juri = QJniObject::fromString(QString::fromUtf8(uri));
+	auto arrObj = QJniObject::callStaticObjectMethod(
+		storageClass, "listDirectoryChildren",
+		"(Landroid/content/Context;Ljava/lang/String;)[Ljava/lang/String;",
+		context.object<jobject>(), juri.object<jstring>());
+	if (!arrObj.isValid())
+		return false;
+
+	QJniEnvironment env;
+	auto *arr = arrObj.object<jobjectArray>();
+	if (!arr)
+		return false;
+
+	const jsize len = env->GetArrayLength(arr);
+	for (jsize i = 0; i < len; ++i) {
+		jobject elem = env->GetObjectArrayElement(arr, i);
+		if (!elem)
+			continue;
+		const QString entry = QJniObject(elem).toString();
+		env->DeleteLocalRef(elem);
+
+		const int sep = entry.indexOf(QLatin1Char('|'));
+		if (sep <= 0 || sep + 1 >= entry.size())
+			continue;
+		if (cb) {
+			const QByteArray nameUtf8 = entry.left(sep).toUtf8();
+			const QByteArray uriUtf8 = entry.mid(sep + 1).toUtf8();
+			cb(nameUtf8.constData(), uriUtf8.constData(), opaque);
+		}
+	}
+	return true;
+}
+
+bool obsAndroidStorageDocumentInfo(const QString &uri, QString *displayName, QString *mimeType)
+{
+	if (displayName)
+		displayName->clear();
+	if (mimeType)
+		mimeType->clear();
+	if (!uri.startsWith(QStringLiteral("content://")))
+		return false;
+	auto context = obsAndroidContext();
+	if (!context.isValid())
+		return false;
+	auto juri = QJniObject::fromString(uri);
+	const QString info = QJniObject::callStaticObjectMethod(
+				     storageClass, "queryDocumentInfo",
+				     "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+				     context.object<jobject>(), juri.object<jstring>())
+				     .toString();
+	const int sep = info.indexOf(QLatin1Char('|'));
+	if (sep < 0)
+		return false;
+	if (displayName)
+		*displayName = info.left(sep);
+	if (mimeType)
+		*mimeType = info.mid(sep + 1);
+	return true;
+}
+
 void obsAndroidStorageInit()
 {
 	obs_android_set_storage_open(openDocument);
+	obs_android_set_storage_list(listDirectory);
 	obs_android_set_replay_storage(createReplayDocument, finishReplayDocument);
 }
 
