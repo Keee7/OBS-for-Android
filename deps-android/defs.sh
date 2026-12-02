@@ -306,13 +306,15 @@ build_ffmpeg() {
 }
 
 build_openssl() {
-  local target
+  local s target
+  s=$(src_dir openssl)
   case "$ABI" in
     arm64-v8a) target=android-arm64 ;;
     armeabi-v7a) target=android-arm ;;
     x86_64) target=android-x86_64 ;;
   esac
   (
+    cd "$s" || exit 1
     export ANDROID_NDK_ROOT="$NDK"
     export PATH="$TOOLCHAIN/bin:$PATH"
     unset CC CXX AR AS LD RANLIB
