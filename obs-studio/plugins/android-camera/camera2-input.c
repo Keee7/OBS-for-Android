@@ -51,6 +51,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -133,6 +134,10 @@ struct camera2_info {
 	char raw[CAMERA_ID_LEN];  // 原样：只拿去 ACameraManager_openCamera / getCameraCharacteristics
 	int facing;               // ACAMERA_LENS_FACING_*，取不到 -1
 	int orientation;          // ACAMERA_SENSOR_ORIENTATION，取不到 -1
+	int focal_35mm;           // 35mm 等效焦距（mm），0 = 未知
+	bool logical_multi;       // 是否具备 LOGICAL_MULTI_CAMERA 能力
+	float zoom_min;           // CONTROL_ZOOM_RATIO_RANGE[0]，未知时 1.0f
+	float zoom_max;           // CONTROL_ZOOM_RATIO_RANGE[1]，未知时 1.0f
 };
 
 /* 采集链：全部成员只在 activate 到 deactivate 之间存活（open_capture 建、close_capture 拆）。
@@ -164,6 +169,8 @@ struct camera2_stream {
 
 	int32_t width, height; // 问设备要的尺寸（设备可能圆整，实际以每帧 AImage 为准）
 	int32_t fps_lo, fps_hi; // 这次实际下发给 AE 的帧率对，0/0 = 没下发（用设备默认）
+	float zoom_min, zoom_max;
+	float zoom_applied;
 };
 
 struct camera2_source {
@@ -176,6 +183,8 @@ struct camera2_source {
 	volatile long color_range_pref; // enum video_range_type
 	volatile long gpu_passthrough_pref;
 	volatile long high_speed_disabled;
+	float zoom_ratio_pref;
+	int32_t last_canvas_fps;
 	uint8_t *chroma;
 	size_t chroma_capacity;
 
@@ -293,6 +302,67 @@ static void scrub_id(char *dst, size_t dst_len, const char *src)
 	dst[i] = 0;
 }
 
+static const char *lens_kind_name(int focal_35mm)
+{
+	if (focal_35mm <= 18)
+		return obs_module_text("Lens.UltraWide");
+	if (focal_35mm <= 35)
+		return obs_module_text("Lens.Wide");
+	if (focal_35mm <= 65)
+		return obs_module_text("Lens.Standard");
+	return obs_module_text("Lens.Telephoto");
+}
+
+static float clamp_zoom_ratio(float zoom, float zmin, float zmax)
+{
+	if (zmin <= 0.0f || zmax <= 0.0f || zmax < zmin)
+		return 1.0f;
+	if (zoom < zmin)
+		return zmin;
+	if (zoom > zmax)
+		return zmax;
+	return zoom;
+}
+
+static void read_camera_optical_info(ACameraMetadata *md, struct camera2_info *c)
+{
+	c->focal_35mm = 0;
+	c->logical_multi = false;
+	c->zoom_min = 1.0f;
+	c->zoom_max = 1.0f;
+	if (!md)
+		return;
+
+	ACameraMetadata_const_entry ef, es;
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &ef) == ACAMERA_OK &&
+	    ef.type == ACAMERA_TYPE_FLOAT && ef.data.f && ef.count >= 1 && ef.data.f[0] > 0.0f &&
+	    ACameraMetadata_getConstEntry(md, ACAMERA_SENSOR_INFO_PHYSICAL_SIZE, &es) == ACAMERA_OK &&
+	    es.type == ACAMERA_TYPE_FLOAT && es.data.f && es.count >= 2 && es.data.f[0] > 0.0f && es.data.f[1] > 0.0f) {
+		const double diag = hypot((double)es.data.f[0], (double)es.data.f[1]);
+		if (diag > 0.1)
+			c->focal_35mm = (int)lround((double)ef.data.f[0] * 43.2666 / diag);
+	}
+
+	ACameraMetadata_const_entry ec;
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, &ec) == ACAMERA_OK &&
+	    ec.type == ACAMERA_TYPE_BYTE && ec.data.u8) {
+		for (uint32_t i = 0; i < ec.count; i++) {
+			if (ec.data.u8[i] == ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
+				c->logical_multi = true;
+				break;
+			}
+		}
+	}
+
+	ACameraMetadata_const_entry ez;
+	if (ACameraMetadata_getConstEntry(md, ACAMERA_CONTROL_ZOOM_RATIO_RANGE, &ez) == ACAMERA_OK &&
+	    ez.type == ACAMERA_TYPE_FLOAT && ez.data.f && ez.count >= 2 && ez.data.f[0] > 0.0f &&
+	    ez.data.f[1] >= ez.data.f[0]) {
+		c->zoom_min = ez.data.f[0];
+		c->zoom_max = ez.data.f[1];
+	}
+}
+
 /* 枚举 + 逐台读静态特性。返回台数，<0 = 清单都没拿到。 */
 static int enum_cameras(ACameraManager *manager, struct camera2_info *out, int max)
 {
@@ -332,9 +402,12 @@ static int enum_cameras(ACameraManager *manager, struct camera2_info *out, int m
 		}
 		c->facing = md ? get_byte_tag(md, ACAMERA_LENS_FACING) : -1;
 		c->orientation = md ? get_int32_tag(md, ACAMERA_SENSOR_ORIENTATION) : -1;
+		read_camera_optical_info(md, c);
 
-		blog(LOG_INFO, "android-camera: 相机[%d] id='%s'，%s（LENS_FACING=%d），传感器方向=%d°", n, c->id,
-		     facing_name(c->facing), c->facing, c->orientation);
+		blog(LOG_INFO,
+		     "android-camera: 相机[%d] id='%s'，%s（LENS_FACING=%d），等效=%dmm，多摄=%d，变焦=%.2fx-%.2fx，传感器方向=%d°",
+		     n, c->id, facing_name(c->facing), c->facing, c->focal_35mm, c->logical_multi ? 1 : 0, c->zoom_min,
+		     c->zoom_max, c->orientation);
 
 		if (md)
 			ACameraMetadata_free(md);
@@ -1300,6 +1373,10 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		return false;
 	}
 
+	const float eff_zoom = clamp_zoom_ratio(c->zoom_ratio_pref, cam.zoom_min, cam.zoom_max);
+	const bool can_zoom = cam.zoom_max > cam.zoom_min + 0.01f;
+	c->last_canvas_fps = obs_canvas_target_fps();
+
 	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
 	int32_t hs_lo = 0, hs_hi = 0;
 	bool want_hs = false;
@@ -1313,7 +1390,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			}
 		} else {
 			int32_t norm_lo = 0, norm_hi = 0;
-			const int32_t canvas_fps = obs_canvas_target_fps();
+			const int32_t canvas_fps = c->last_canvas_fps;
 			caps_pick_auto_fps(&caps, &norm_lo, &norm_hi);
 			if (canvas_fps > norm_hi &&
 			    caps_pick_auto_high_speed(&caps, w, h, canvas_fps, &hs_lo, &hs_hi)) {
@@ -1346,6 +1423,11 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 				s->height = h;
 				s->fps_lo = hs_lo;
 				s->fps_hi = hs_hi;
+				s->zoom_min = cam.zoom_min;
+				s->zoom_max = cam.zoom_max;
+				s->zoom_applied = eff_zoom;
+				if (can_zoom && fabsf(eff_zoom - 1.0f) > 0.001f)
+					obs_android_camera_set_high_speed_zoom(hs_id, eff_zoom);
 				c->frames_out = 0;
 				c->frames_dropped = 0;
 				os_atomic_set_long(&c->gpu_fallback_pending, 0);
@@ -1568,6 +1650,13 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			blog(LOG_WARNING, "android-camera: 设置重复请求帧率 %d-%d fps 失败：%s（将使用设备默认帧率）",
 				 (int) flo, (int) fhi, camera_status_text(fst));
 	}
+	if (can_zoom) {
+		const camera_status_t zst =
+			ACaptureRequest_setEntry_float(s->request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &eff_zoom);
+		if (zst != ACAMERA_OK)
+			blog(LOG_WARNING, "android-camera: 设置初始变焦 %.2fx 失败：%s", eff_zoom,
+			     camera_status_text(zst));
+	}
 
 	ACaptureRequest *reqs[1] = {s->request};
 	const camera_status_t rst = ACameraCaptureSession_setRepeatingRequest(s->session, NULL, 1, reqs, NULL);
@@ -1584,6 +1673,9 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	s->height = h;
 	s->fps_lo = have_fps ? flo : 0;
 	s->fps_hi = have_fps ? fhi : 0;
+	s->zoom_min = cam.zoom_min;
+	s->zoom_max = cam.zoom_max;
+	s->zoom_applied = eff_zoom;
 	c->frames_out = 0;
 	c->frames_dropped = 0;
 	os_atomic_set_long(&c->gpu_fallback_pending, 0);
@@ -1954,14 +2046,27 @@ static void camera2_video_tick(void *data, float seconds)
 		return;
 	}
 
-	/* 1.5) GPU 运行时回退、高速会话异步失败回退、去隔行/异步滤镜兼容与隐藏源排空。 */
+	/* 1.5) GPU 运行时回退、高速会话异步失败回退、画布帧率变化动态重协商、去隔行/异步滤镜兼容与隐藏源排空。 */
 	if (capture_is_open(c)) {
 		if (c->s.high_speed_id > 0 && obs_android_camera_high_speed_failed(c->s.high_speed_id)) {
 			blog(LOG_WARNING, "android-camera: 源 '%s' 高速会话#%lld 异步失败，自动回退普通采集会话",
 			     obs_source_get_name(c->source), (long long)c->s.high_speed_id);
 			os_atomic_set_long(&c->high_speed_disabled, 1);
 			close_capture(c, "高速会话异步失败回退");
-		} else if (os_atomic_load_long(&c->gpu_fallback_pending)) {
+		} else if (c->fps_lo_pref == 0 && c->fps_hi_pref == 0 && c->last_canvas_fps > 0) {
+			const int32_t cur_canvas_fps = obs_canvas_target_fps();
+			if (cur_canvas_fps != c->last_canvas_fps) {
+				blog(LOG_INFO,
+				     "android-camera: 源 '%s' 检测到 OBS 画布帧率变化（%d -> %d fps），动态重协商自动帧率",
+				     obs_source_get_name(c->source), (int)c->last_canvas_fps, (int)cur_canvas_fps);
+				c->last_canvas_fps = cur_canvas_fps;
+				os_atomic_set_long(&c->high_speed_disabled, 0);
+				close_capture(c, "画布帧率变化重协商");
+			}
+		}
+	}
+	if (capture_is_open(c)) {
+		if (os_atomic_load_long(&c->gpu_fallback_pending)) {
 			os_atomic_set_long(&c->gpu_fallback_pending, 0);
 			close_capture(c, "GPU直通回退CPU");
 		} else if (os_atomic_load_long(&c->gpu_active) && has_deinterlacing(c->source)) {
@@ -2084,6 +2189,7 @@ static void camera2_get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "cap_size", "");
 	obs_data_set_default_string(settings, "fps", "");
 	obs_data_set_default_int(settings, "rotation", 0);
+	obs_data_set_default_double(settings, "zoom_ratio", 1.0);
 }
 
 static void camera2_load_settings(struct camera2_source *data, obs_data_t *settings)
@@ -2121,6 +2227,9 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 	const long long rot = obs_data_get_int(settings, "rotation");
 	data->rotation = (rot == 90 || rot == 180 || rot == 270) ? (int) rot : 0;
 	os_atomic_set_long(&data->rotation_atomic, data->rotation);
+
+	const double zr = obs_data_get_double(settings, "zoom_ratio");
+	data->zoom_ratio_pref = (zr > 0.05 && zr < 100.0) ? (float)zr : 1.0f;
 }
 
 static void *camera2_create(obs_data_t *settings, obs_source_t *source)
@@ -2213,6 +2322,44 @@ static void camera2_deactivate(void *data)
 	close_capture(c, "deactivate");
 }
 
+static void apply_live_zoom(struct camera2_source *c)
+{
+	pthread_mutex_lock(&c->mtx);
+	struct camera2_stream *s = &c->s;
+	const bool can_zoom = s->zoom_max > s->zoom_min + 0.01f;
+	if (can_zoom) {
+		const float z = clamp_zoom_ratio(c->zoom_ratio_pref, s->zoom_min, s->zoom_max);
+		if (fabsf(z - s->zoom_applied) > 0.001f) {
+			if (s->high_speed_id > 0) {
+				obs_android_camera_set_high_speed_zoom(s->high_speed_id, z);
+				s->zoom_applied = z;
+				blog(LOG_INFO, "android-camera: 源 '%s' 高速会话#%lld 实时变焦 -> %.2fx",
+				     obs_source_get_name(c->source), (long long)s->high_speed_id, z);
+			} else if (s->session && s->request) {
+				const camera_status_t zst =
+					ACaptureRequest_setEntry_float(s->request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &z);
+				if (zst == ACAMERA_OK) {
+					ACaptureRequest *reqs[1] = {s->request};
+					const camera_status_t rst = ACameraCaptureSession_setRepeatingRequest(
+						s->session, NULL, 1, reqs, NULL);
+					if (rst == ACAMERA_OK) {
+						s->zoom_applied = z;
+						blog(LOG_INFO, "android-camera: 源 '%s' 实时变焦 -> %.2fx",
+						     obs_source_get_name(c->source), z);
+					} else {
+						blog(LOG_WARNING, "android-camera: 更新变焦重复请求失败：%s",
+						     camera_status_text(rst));
+					}
+				} else {
+					blog(LOG_WARNING, "android-camera: 设置变焦 %.2fx 失败：%s", z,
+					     camera_status_text(zst));
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&c->mtx);
+}
+
 static void camera2_update(void *data, obs_data_t *settings)
 {
 	struct camera2_source *c = data;
@@ -2221,6 +2368,7 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const int32_t old_w = c->cap_w_pref, old_h = c->cap_h_pref;
 	const int32_t old_flo = c->fps_lo_pref, old_fhi = c->fps_hi_pref;
 	const int old_rotation = c->rotation;
+	const float old_zoom = c->zoom_ratio_pref;
 	const bool was_gpu = os_atomic_load_long(&c->gpu_active) != 0;
 
 	memcpy(old_id, c->camera_id, sizeof(old_id));
@@ -2235,6 +2383,7 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const bool facing_changed = old_facing != c->facing_pref;
 	const bool size_changed = old_w != c->cap_w_pref || old_h != c->cap_h_pref;
 	const bool fps_changed = old_flo != c->fps_lo_pref || old_fhi != c->fps_hi_pref;
+	const bool zoom_changed = fabsf(old_zoom - c->zoom_ratio_pref) > 0.001f;
 
 	if (id_changed || facing_changed || size_changed)
 		os_atomic_set_long(&c->gpu_disabled, 0);
@@ -2244,8 +2393,11 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const bool want_gpu = should_use_gpu_passthrough(c);
 	const bool mode_changed = capture_is_open(c) && (want_gpu != was_gpu);
 
-	if (!id_changed && !facing_changed && !size_changed && !fps_changed && !mode_changed)
-		return; // 旋转以及 CPU 路径下的色彩偏好调整是渲染期每帧读的，不用重建会话
+	if (!id_changed && !facing_changed && !size_changed && !fps_changed && !mode_changed) {
+		if (zoom_changed && capture_is_open(c))
+			apply_live_zoom(c);
+		return; // 旋转、变焦以及 CPU 路径下的色彩偏好调整不重建会话
+	}
 
 	/* 换相机要换那台独占设备，换尺寸要重配流（reader 和 session 都是按尺寸建的），换帧率虽然在
 	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上，切换 GPU 直通/CPU 路径也需要重配
@@ -2317,11 +2469,13 @@ static bool choose_camera_for_props(ACameraManager *manager, const char *camera_
 	return true;
 }
 
-static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *manager, const char *camera_id,
-				      int facing_pref, int32_t want_w, int32_t want_h, bool gpu_enabled)
+static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, ACameraManager *manager,
+				      const char *camera_id, int facing_pref, int32_t want_w, int32_t want_h,
+				      bool gpu_enabled)
 {
 	obs_property_t *sizes = obs_properties_get(props, "cap_size");
 	obs_property_t *fpsl = obs_properties_get(props, "fps");
+	obs_property_t *zoom = obs_properties_get(props, "zoom_ratio");
 	if (!sizes || !fpsl)
 		return;
 
@@ -2330,12 +2484,21 @@ static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *m
 
 	struct camera2_caps caps;
 	struct camera2_info sel;
+	bool have_sel = false;
 	bool have_caps = false;
 	int32_t eff_w = 0, eff_h = 0;
 	if (manager && choose_camera_for_props(manager, camera_id, facing_pref, &sel)) {
+		have_sel = true;
 		have_caps = read_camera_caps(manager, &sel, &caps);
 		if (have_caps)
 			resolve_capture_size(&sel, &caps, want_w, want_h, &eff_w, &eff_h);
+	}
+
+	if (zoom) {
+		const bool can_zoom = have_sel && sel.zoom_max > sel.zoom_min + 0.01f;
+		if (can_zoom)
+			obs_property_float_set_limits(zoom, (double)sel.zoom_min, (double)sel.zoom_max, 0.05);
+		obs_property_set_visible(zoom, can_zoom);
 	}
 
 	char auto_size[128];
@@ -2375,15 +2538,27 @@ static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *m
 	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
 		char auto_fps[128];
 		int32_t auto_lo = 0, auto_hi = 0;
-		bool have_auto_fps = caps_pick_auto_fps(&caps, &auto_lo, &auto_hi);
-		if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0) {
-			const int32_t canvas_fps = obs_canvas_target_fps();
-			int32_t hs_lo = 0, hs_hi = 0;
-			if (canvas_fps > auto_hi &&
-			    caps_pick_auto_high_speed(&caps, eff_w, eff_h, canvas_fps, &hs_lo, &hs_hi)) {
-				auto_lo = hs_lo;
-				auto_hi = hs_hi;
-				have_auto_fps = true;
+		bool have_auto_fps = false;
+		const bool live_match = c && (c->s.session || c->s.high_speed_id > 0) && c->s.fps_hi > 0 &&
+					c->s.width == eff_w && c->s.height == eff_h &&
+					(os_atomic_load_long(&c->gpu_active) != 0) == gpu_enabled &&
+					c->fps_lo_pref == 0 && c->fps_hi_pref == 0;
+		if (live_match) {
+			auto_lo = c->s.fps_lo;
+			auto_hi = c->s.fps_hi;
+			have_auto_fps = true;
+		} else {
+			have_auto_fps = caps_pick_auto_fps(&caps, &auto_lo, &auto_hi);
+			if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0 &&
+			    (!c || !os_atomic_load_long(&c->high_speed_disabled))) {
+				const int32_t canvas_fps = obs_canvas_target_fps();
+				int32_t hs_lo = 0, hs_hi = 0;
+				if (canvas_fps > auto_hi &&
+				    caps_pick_auto_high_speed(&caps, eff_w, eff_h, canvas_fps, &hs_lo, &hs_hi)) {
+					auto_lo = hs_lo;
+					auto_hi = hs_hi;
+					have_auto_fps = true;
+				}
 			}
 		}
 		if (have_auto_fps && auto_lo > 0 && auto_hi > 0) {
@@ -2444,7 +2619,7 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 		cw = ch = 0;
 	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
 
-	populate_camera_cap_props(props, manager, cam_id, facing_pref, cw, ch, gpu_enabled);
+	populate_camera_cap_props(props, c, manager, cam_id, facing_pref, cw, ch, gpu_enabled);
 
 	if (own_manager && manager)
 		ACameraManager_delete(manager);
@@ -2477,11 +2652,22 @@ static obs_properties_t *camera2_properties(void *data)
 		obs_property_list_add_string(list, obs_module_text("Camera.NoneAvailable"), "");
 	} else {
 		for (int i = 0; i < n; i++) {
-			char text[CAMERA_ID_LEN + 128];
+			char text[CAMERA_ID_LEN + 160];
 			char rot[16];
 			snprintf(rot, sizeof(rot), "%d", cams[i].orientation);
-			const char *args[] = {facing_name(cams[i].facing), cams[i].id, rot};
-			format_locale_args(text, sizeof(text), "Camera.ItemFormat", args, 3);
+			if (cams[i].focal_35mm > 0) {
+				char mm[16];
+				snprintf(mm, sizeof(mm), "%d", cams[i].focal_35mm);
+				const char *args[] = {facing_name(cams[i].facing), cams[i].id,
+						      lens_kind_name(cams[i].focal_35mm), mm, rot};
+				const bool multi = cams[i].logical_multi && cams[i].zoom_min < 0.99f;
+				format_locale_args(text, sizeof(text),
+						   multi ? "Camera.ItemFormatLensMulti" : "Camera.ItemFormatLens",
+						   args, 5);
+			} else {
+				const char *args[] = {facing_name(cams[i].facing), cams[i].id, rot};
+				format_locale_args(text, sizeof(text), "Camera.ItemFormat", args, 3);
+			}
 			obs_property_list_add_string(list, text, cams[i].id);
 		}
 		obs_property_list_add_string(list, obs_module_text("Camera.Auto"), "");
@@ -2520,7 +2706,11 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_set_long_description(gpu, obs_module_text("GpuPassthrough.Description"));
 	obs_property_set_modified_callback2(gpu, on_camera_prop_modified, c);
 
-	populate_camera_cap_props(props, manager, c ? c->camera_id : "", c ? c->facing_pref : -1,
+	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom_ratio", obs_module_text("ZoomRatio"), 1.0,
+							       1.0, 0.05);
+	obs_property_set_long_description(zoom, obs_module_text("ZoomRatio.Description"));
+
+	populate_camera_cap_props(props, c, manager, c ? c->camera_id : "", c ? c->facing_pref : -1,
 				  c ? c->cap_w_pref : 0, c ? c->cap_h_pref : 0,
 				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true);
 

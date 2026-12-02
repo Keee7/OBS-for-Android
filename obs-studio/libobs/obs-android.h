@@ -198,6 +198,9 @@ struct obs_android_camera_host {
 	/** 非阻塞查询指定高速会话是否已异步失败（如 openCamera/configureFailed/onError）。 */
 	bool (*high_speed_failed)(void *param, int64_t session_id);
 
+	/** 热更新指定高速会话的变焦倍率（CONTROL_ZOOM_RATIO，不断流）。 */
+	void (*set_high_speed_zoom)(void *param, int64_t session_id, float zoom_ratio);
+
 	/** 查询指定相机支持的高速录像配置（每条 4 个 int32：w, h, fps_lo, fps_hi），返回条数。 */
 	int (*get_high_speed_configs)(void *param, const char *camera_id, int32_t *out_quads, int max_configs);
 };
@@ -221,6 +224,7 @@ EXPORT int64_t obs_android_camera_start_high_speed(const char *camera_id, void *
 						   int32_t fps_hi);
 EXPORT void obs_android_camera_stop_high_speed(int64_t session_id, const char *reason);
 EXPORT bool obs_android_camera_high_speed_failed(int64_t session_id);
+EXPORT void obs_android_camera_set_high_speed_zoom(int64_t session_id, float zoom_ratio);
 EXPORT int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs);
 
 /* ------------------------------------------------------------------------- */

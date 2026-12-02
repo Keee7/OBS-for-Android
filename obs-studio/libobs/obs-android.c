@@ -505,6 +505,15 @@ bool obs_android_camera_high_speed_failed(int64_t session_id)
 	return h->high_speed_failed(h->param, session_id);
 }
 
+void obs_android_camera_set_high_speed_zoom(int64_t session_id, float zoom_ratio)
+{
+	const struct obs_android_camera_host *h = camera_host;
+
+	if (!h || !h->set_high_speed_zoom || session_id <= 0 || zoom_ratio <= 0.0f)
+		return;
+	h->set_high_speed_zoom(h->param, session_id, zoom_ratio);
+}
+
 int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs)
 {
 	const struct obs_android_camera_host *h = camera_host;

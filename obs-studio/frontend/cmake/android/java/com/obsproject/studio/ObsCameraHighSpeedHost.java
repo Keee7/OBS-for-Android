@@ -12,6 +12,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -56,6 +57,7 @@ public final class ObsCameraHighSpeedHost {
         Surface surface;
         CameraDevice device;
         CameraConstrainedHighSpeedCaptureSession session;
+        float zoomRatio = 1.0f;
         volatile boolean closed = false;
         volatile boolean failed = false;
         volatile String error = "";
@@ -279,20 +281,7 @@ public final class ObsCameraHighSpeedHost {
                                 return;
                             }
                             try {
-                                final CaptureRequest.Builder builder =
-                                        dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                                builder.addTarget(surf);
-                                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-                                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                                        new Range<>(st.fpsLo, st.fpsHi));
-                                final List<CaptureRequest> burst =
-                                        hsSession.createHighSpeedRequestList(builder.build());
-                                synchronized (st.lock) {
-                                    if (st.closed || st.session != hsSession) {
-                                        return;
-                                    }
-                                }
-                                hsSession.setRepeatingBurst(burst, null, handler);
+                                submitRepeatingBurst(st, hsSession, dev, surf, handler);
                                 Log.i(TAG, "session#" + st.id + " high-speed capture started: camera=" + st.cameraId
                                         + " fps=" + st.fpsLo + "-" + st.fpsHi);
                             } catch (Throwable t) {
@@ -349,6 +338,66 @@ public final class ObsCameraHighSpeedHost {
         }
         if (dev != null) {
             safeCloseDevice(dev);
+        }
+    }
+
+    private static void submitRepeatingBurst(SessionState st, CameraConstrainedHighSpeedCaptureSession hsSession,
+            CameraDevice dev, Surface surf, Handler handler) throws Exception {
+        final float zoom;
+        synchronized (st.lock) {
+            if (st.closed || st.session != hsSession) {
+                return;
+            }
+            zoom = st.zoomRatio;
+        }
+        final CaptureRequest.Builder builder = dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        builder.addTarget(surf);
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(st.fpsLo, st.fpsHi));
+        if (Build.VERSION.SDK_INT >= 30 && zoom > 0.0f) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        }
+        final List<CaptureRequest> burst = hsSession.createHighSpeedRequestList(builder.build());
+        synchronized (st.lock) {
+            if (st.closed || st.session != hsSession) {
+                return;
+            }
+        }
+        hsSession.setRepeatingBurst(burst, null, handler);
+    }
+
+    /**
+     * Updates CONTROL_ZOOM_RATIO live on a running high-speed session without restarting capture.
+     */
+    public static void setZoomRatio(long sessionId, float zoomRatio) {
+        if (sessionId <= 0 || zoomRatio <= 0.0f) {
+            return;
+        }
+        final SessionState st = SESSIONS.get(sessionId);
+        if (st == null) {
+            return;
+        }
+        final CameraConstrainedHighSpeedCaptureSession hsSession;
+        final CameraDevice dev;
+        final Surface surf;
+        synchronized (st.lock) {
+            if (st.closed) {
+                return;
+            }
+            st.zoomRatio = zoomRatio;
+            hsSession = st.session;
+            dev = st.device;
+            surf = st.surface;
+        }
+        if (hsSession != null && dev != null && surf != null && surf.isValid()) {
+            final Handler handler = ensureHandler();
+            handler.post(() -> {
+                try {
+                    submitRepeatingBurst(st, hsSession, dev, surf, handler);
+                } catch (Throwable t) {
+                    Log.w(TAG, "session#" + st.id + " setZoomRatio(" + zoomRatio + ") failed: " + t.getMessage());
+                }
+            });
         }
     }
 

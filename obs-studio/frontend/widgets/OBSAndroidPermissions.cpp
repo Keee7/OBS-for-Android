@@ -198,6 +198,15 @@ static bool cameraHighSpeedFailed(void *param, int64_t session_id)
 	return failed != 0;
 }
 
+static void cameraSetHighSpeedZoom(void *param, int64_t session_id, float zoom_ratio)
+{
+	(void)param;
+	if (session_id <= 0 || zoom_ratio <= 0.0f)
+		return;
+	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "setZoomRatio", "(JF)V", (jlong)session_id,
+					   (jfloat)zoom_ratio);
+}
+
 static int cameraGetHighSpeedConfigs(void *param, const char *camera_id, int32_t *out_quads, int max_configs)
 {
 	(void)param;
@@ -242,6 +251,7 @@ static const struct obs_android_camera_host kCameraHost = {
 	cameraStartHighSpeed,
 	cameraStopHighSpeed,
 	cameraHighSpeedFailed,
+	cameraSetHighSpeedZoom,
 	cameraGetHighSpeedConfigs,
 };
 
