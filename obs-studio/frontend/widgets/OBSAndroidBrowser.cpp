@@ -14,6 +14,8 @@ struct BrowserHandle {
 	jshortArray audioScratch = nullptr;
 	jsize audioScratchShorts = 0;
 	jintArray audioFormat = nullptr;
+	obs_android_browser_audio_cb audioCallback = nullptr;
+	void *audioParam = nullptr;
 };
 static void *createBrowser(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
 			   bool transparent, bool rerouteAudio, bool desktopMode, bool fitWidth)
@@ -34,6 +36,51 @@ static void *createBrowser(uint32_t texture, uint32_t width, uint32_t height, co
 		return nullptr;
 	}
 	return new BrowserHandle{object};
+}
+
+static void JNICALL onBrowserPcm(JNIEnv *env, jclass, jlong sink, jshortArray samples, jint frames, jint rate)
+{
+	constexpr jsize maxFrames = 1024;
+	if (!sink || !samples || frames <= 0 || frames > maxFrames || rate < 8000 || rate > 192000 ||
+	    env->GetArrayLength(samples) < frames * 2)
+		return;
+
+	int16_t pcm[maxFrames * 2];
+	env->GetShortArrayRegion(samples, 0, frames * 2, pcm);
+	auto *h = reinterpret_cast<BrowserHandle *>(sink);
+	h->audioCallback(h->audioParam, pcm, uint32_t(frames), uint32_t(rate));
+}
+
+static bool registerBrowserAudioNative()
+{
+	QJniEnvironment env;
+	jclass cls = env.findClass(hostClass);
+	if (!cls) {
+		env.checkAndClearExceptions();
+		return false;
+	}
+	static const JNINativeMethod method = {
+		"nativeOnPcm", "(J[SII)V", reinterpret_cast<void *>(onBrowserPcm),
+	};
+	if (env->RegisterNatives(cls, &method, 1) < 0) {
+		env.checkAndClearExceptions();
+		return false;
+	}
+	return true;
+}
+
+static void *createBrowserWithAudio(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
+				    bool transparent, bool desktopMode, bool fitWidth, obs_android_browser_audio_cb cb,
+				    void *param)
+{
+	auto *h = static_cast<BrowserHandle *>(
+		createBrowser(texture, width, height, url, css, transparent, true, desktopMode, fitWidth));
+	if (h) {
+		h->audioCallback = cb;
+		h->audioParam = param;
+		h->object.callMethod<void>("setNativeAudioSink", "(J)V", reinterpret_cast<jlong>(h));
+	}
+	return h;
 }
 /* Reader mode: the Java side keeps the Image alive for two acquisitions, so the
  * AHardwareBuffer stays valid while OBS binds and samples it. Nothing is copied
@@ -151,6 +198,7 @@ static uint32_t readBrowserAudio(void *ptr, int16_t *out, uint32_t max_frames, u
 static void destroyBrowser(void *ptr)
 {
 	auto *h = static_cast<BrowserHandle *>(ptr);
+	// Java clears the sink under the same monitor used by nativeOnPcm.
 	h->object.callMethod<void>("close");
 	QJniEnvironment env;
 	if (env.jniEnv()) {
@@ -169,9 +217,13 @@ static const obs_android_browser_host host = {
 bool OBSAndroidBrowserInit()
 {
 	obs_android_set_browser_host(&host);
+	if (!registerBrowserAudioNative())
+		return false;
+	obs_android_set_browser_audio_factory(createBrowserWithAudio);
 	return true;
 }
 void OBSAndroidBrowserShutdown()
 {
+	obs_android_set_browser_audio_factory(nullptr);
 	obs_android_set_browser_host(nullptr);
 }

@@ -190,9 +190,24 @@ public final class ObsBrowserHost {
     private final int[] binding = new int[1]; // update() is synchronized; no per-frame allocation.
     private final Context context;
     private final Object audioLock = new Object();
+    private long nativeAudioSink;
+    private short[] audioPacket;
+    // The pull API uses this ring when no native sink is attached.
     private short[] audioRing;
     private int audioHead, audioTail, audioFilled, audioSampleRate;
     private final boolean audioReroute;
+
+    private static native void nativeOnPcm(long sink, short[] pcm, int frames, int sampleRate);
+
+    public void setNativeAudioSink(long sink) {
+        synchronized (audioLock) {
+            if (closed)
+                return;
+            audioRing = null;
+            audioHead = audioTail = audioFilled = 0;
+            nativeAudioSink = sink;
+        }
+    }
 
     private final class AudioBridge {
         private void pushFrameLocked(short left, short right) {
@@ -235,6 +250,17 @@ public final class ObsBrowserHost {
             synchronized (audioLock) {
                 if (closed)
                     return;
+                if (nativeAudioSink != 0) {
+                    if (audioPacket == null)
+                        audioPacket = new short[AUDIO_PACKET_FRAMES * AUDIO_CHANNELS];
+                    for (int f = 0; f < frames; f++) {
+                        audioPacket[f * 2] = readPcmSample(bytes, f, 0, channels);
+                        audioPacket[f * 2 + 1] = channels == 1 ? audioPacket[f * 2]
+                                : readPcmSample(bytes, f, 1, channels);
+                    }
+                    nativeOnPcm(nativeAudioSink, audioPacket, frames, sampleRate);
+                    return;
+                }
                 if (audioRing == null || audioSampleRate != sampleRate) {
                     // Each drain reports one rate. Drop queued frames from the previous format.
                     audioRing = new short[(sampleRate / 2) * AUDIO_CHANNELS];
@@ -859,6 +885,8 @@ public final class ObsBrowserHost {
         if (closed) return;
         closed = true;
         synchronized (audioLock) {
+            nativeAudioSink = 0;
+            audioPacket = null;
             audioHead = 0;
             audioTail = 0;
             audioFilled = 0;

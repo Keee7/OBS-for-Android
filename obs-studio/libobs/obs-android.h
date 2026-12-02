@@ -345,6 +345,17 @@ EXPORT void obs_android_set_browser_host(const struct obs_android_browser_host *
 EXPORT void *obs_android_browser_create(uint32_t texture, uint32_t width, uint32_t height, const char *url,
 					const char *css, bool transparent, bool reroute_audio, bool desktop_mode,
 					bool fit_width);
+/* PCM is interleaved stereo and belongs to the host until the callback returns.
+ * Only enqueue or copy it in the callback. Destroying the host waits for in-flight callbacks. */
+typedef void (*obs_android_browser_audio_cb)(void *param, const int16_t *pcm, uint32_t frames, uint32_t rate);
+typedef void *(*obs_android_browser_create_with_audio_fn)(uint32_t texture, uint32_t width, uint32_t height,
+							 const char *url, const char *css, bool transparent,
+							 bool desktop_mode, bool fit_width,
+							 obs_android_browser_audio_cb cb, void *param);
+EXPORT void obs_android_set_browser_audio_factory(obs_android_browser_create_with_audio_fn create);
+EXPORT void *obs_android_browser_create_with_audio(uint32_t texture, uint32_t width, uint32_t height, const char *url,
+						   const char *css, bool transparent, bool desktop_mode,
+						   bool fit_width, obs_android_browser_audio_cb cb, void *param);
 /* Reader mode only; see the host struct. */
 EXPORT void *obs_android_browser_take_buffer(void *handle);
 /* -1: failed; 0: no new frame; 1: matrix updated. */
