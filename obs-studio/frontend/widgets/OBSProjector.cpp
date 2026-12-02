@@ -72,12 +72,6 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	setWindowIcon(QIcon::fromTheme("obs", QIcon(":/res/images/obs.png")));
 #endif
 
-	if (monitor == -1) {
-		resize(defaultProjectorSize(this));
-	} else {
-		SetMonitor(monitor);
-	}
-
 	if (source) {
 		UpdateProjectorTitle(QT_UTF8(obs_source_get_name(source)));
 	} else {
@@ -121,10 +115,16 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 
 	ready = true;
 
+	if (monitor == -1) {
+		resize(defaultProjectorSize(this));
+	} else {
+		SetMonitor(monitor);
+	}
+
 	show();
 
 #ifdef __ANDROID__
-	/* "新窗口"投影仪的几何要在 show() 之后补一次才生效：构造函数里那句 resize(480,270) 是在
+	/* "新窗口"投影仪的几何要在 show() 之后补一次才生效：构造函数里的初次 resize() 是在
 	 * show 之前跑的，Android 平台插件会把它丢掉 —— 实测（2026-09-06 19:34，dumpsys activity top 的
 	 * View Hierarchy）那个窗拿到的是 0,0-1600,1000 整屏，且 isMaximized() 为真（投影仪菜单因此
 	 * 少掉"调整窗口以适配内容"那一行）。同一个尺寸在 show 之后设就生效：OpenWindowedProjector()
