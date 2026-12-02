@@ -2181,6 +2181,63 @@ static bool frame_is_black(const uint8_t *buf, size_t len, int bpp)
 	return true;
 }
 
+/* JFIF Rec.601 完整范围 YCbCr -> RGB 阈值判定：任一重建通道 R/G/B >= 30 视为有内容，
+ * 与旧 BGRA 路径保持一致，避免低亮度饱和蓝/红（如纯蓝 Y=23、Cb=228）被误判为黑屏。 */
+static inline bool yuv_pixel_is_nonblack(uint8_t yv, uint8_t uv, uint8_t vv)
+{
+	if (yv >= 30)
+		return true;
+	const int y = (int)yv;
+	const int cb = (int)uv - 128;
+	const int cr = (int)vv - 128;
+	const int r = y + ((359 * cr + 128) >> 8);
+	const int g = y - ((88 * cb + 183 * cr + 128) >> 8);
+	const int b = y + ((454 * cb + 128) >> 8);
+	return r >= 30 || g >= 30 || b >= 30;
+}
+
+static bool mjpeg_frame_is_black(const struct android_mjpeg_frame *f)
+{
+	if (!f || !f->data[0] || f->width <= 0 || f->height <= 0)
+		return true;
+	if (!f->used_yuv)
+		return frame_is_black(f->data[0], f->plane_bytes[0], 4);
+	if (f->planes < 3 || !f->data[1] || !f->data[2])
+		return frame_is_black(f->data[0], f->plane_bytes[0], 1);
+
+	const int sx = (f->format == VIDEO_FORMAT_I420 || f->format == VIDEO_FORMAT_I422) ? 1 : 0;
+	const int sy = (f->format == VIDEO_FORMAT_I420) ? 1 : 0;
+	const size_t y_stride = f->linesize[0];
+	const size_t u_stride = f->linesize[1];
+	const size_t v_stride = f->linesize[2];
+	const size_t w = (size_t)f->width;
+	const size_t h = (size_t)f->height;
+	const size_t max_cx = (w - 1) >> sx;
+
+	/* 按 16 像素步长全帧采样，与旧 BGRA 路径 64 字节（16 像素）采样密度一致。 */
+	size_t px_start = 0;
+	for (size_t py = 0; py < h; py++) {
+		const size_t cy = py >> sy;
+		const size_t y_row_off = py * y_stride;
+		const size_t u_row_off = cy * u_stride;
+		const size_t v_row_off = cy * v_stride;
+		if (y_row_off + w > f->plane_bytes[0] || u_row_off + max_cx >= f->plane_bytes[1] ||
+		    v_row_off + max_cx >= f->plane_bytes[2])
+			break;
+		const uint8_t *y_row = f->data[0] + y_row_off;
+		const uint8_t *u_row = f->data[1] + u_row_off;
+		const uint8_t *v_row = f->data[2] + v_row_off;
+		size_t px = px_start;
+		for (; px < w; px += 16) {
+			const size_t cx = px >> sx;
+			if (yuv_pixel_is_nonblack(y_row[px], u_row[cx], v_row[cx]))
+				return false;
+		}
+		px_start = px - w;
+	}
+	return true;
+}
+
 static bool frame_timestamp(struct uvc_source *s, uint64_t received_ns, bool has_pts, uint32_t pts,
 			    uint32_t clock_freq, bool same_batch_hint, uint64_t *out_ts);
 
@@ -2226,16 +2283,27 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 			}
 			uint64_t fy = 0;
 			unsigned my = 0;
+			bool has_color = false;
+			const bool has_uv = f->planes >= 3 && f->data[1] && f->data[2];
+			const int shift_x = (f->format == VIDEO_FORMAT_I420 || f->format == VIDEO_FORMAT_I422) ? 1 : 0;
+			const int shift_y = (f->format == VIDEO_FORMAT_I420) ? 1 : 0;
 			for (int yy = 0; yy < h; yy++) {
 				const uint8_t *row = y_plane + (size_t)yy * y_stride;
+				const uint8_t *u_row =
+					has_uv ? f->data[1] + (size_t)(yy >> shift_y) * f->linesize[1] : NULL;
+				const uint8_t *v_row =
+					has_uv ? f->data[2] + (size_t)(yy >> shift_y) * f->linesize[2] : NULL;
 				for (int xx = 0; xx < w; xx++) {
 					const uint8_t v = row[xx];
 					fy += v;
 					if (v > my)
 						my = v;
+					if (!has_color && has_uv &&
+					    yuv_pixel_is_nonblack(v, u_row[xx >> shift_x], v_row[xx >> shift_x]))
+						has_color = true;
 				}
 			}
-			const bool black = my < 30;
+			const bool black = has_uv ? !has_color : (my < 30);
 			blog(LOG_INFO,
 			     "uvc: 像素探针 帧#%llu（%s）中心均值 Y=%llu | 全帧均值 Y=%llu 全帧峰值 Y=%u%s"
 			     "（showing=%d active=%d）",
@@ -3753,14 +3821,14 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 
 	if (!s->requested_interval && !raw_low_latency(s) && !ctx->yuyv_fallback_done &&
 	    (mode->kind == MODE_MJPEG || mode->kind == MODE_NV12)) {
-		const uint8_t *fb = mode->kind == MODE_MJPEG ? ctx->mjpeg_frame.data[0] : st->frame_buf;
-		const size_t fl =
-			mode->kind == MODE_MJPEG ? ctx->mjpeg_frame.plane_bytes[0] : (size_t)mode->w * mode->h;
-		const int bpp = (mode->kind == MODE_MJPEG && !ctx->mjpeg_frame.used_yuv) ? 4 : 1;
 		if (!ctx->black_win_start)
 			ctx->black_win_start = ctx->last_frame_ns;
 		ctx->black_checked++;
-		if (fb && fl > 0 && frame_is_black(fb, fl, bpp))
+		const bool is_black = mode->kind == MODE_MJPEG
+					      ? mjpeg_frame_is_black(&ctx->mjpeg_frame)
+					      : (st->frame_buf && (size_t)mode->w * mode->h > 0 &&
+						 frame_is_black(st->frame_buf, (size_t)mode->w * mode->h, 1));
+		if (is_black)
 			ctx->black_frames++;
 		if (ctx->last_frame_ns - ctx->black_win_start >= 3000000000ULL) {
 			ctx->yuyv_fallback_done = true;
