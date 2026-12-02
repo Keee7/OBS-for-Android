@@ -15,6 +15,10 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
+
 #include "obs-scripting-lua.h"
 #include <util/platform.h>
 #include <util/base.h>
@@ -1355,6 +1359,22 @@ void obs_lua_load(void)
 	if (relative_script_path)
 		add_package_cpath(&package_cpath, relative_script_path);
 	bfree(relative_script_path);
+#endif
+
+#ifdef __ANDROID__
+	{
+		Dl_info dli;
+		if (dladdr((void *)obs_lua_load, &dli) && dli.dli_fname) {
+			const char *slash = strrchr(dli.dli_fname, '/');
+			if (slash && slash > dli.dli_fname) {
+				struct dstr libdir = {0};
+				dstr_ncopy(&libdir, dli.dli_fname, (size_t)(slash - dli.dli_fname));
+				add_package_cpath(&package_cpath, libdir.array);
+				dstr_catf(&package_cpath, " .. \";\" .. \"%s\" .. \"/lib?." SO_EXT "\"", libdir.array);
+				dstr_free(&libdir);
+			}
+		}
+	}
 #endif
 
 	add_package_cpath(&package_cpath, SCRIPT_DIR);

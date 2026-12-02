@@ -34,7 +34,11 @@ if(ENABLE_SCRIPTING_LUA)
     PROPERTIES COMPILE_OPTIONS $<$<COMPILE_LANG_AND_ID:C,AppleClang,Clang>:-Wno-error=shorten-64-to-32>
   )
 
-  target_link_libraries(obs-scripting PRIVATE Luajit::Luajit)
+  if(OS_ANDROID)
+    target_link_libraries(obs-scripting PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,Luajit::Luajit>)
+  else()
+    target_link_libraries(obs-scripting PRIVATE Luajit::Luajit)
+  endif()
 else()
   target_disable_feature(obs-scripting "Lua scripting support")
 endif()

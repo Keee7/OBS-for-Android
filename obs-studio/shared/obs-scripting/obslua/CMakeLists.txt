@@ -36,10 +36,18 @@ target_compile_definitions(
   PRIVATE SWIG_TYPE_TABLE=obslua SWIG_LUA_INTERPRETER_NO_DEBUG $<$<BOOL:${ENABLE_FRONTEND}>:ENABLE_FRONTEND>
 )
 
-target_link_libraries(
-  obslua
-  PRIVATE OBS::cstrcache OBS::libobs OBS::scripting Luajit::Luajit $<$<BOOL:${ENABLE_FRONTEND}>:OBS::frontend-api>
-)
+if(OS_ANDROID)
+  target_link_libraries(
+    obslua
+    PRIVATE OBS::cstrcache OBS::libobs OBS::scripting $<$<BOOL:${ENABLE_FRONTEND}>:OBS::frontend-api>
+  )
+  target_include_directories(obslua PRIVATE $<TARGET_PROPERTY:Luajit::Luajit,INTERFACE_INCLUDE_DIRECTORIES>)
+else()
+  target_link_libraries(
+    obslua
+    PRIVATE OBS::cstrcache OBS::libobs OBS::scripting Luajit::Luajit $<$<BOOL:${ENABLE_FRONTEND}>:OBS::frontend-api>
+  )
+endif()
 
 set_property(
   TARGET obslua
@@ -52,3 +60,6 @@ set_property(
 )
 
 set_target_properties_obs(obslua PROPERTIES FOLDER scripting XCODE_ATTRIBUTE_STRIP_STYLE non-global)
+if(OS_ANDROID)
+  set_target_properties(obslua PROPERTIES PREFIX "lib")
+endif()

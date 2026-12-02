@@ -27,6 +27,7 @@ target_sources(
     $<$<PLATFORM_ID:Darwin>:auto-scene-switcher-osx.mm>
     $<$<PLATFORM_ID:Linux,FreeBSD,OpenBSD>:auto-scene-switcher-nix.cpp>
     $<$<PLATFORM_ID:Windows>:auto-scene-switcher-win.cpp>
+    $<$<BOOL:${OS_ANDROID}>:auto-scene-switcher-android.cpp>
     $<$<PLATFORM_ID:Windows>:captions-handler.cpp>
     $<$<PLATFORM_ID:Windows>:captions-handler.hpp>
     $<$<PLATFORM_ID:Windows>:captions-mssapi-stream.cpp>
