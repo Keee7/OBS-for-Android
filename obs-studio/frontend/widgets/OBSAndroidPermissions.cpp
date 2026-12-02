@@ -134,16 +134,16 @@ static void onAndroidApplicationChanged(Qt::ApplicationState state)
 
 static const char kCameraHighSpeedClass[] = "com/obsproject/studio/ObsCameraHighSpeedHost";
 
-static bool cameraStartHighSpeed(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
-				 int32_t fps_hi)
+static int64_t cameraStartHighSpeed(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
+				    int32_t fps_hi)
 {
 	(void)param;
 	if (!camera_id || !*camera_id || !native_window)
-		return false;
+		return 0;
 	const QJniObject ctx = obsAndroidContext();
 	if (!ctx.isValid()) {
 		blog(LOG_WARNING, "OBSAndroidPermissions: 启动高速相机失败：QtNative.getContext() 返回空");
-		return false;
+		return 0;
 	}
 
 	QJniEnvironment env;
@@ -152,35 +152,50 @@ static bool cameraStartHighSpeed(void *param, const char *camera_id, void *nativ
 	if (!surface) {
 		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 ANativeWindow_toSurface 返回空（window=%p）",
 		     native_window);
-		return false;
+		return 0;
 	}
 
 	const QJniObject jid = QJniObject::fromString(QString::fromUtf8(camera_id));
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(
+	const jlong session_id = QJniObject::callStaticMethod<jlong>(
 		kCameraHighSpeedClass, "start",
-		"(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;II)Z", ctx.object<jobject>(),
+		"(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;II)J", ctx.object<jobject>(),
 		jid.object<jstring>(), surface, (jint)fps_lo, (jint)fps_hi);
 
-	if (!ok) {
-		const QJniObject err = QJniObject::callStaticObjectMethod(kCameraHighSpeedClass, "lastError",
-									  "()Ljava/lang/String;");
-		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机启动失败（id='%s' fps=%d-%d）：%s", camera_id,
-		     (int)fps_lo, (int)fps_hi,
-		     err.isValid() ? err.toString().toUtf8().constData() : "(无详情)");
+	if (session_id <= 0) {
+		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机启动被拒（id='%s' fps=%d-%d）", camera_id,
+		     (int)fps_lo, (int)fps_hi);
 		QJniObject(surface).callMethod<void>("release", "()V");
 	}
 
 	if (env->GetObjectRefType(surface) == JNILocalRefType)
 		env->DeleteLocalRef(surface);
-	return ok != 0;
+	return (int64_t)session_id;
 }
 
-static void cameraStopHighSpeed(void *param, const char *reason)
+static void cameraStopHighSpeed(void *param, int64_t session_id, const char *reason)
 {
 	(void)param;
+	if (session_id <= 0)
+		return;
 	const QJniObject why = QJniObject::fromString(QString::fromUtf8(reason ? reason : ""));
-	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "stop", "(Ljava/lang/String;)V",
-					   why.object<jstring>());
+	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "stop", "(JLjava/lang/String;)V",
+					   (jlong)session_id, why.object<jstring>());
+}
+
+static bool cameraHighSpeedFailed(void *param, int64_t session_id)
+{
+	(void)param;
+	if (session_id <= 0)
+		return true;
+	const jboolean failed =
+		QJniObject::callStaticMethod<jboolean>(kCameraHighSpeedClass, "isFailed", "(J)Z", (jlong)session_id);
+	if (failed) {
+		const QJniObject err = QJniObject::callStaticObjectMethod(
+			kCameraHighSpeedClass, "lastError", "(J)Ljava/lang/String;", (jlong)session_id);
+		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 session#%lld 异步失败：%s",
+		     (long long)session_id, err.isValid() ? err.toString().toUtf8().constData() : "(无详情)");
+	}
+	return failed != 0;
 }
 
 static int cameraGetHighSpeedConfigs(void *param, const char *camera_id, int32_t *out_quads, int max_configs)
@@ -226,6 +241,7 @@ static const struct obs_android_camera_host kCameraHost = {
 	cameraCaptureAllowed,
 	cameraStartHighSpeed,
 	cameraStopHighSpeed,
+	cameraHighSpeedFailed,
 	cameraGetHighSpeedConfigs,
 };
 

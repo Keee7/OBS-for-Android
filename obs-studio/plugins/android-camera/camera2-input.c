@@ -147,7 +147,7 @@ struct camera2_stream {
 	AImageReader *gpu_reader;
 	ANativeWindow *gpu_window;
 	bool gpu_mode;
-	bool high_speed_active;
+	int64_t high_speed_id;
 	int32_t gpu_format;
 
 	ACameraDevice *device;
@@ -175,6 +175,7 @@ struct camera2_source {
 	volatile long color_space_pref; // enum video_colorspace
 	volatile long color_range_pref; // enum video_range_type
 	volatile long gpu_passthrough_pref;
+	volatile long high_speed_disabled;
 	uint8_t *chroma;
 	size_t chroma_capacity;
 
@@ -1159,7 +1160,7 @@ static bool should_use_gpu_passthrough(const struct camera2_source *c)
  * close_capture_locked 收尾，"半开"这种状态留不到外面来）。 */
 static bool capture_is_open(const struct camera2_source *c)
 {
-	return c->s.img.reader || c->s.gpu_reader || c->s.high_speed_active || c->s.device || c->s.session ||
+	return c->s.img.reader || c->s.gpu_reader || c->s.high_speed_id > 0 || c->s.device || c->s.session ||
 	       c->s.request;
 }
 
@@ -1175,15 +1176,15 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 {
 	struct camera2_stream *s = &c->s;
 
-	if (!s->img.reader && !s->gpu_reader && !s->high_speed_active && !s->device && !s->session && !s->request)
+	if (!s->img.reader && !s->gpu_reader && s->high_speed_id <= 0 && !s->device && !s->session && !s->request)
 		return;
 
 	os_atomic_set_long(&c->gpu_active, 0);
 	os_atomic_set_long(&s->img.shutting_down, 1);
 
-	if (s->high_speed_active) {
-		obs_android_camera_stop_high_speed(why);
-		s->high_speed_active = false;
+	if (s->high_speed_id > 0) {
+		obs_android_camera_stop_high_speed(s->high_speed_id, why);
+		s->high_speed_id = 0;
 	}
 
 	if (s->session) {
@@ -1302,7 +1303,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
 	int32_t hs_lo = 0, hs_hi = 0;
 	bool want_hs = false;
-	if (want_gpu && obs_android_camera_high_speed_ready()) {
+	if (want_gpu && !os_atomic_load_long(&c->high_speed_disabled) && obs_android_camera_high_speed_ready()) {
 		if (c->fps_lo_pref > 0 && c->fps_hi_pref > 0) {
 			if (!caps_has_fps(&caps, c->fps_lo_pref, c->fps_hi_pref) &&
 			    caps_has_high_speed(&caps, w, h, c->fps_lo_pref, c->fps_hi_pref)) {
@@ -1338,8 +1339,9 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			c->gpu_last_render_ns = os_gettime_ns();
 			pthread_mutex_unlock(&c->gpu_mx);
 
-			if (obs_android_camera_start_high_speed(cam.raw, win, hs_lo, hs_hi)) {
-				s->high_speed_active = true;
+			const int64_t hs_id = obs_android_camera_start_high_speed(cam.raw, win, hs_lo, hs_hi);
+			if (hs_id > 0) {
+				s->high_speed_id = hs_id;
 				s->width = w;
 				s->height = h;
 				s->fps_lo = hs_lo;
@@ -1361,10 +1363,11 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 				}
 
 				blog(LOG_INFO,
-				     "android-camera: 源 '%s' 开始采集 —— 路径=GPU直通(高速会话) 相机='%s' %s 转角=%d° "
-				     "尺寸=%dx%d 帧率=%d-%d（Java高速桥接） 格式=PRIVATE 缓冲 maxImages=%d 画面旋转=%d°",
-				     obs_source_get_name(c->source), cam.id, facing_name(cam.facing), cam.orientation,
-				     (int)w, (int)h, (int)s->fps_lo, (int)s->fps_hi, MAX_IMAGES, c->rotation);
+				     "android-camera: 源 '%s' 开始采集 —— 路径=GPU直通(高速会话#%lld) 相机='%s' %s 转角=%d° "
+				     "尺寸=%dx%d 帧率=%d-%d（Java异步高速桥接） 格式=PRIVATE 缓冲 maxImages=%d 画面旋转=%d°",
+				     obs_source_get_name(c->source), (long long)hs_id, cam.id, facing_name(cam.facing),
+				     cam.orientation, (int)w, (int)h, (int)s->fps_lo, (int)s->fps_hi, MAX_IMAGES,
+				     c->rotation);
 
 				os_atomic_set_long(&c->rotation_atomic, c->rotation);
 				obs_source_set_async_rotation(c->source, c->rotation);
@@ -1373,6 +1376,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			blog(LOG_WARNING,
 			     "android-camera: 高速会话（%dx%d @ %d-%d fps）启动失败，回退普通采集会话", (int)w,
 			     (int)h, (int)hs_lo, (int)hs_hi);
+			os_atomic_set_long(&c->high_speed_disabled, 1);
 			close_capture_locked(c, "高速会话失败回退");
 		} else {
 			if (reader)
@@ -1950,9 +1954,14 @@ static void camera2_video_tick(void *data, float seconds)
 		return;
 	}
 
-	/* 1.5) GPU 运行时回退、去隔行/异步滤镜兼容与隐藏源排空。 */
+	/* 1.5) GPU 运行时回退、高速会话异步失败回退、去隔行/异步滤镜兼容与隐藏源排空。 */
 	if (capture_is_open(c)) {
-		if (os_atomic_load_long(&c->gpu_fallback_pending)) {
+		if (c->s.high_speed_id > 0 && obs_android_camera_high_speed_failed(c->s.high_speed_id)) {
+			blog(LOG_WARNING, "android-camera: 源 '%s' 高速会话#%lld 异步失败，自动回退普通采集会话",
+			     obs_source_get_name(c->source), (long long)c->s.high_speed_id);
+			os_atomic_set_long(&c->high_speed_disabled, 1);
+			close_capture(c, "高速会话异步失败回退");
+		} else if (os_atomic_load_long(&c->gpu_fallback_pending)) {
 			os_atomic_set_long(&c->gpu_fallback_pending, 0);
 			close_capture(c, "GPU直通回退CPU");
 		} else if (os_atomic_load_long(&c->gpu_active) && has_deinterlacing(c->source)) {
@@ -2014,18 +2023,26 @@ static void camera2_video_tick(void *data, float seconds)
 	 *    限量：连着失联只报前三次，之后一句收尾，免得真坏了就把日志刷满。 */
 	if (capture_is_open(c) && now - c->last_alive_ns > FRAME_STALL_NS) {
 		const unsigned silent_ms = (unsigned)((now - c->last_alive_ns) / 1000000ULL);
-		if (c->stall_count < 3)
-			blog(LOG_WARNING, "android-camera: 源 '%s' 已 %u ms 未收到新帧（第 %u 次），正在重启采集",
-			     obs_source_get_name(c->source), silent_ms, c->stall_count + 1);
-		else if (c->stall_count == 3)
-			blog(LOG_WARNING, "android-camera: 源 '%s' 持续超时无新帧，后续将抑制重复告警",
-			     obs_source_get_name(c->source));
-		c->stall_count++;
-		close_capture(c, "失联");
-		char ms_buf[16];
-		snprintf(ms_buf, sizeof(ms_buf), "%u", silent_ms);
-		const char *args[] = {ms_buf};
-		set_error_key(c, "Err.Stalled", args, 1);
+		if (c->s.high_speed_id > 0 && c->frames_out == 0) {
+			blog(LOG_WARNING,
+			     "android-camera: 源 '%s' 高速会话#%lld 启动 %u ms 无首帧，取消高速会话并回退普通采集",
+			     obs_source_get_name(c->source), (long long)c->s.high_speed_id, silent_ms);
+			os_atomic_set_long(&c->high_speed_disabled, 1);
+			close_capture(c, "高速会话超时回退");
+		} else {
+			if (c->stall_count < 3)
+				blog(LOG_WARNING, "android-camera: 源 '%s' 已 %u ms 未收到新帧（第 %u 次），正在重启采集",
+				     obs_source_get_name(c->source), silent_ms, c->stall_count + 1);
+			else if (c->stall_count == 3)
+				blog(LOG_WARNING, "android-camera: 源 '%s' 持续超时无新帧，后续将抑制重复告警",
+				     obs_source_get_name(c->source));
+			c->stall_count++;
+			close_capture(c, "失联");
+			char ms_buf[16];
+			snprintf(ms_buf, sizeof(ms_buf), "%u", silent_ms);
+			const char *args[] = {ms_buf};
+			set_error_key(c, "Err.Stalled", args, 1);
+		}
 		/* 不回 return：接着让第 4 支试一次重开。arm_watchdog 在开成功时才挂，
 		 * 所以这里不会当场又判一次失联（那时 capture_is_open 已经是 false）。 */
 	}
@@ -2221,6 +2238,8 @@ static void camera2_update(void *data, obs_data_t *settings)
 
 	if (id_changed || facing_changed || size_changed)
 		os_atomic_set_long(&c->gpu_disabled, 0);
+	if (id_changed || facing_changed || size_changed || fps_changed)
+		os_atomic_set_long(&c->high_speed_disabled, 0);
 
 	const bool want_gpu = should_use_gpu_passthrough(c);
 	const bool mode_changed = capture_is_open(c) && (want_gpu != was_gpu);
@@ -2321,11 +2340,20 @@ static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *m
 
 	char auto_size[128];
 	{
-		char mw[16], mh[16];
-		snprintf(mw, sizeof(mw), "%d", CAP_MAX_WIDTH);
-		snprintf(mh, sizeof(mh), "%d", CAP_MAX_HEIGHT);
-		const char *args[] = {mw, mh};
-		format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoMax", args, 2);
+		int32_t auto_w = 0, auto_h = 0;
+		if (have_caps && caps_pick_auto_size(&sel, &caps, &auto_w, &auto_h) && auto_w > 0 && auto_h > 0) {
+			char aw[16], ah[16];
+			snprintf(aw, sizeof(aw), "%d", (int)auto_w);
+			snprintf(ah, sizeof(ah), "%d", (int)auto_h);
+			const char *args[] = {aw, ah};
+			format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoResolved", args, 2);
+		} else {
+			char mw[16], mh[16];
+			snprintf(mw, sizeof(mw), "%d", CAP_MAX_WIDTH);
+			snprintf(mh, sizeof(mh), "%d", CAP_MAX_HEIGHT);
+			const char *args[] = {mw, mh};
+			format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoMax", args, 2);
+		}
 	}
 
 	if (have_caps && caps.num_sizes > 0) {
@@ -2345,7 +2373,28 @@ static void populate_camera_cap_props(obs_properties_t *props, ACameraManager *m
 	}
 
 	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
-		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
+		char auto_fps[128];
+		int32_t auto_lo = 0, auto_hi = 0;
+		bool have_auto_fps = caps_pick_auto_fps(&caps, &auto_lo, &auto_hi);
+		if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0) {
+			const int32_t canvas_fps = obs_canvas_target_fps();
+			int32_t hs_lo = 0, hs_hi = 0;
+			if (canvas_fps > auto_hi &&
+			    caps_pick_auto_high_speed(&caps, eff_w, eff_h, canvas_fps, &hs_lo, &hs_hi)) {
+				auto_lo = hs_lo;
+				auto_hi = hs_hi;
+				have_auto_fps = true;
+			}
+		}
+		if (have_auto_fps && auto_lo > 0 && auto_hi > 0) {
+			char fps_range[32];
+			snprintf(fps_range, sizeof(fps_range), "%d-%d", (int)auto_lo, (int)auto_hi);
+			const char *args[] = {fps_range};
+			format_locale_args(auto_fps, sizeof(auto_fps), "FrameRate.AutoResolved", args, 1);
+			obs_property_list_add_string(fpsl, auto_fps, "");
+		} else {
+			obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
+		}
 		for (int i = 0; i < caps.num_fps; i++) {
 			char label[128];
 			char val[24];
@@ -2499,7 +2548,7 @@ static obs_properties_t *camera2_properties(void *data)
 		else
 			snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
 				 mode_text);
-		if ((c->s.img.reader || c->s.gpu_reader) && (c->s.session || c->s.high_speed_active)) {
+		if ((c->s.img.reader || c->s.gpu_reader) && (c->s.session || c->s.high_speed_id > 0)) {
 			char wb[16], hb[16], fob[24], fdb[24];
 			snprintf(wb, sizeof(wb), "%d", (int) c->s.width);
 			snprintf(hb, sizeof(hb), "%d", (int) c->s.height);

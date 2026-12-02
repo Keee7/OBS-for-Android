@@ -22,47 +22,78 @@ import android.view.Surface;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Lightweight Camera2 Constrained High-Speed Capture Session bridge.
+ * Lightweight, non-blocking, per-session Camera2 Constrained High-Speed bridge.
  *
- * Android Camera2 NDK does not expose createConstrainedHighSpeedCaptureSession /
- * SESSION_HIGH_SPEED. The native android-camera plugin creates an AImageReader
- * (AIMAGE_FORMAT_PRIVATE + GPU_SAMPLED_IMAGE) and passes its ANativeWindow through
- * the libobs camera host bus; the frontend converts it via ANativeWindow_toSurface()
- * and hands it here so high-speed frames (60/120/240 fps) feed directly into the
- * existing zero-copy GPU passthrough pipeline.
+ * Each start() allocates an independent session ID so multiple Camera2 sources
+ * never close each other. openCamera() and createCaptureSession() run
+ * asynchronously on a dedicated HandlerThread so OBS's video thread is never
+ * blocked; if stop(id, ...) is called while open/configure is still in flight,
+ * late onOpened()/onConfigured() callbacks immediately close the late
+ * CameraDevice/CameraCaptureSession without leaking hardware handles.
  */
 public final class ObsCameraHighSpeedHost {
     private static final String TAG = "ObsCamHS";
-    private static final long TIMEOUT_MS = 5000L;
 
-    private static final Object LOCK = new Object();
+    private static final Object THREAD_LOCK = new Object();
     private static HandlerThread sThread;
     private static Handler sHandler;
-    private static CameraDevice sDevice;
-    private static CameraConstrainedHighSpeedCaptureSession sSession;
-    private static Surface sSurface;
-    private static volatile String sLastError = "";
+
+    private static final AtomicLong NEXT_ID = new AtomicLong(0);
+    private static final ConcurrentHashMap<Long, SessionState> SESSIONS = new ConcurrentHashMap<>();
+
+    private static final class SessionState {
+        final long id;
+        final String cameraId;
+        final int fpsLo;
+        final int fpsHi;
+        final Object lock = new Object();
+
+        Surface surface;
+        CameraDevice device;
+        CameraConstrainedHighSpeedCaptureSession session;
+        volatile boolean closed = false;
+        volatile boolean failed = false;
+        volatile String error = "";
+
+        SessionState(long id, String cameraId, Surface surface, int fpsLo, int fpsHi) {
+            this.id = id;
+            this.cameraId = cameraId;
+            this.surface = surface;
+            this.fpsLo = fpsLo;
+            this.fpsHi = fpsHi;
+        }
+    }
 
     private ObsCameraHighSpeedHost() {}
 
     private static Handler ensureHandler() {
-        if (sThread == null || !sThread.isAlive()) {
-            sThread = new HandlerThread("ObsCamHS");
-            sThread.setDaemon(true);
-            sThread.start();
-            sHandler = new Handler(sThread.getLooper());
+        synchronized (THREAD_LOCK) {
+            if (sThread == null || !sThread.isAlive()) {
+                sThread = new HandlerThread("ObsCamHS");
+                sThread.setDaemon(true);
+                sThread.start();
+                sHandler = new Handler(sThread.getLooper());
+            }
+            return sHandler;
         }
-        return sHandler;
     }
 
-    public static String lastError() {
-        return sLastError != null ? sLastError : "";
+    public static String lastError(long sessionId) {
+        final SessionState st = SESSIONS.get(sessionId);
+        return (st != null && st.error != null) ? st.error : "";
+    }
+
+    public static boolean isFailed(long sessionId) {
+        if (sessionId <= 0) {
+            return true;
+        }
+        final SessionState st = SESSIONS.get(sessionId);
+        return st == null || st.failed;
     }
 
     /**
@@ -121,189 +152,231 @@ public final class ObsCameraHighSpeedHost {
         }
     }
 
+    /**
+     * Starts an asynchronous high-speed capture session for one source.
+     * Returns a positive session ID immediately without blocking the caller, or 0 on invalid arguments.
+     * Ownership of {@code surface} is taken only when returning a non-zero ID.
+     */
     @SuppressLint("MissingPermission")
-    public static boolean start(Context ctx, String cameraId, Surface surface, int fpsLo, int fpsHi) {
-        synchronized (LOCK) {
-            stopLocked("restart");
-            sLastError = "";
+    public static long start(Context ctx, String cameraId, Surface surface, int fpsLo, int fpsHi) {
+        if (ctx == null || cameraId == null || cameraId.isEmpty() || surface == null || !surface.isValid()) {
+            Log.w(TAG, "start rejected: invalid arguments (ctx/cameraId/surface)");
+            return 0L;
+        }
+        if (fpsLo <= 0 || fpsHi < fpsLo) {
+            Log.w(TAG, "start rejected: invalid fps range " + fpsLo + "-" + fpsHi);
+            return 0L;
+        }
 
-            if (ctx == null || cameraId == null || cameraId.isEmpty() || surface == null || !surface.isValid()) {
-                sLastError = "invalid arguments (ctx/cameraId/surface)";
-                Log.w(TAG, "start failed: " + sLastError);
-                return false;
+        final CameraManager manager = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+        if (manager == null) {
+            Log.w(TAG, "start rejected: CameraManager unavailable");
+            return 0L;
+        }
+
+        final Handler handler = ensureHandler();
+        final long id = NEXT_ID.incrementAndGet();
+        final SessionState st = new SessionState(id, cameraId, surface, fpsLo, fpsHi);
+        SESSIONS.put(id, st);
+
+        handler.post(() -> openAsync(manager, st, handler));
+        return id;
+    }
+
+    @SuppressLint("MissingPermission")
+    private static void openAsync(CameraManager manager, SessionState st, Handler handler) {
+        synchronized (st.lock) {
+            if (st.closed) {
+                return;
             }
-            if (fpsLo <= 0 || fpsHi < fpsLo) {
-                sLastError = "invalid fps range " + fpsLo + "-" + fpsHi;
-                Log.w(TAG, "start failed: " + sLastError);
-                return false;
-            }
-
-            final CameraManager manager = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
-            if (manager == null) {
-                sLastError = "CameraManager unavailable";
-                Log.w(TAG, "start failed: " + sLastError);
-                return false;
-            }
-
-            final Handler handler = ensureHandler();
-            final Executor executor = handler::post;
-
-            final CountDownLatch openLatch = new CountDownLatch(1);
-            final AtomicReference<CameraDevice> devRef = new AtomicReference<>();
-            final AtomicReference<String> errRef = new AtomicReference<>();
-
-            try {
-                manager.openCamera(cameraId, new CameraDevice.StateCallback() {
-                    @Override
-                    public void onOpened(CameraDevice camera) {
-                        devRef.set(camera);
-                        openLatch.countDown();
-                    }
-
-                    @Override
-                    public void onDisconnected(CameraDevice camera) {
-                        Log.w(TAG, "camera disconnected: " + cameraId);
-                        errRef.compareAndSet(null, "camera disconnected");
-                        try {
-                            camera.close();
-                        } catch (Throwable ignored) {
+        }
+        try {
+            manager.openCamera(st.cameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    Surface targetSurface;
+                    synchronized (st.lock) {
+                        if (st.closed) {
+                            safeCloseDevice(camera);
+                            return;
                         }
-                        openLatch.countDown();
+                        st.device = camera;
+                        targetSurface = st.surface;
                     }
-
-                    @Override
-                    public void onError(CameraDevice camera, int error) {
-                        Log.w(TAG, "camera error=" + error + " id=" + cameraId);
-                        errRef.compareAndSet(null, "camera error=" + error);
-                        try {
-                            camera.close();
-                        } catch (Throwable ignored) {
-                        }
-                        openLatch.countDown();
+                    if (targetSurface == null || !targetSurface.isValid()) {
+                        failSession(st, "surface invalidated before configure");
+                        return;
                     }
-                }, handler);
-            } catch (Throwable t) {
-                sLastError = "openCamera threw: " + t.getMessage();
-                Log.e(TAG, sLastError, t);
-                return false;
-            }
-
-            try {
-                if (!openLatch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                    sLastError = "openCamera timed out";
-                    Log.w(TAG, sLastError);
-                    return false;
+                    configureSessionAsync(st, camera, targetSurface, handler);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                sLastError = "openCamera interrupted";
-                return false;
-            }
 
-            final CameraDevice device = devRef.get();
-            if (device == null) {
-                sLastError = errRef.get() != null ? errRef.get() : "openCamera returned null";
-                Log.w(TAG, "start failed: " + sLastError);
-                return false;
-            }
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    Log.w(TAG, "session#" + st.id + " camera disconnected: " + st.cameraId);
+                    synchronized (st.lock) {
+                        if (st.device == camera) {
+                            st.device = null;
+                        }
+                        if (!st.closed && !st.failed) {
+                            st.error = "camera disconnected";
+                            st.failed = true;
+                        }
+                    }
+                    safeCloseDevice(camera);
+                }
 
-            final CountDownLatch sessLatch = new CountDownLatch(1);
-            final AtomicReference<CameraConstrainedHighSpeedCaptureSession> sessRef = new AtomicReference<>();
-            final AtomicReference<String> sessErr = new AtomicReference<>();
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    Log.w(TAG, "session#" + st.id + " camera error=" + error + " id=" + st.cameraId);
+                    synchronized (st.lock) {
+                        if (st.device == camera) {
+                            st.device = null;
+                        }
+                        if (!st.closed && !st.failed) {
+                            st.error = "camera error=" + error;
+                            st.failed = true;
+                        }
+                    }
+                    safeCloseDevice(camera);
+                }
+            }, handler);
+        } catch (Throwable t) {
+            failSession(st, "openCamera threw: " + t.getMessage());
+        }
+    }
 
-            try {
-                final OutputConfiguration outCfg = new OutputConfiguration(surface);
-                final SessionConfiguration sessCfg = new SessionConfiguration(
-                        SessionConfiguration.SESSION_HIGH_SPEED,
-                        Collections.singletonList(outCfg),
-                        executor,
-                        new CameraCaptureSession.StateCallback() {
-                            @Override
-                            public void onConfigured(CameraCaptureSession session) {
-                                if (session instanceof CameraConstrainedHighSpeedCaptureSession) {
-                                    sessRef.set((CameraConstrainedHighSpeedCaptureSession) session);
-                                } else {
-                                    sessErr.set("session is not CameraConstrainedHighSpeedCaptureSession");
-                                    try {
-                                        session.close();
-                                    } catch (Throwable ignored) {
+    private static void configureSessionAsync(SessionState st, CameraDevice device, Surface surface, Handler handler) {
+        final Executor executor = handler::post;
+        try {
+            final OutputConfiguration outCfg = new OutputConfiguration(surface);
+            final SessionConfiguration sessCfg = new SessionConfiguration(
+                    SessionConfiguration.SESSION_HIGH_SPEED,
+                    Collections.singletonList(outCfg),
+                    executor,
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            CameraConstrainedHighSpeedCaptureSession hsSession;
+                            CameraDevice dev;
+                            Surface surf;
+                            synchronized (st.lock) {
+                                if (st.closed || st.device != device) {
+                                    safeCloseSession(session);
+                                    return;
+                                }
+                                if (!(session instanceof CameraConstrainedHighSpeedCaptureSession)) {
+                                    safeCloseSession(session);
+                                    failSessionLocked(st, "session is not CameraConstrainedHighSpeedCaptureSession");
+                                    return;
+                                }
+                                hsSession = (CameraConstrainedHighSpeedCaptureSession) session;
+                                st.session = hsSession;
+                                dev = st.device;
+                                surf = st.surface;
+                            }
+                            if (dev == null || surf == null || !surf.isValid()) {
+                                failSession(st, "device/surface gone before burst");
+                                return;
+                            }
+                            try {
+                                final CaptureRequest.Builder builder =
+                                        dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                                builder.addTarget(surf);
+                                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                                        new Range<>(st.fpsLo, st.fpsHi));
+                                final List<CaptureRequest> burst =
+                                        hsSession.createHighSpeedRequestList(builder.build());
+                                synchronized (st.lock) {
+                                    if (st.closed || st.session != hsSession) {
+                                        return;
                                     }
                                 }
-                                sessLatch.countDown();
+                                hsSession.setRepeatingBurst(burst, null, handler);
+                                Log.i(TAG, "session#" + st.id + " high-speed capture started: camera=" + st.cameraId
+                                        + " fps=" + st.fpsLo + "-" + st.fpsHi);
+                            } catch (Throwable t) {
+                                failSession(st, "setRepeatingBurst(" + st.fpsLo + "-" + st.fpsHi + ") threw: "
+                                        + t.getMessage());
                             }
+                        }
 
-                            @Override
-                            public void onConfigureFailed(CameraCaptureSession session) {
-                                sessErr.set("high-speed session configure failed");
-                                sessLatch.countDown();
-                            }
-                        });
-                device.createCaptureSession(sessCfg);
-            } catch (Throwable t) {
-                sLastError = "createCaptureSession(HIGH_SPEED) threw: " + t.getMessage();
-                Log.e(TAG, sLastError, t);
-                safeCloseDevice(device);
-                return false;
-            }
-
-            try {
-                if (!sessLatch.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                    sLastError = "createCaptureSession(HIGH_SPEED) timed out";
-                    Log.w(TAG, sLastError);
-                    safeCloseDevice(device);
-                    return false;
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                sLastError = "createCaptureSession(HIGH_SPEED) interrupted";
-                safeCloseDevice(device);
-                return false;
-            }
-
-            final CameraConstrainedHighSpeedCaptureSession hsSession = sessRef.get();
-            if (hsSession == null) {
-                sLastError = sessErr.get() != null ? sessErr.get() : "high-speed session null";
-                Log.w(TAG, "start failed: " + sLastError);
-                safeCloseDevice(device);
-                return false;
-            }
-
-            try {
-                final CaptureRequest.Builder builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                builder.addTarget(surface);
-                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(fpsLo, fpsHi));
-                final List<CaptureRequest> burst = hsSession.createHighSpeedRequestList(builder.build());
-                hsSession.setRepeatingBurst(burst, null, handler);
-            } catch (Throwable t) {
-                sLastError = "setRepeatingBurst(" + fpsLo + "-" + fpsHi + ") threw: " + t.getMessage();
-                Log.e(TAG, sLastError, t);
-                safeCloseSession(hsSession);
-                safeCloseDevice(device);
-                return false;
-            }
-
-            sDevice = device;
-            sSession = hsSession;
-            sSurface = surface;
-            Log.i(TAG, "high-speed capture started: camera=" + cameraId + " fps=" + fpsLo + "-" + fpsHi);
-            return true;
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {
+                            safeCloseSession(session);
+                            failSession(st, "high-speed session configure failed");
+                        }
+                    });
+            device.createCaptureSession(sessCfg);
+        } catch (Throwable t) {
+            failSession(st, "createCaptureSession(HIGH_SPEED) threw: " + t.getMessage());
         }
     }
 
-    public static void stop(String reason) {
-        synchronized (LOCK) {
-            stopLocked(reason);
+    private static void failSession(SessionState st, String msg) {
+        CameraConstrainedHighSpeedCaptureSession sess;
+        CameraDevice dev;
+        synchronized (st.lock) {
+            if (st.closed) {
+                return;
+            }
+            st.error = msg != null ? msg : "unknown error";
+            st.failed = true;
+            sess = st.session;
+            dev = st.device;
+            st.session = null;
+            st.device = null;
+        }
+        Log.w(TAG, "session#" + st.id + " failed (" + st.cameraId + " " + st.fpsLo + "-" + st.fpsHi + "): " + msg);
+        if (sess != null) {
+            safeCloseSession(sess);
+        }
+        if (dev != null) {
+            safeCloseDevice(dev);
         }
     }
 
-    private static void stopLocked(String reason) {
-        final CameraConstrainedHighSpeedCaptureSession sess = sSession;
-        final CameraDevice dev = sDevice;
-        final Surface surf = sSurface;
-        sSession = null;
-        sDevice = null;
-        sSurface = null;
+    private static void failSessionLocked(SessionState st, String msg) {
+        st.error = msg != null ? msg : "unknown error";
+        st.failed = true;
+        final CameraConstrainedHighSpeedCaptureSession sess = st.session;
+        final CameraDevice dev = st.device;
+        st.session = null;
+        st.device = null;
+        Log.w(TAG, "session#" + st.id + " failed (" + st.cameraId + " " + st.fpsLo + "-" + st.fpsHi + "): " + msg);
+        if (sess != null) {
+            safeCloseSession(sess);
+        }
+        if (dev != null) {
+            safeCloseDevice(dev);
+        }
+    }
+
+    /**
+     * Stops only the session identified by {@code sessionId}.
+     * Never affects other active high-speed sessions.
+     */
+    public static void stop(long sessionId, String reason) {
+        if (sessionId <= 0) {
+            return;
+        }
+        final SessionState st = SESSIONS.remove(sessionId);
+        if (st == null) {
+            return;
+        }
+
+        final CameraConstrainedHighSpeedCaptureSession sess;
+        final CameraDevice dev;
+        final Surface surf;
+        synchronized (st.lock) {
+            st.closed = true;
+            sess = st.session;
+            dev = st.device;
+            surf = st.surface;
+            st.session = null;
+            st.device = null;
+            st.surface = null;
+        }
 
         if (sess != null) {
             try {
@@ -321,9 +394,7 @@ public final class ObsCameraHighSpeedHost {
             } catch (Throwable ignored) {
             }
         }
-        if (sess != null || dev != null) {
-            Log.i(TAG, "high-speed capture stopped (" + (reason != null ? reason : "") + ")");
-        }
+        Log.i(TAG, "session#" + sessionId + " high-speed capture stopped (" + (reason != null ? reason : "") + ")");
     }
 
     private static void safeCloseSession(CameraCaptureSession session) {
