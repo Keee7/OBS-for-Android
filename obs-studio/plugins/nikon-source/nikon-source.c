@@ -29,6 +29,7 @@
 
 #include <obs-module.h>
 #include "../android-common/android-locale.h"
+#include "../android-common/android-mjpeg-decode.h"
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -525,8 +526,7 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 	struct nikon_cam c = {0};
 	struct obs_android_usb_device devs[8];
 	uint8_t *rx = NULL;
-	uint8_t *bgra = NULL;
-	size_t bgra_size = 0;
+	struct android_mjpeg_buffer mjpeg_buf = {0};
 	tjhandle tj = NULL;
 	bool lv_started = false;
 	bool session_open = false;
@@ -887,37 +887,43 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 			continue;
 		}
 
-		/* JPEG → BGRA */
-		int jw = 0, jh = 0, jsub = 0, jcs = 0;
-		if (tjDecompressHeader3(tj, jpeg, jpeg_len, &jw, &jh, &jsub, &jcs) != 0 || jw <= 0 || jh <= 0) {
+		/* JPEG → YUV 平面直出（不支持或非 YCbCr/Gray 时按需回退 BGRA） */
+		struct android_mjpeg_frame dec = {0};
+		const enum android_mjpeg_status mst =
+			android_mjpeg_decode(tj, jpeg, jpeg_len, &mjpeg_buf, 8192, 0, &dec);
+		if (mst != ANDROID_MJPEG_OK) {
 			s->frames_dropped++;
-			blog(LOG_WARNING, "nikon: JPEG 头解析失败：%s", tjGetErrorStr());
+			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0) {
+				if (mst == ANDROID_MJPEG_ERR_HEADER)
+					blog(LOG_WARNING, "nikon: JPEG 头解析失败：%s", tjGetErrorStr());
+				else if (mst == ANDROID_MJPEG_ERR_DIMS)
+					blog(LOG_WARNING, "nikon: JPEG 尺寸异常（%dx%d），丢帧", dec.width, dec.height);
+				else if (mst == ANDROID_MJPEG_ERR_OOM)
+					blog(LOG_WARNING, "nikon: 分配 JPEG 解码缓冲区失败（%dx%d），丢帧", dec.width,
+					     dec.height);
+				else
+					blog(LOG_WARNING, "nikon: JPEG 解码失败：%s", tjGetErrorStr());
+			}
 			continue;
 		}
-		const size_t need = (size_t) jw * (size_t) jh * 4;
-		if (need > bgra_size) {
-			bfree(bgra);
-			bgra = bmalloc(need);
-			bgra_size = need;
-		}
-		if (tjDecompress2(tj, jpeg, jpeg_len, bgra, jw, jw * 4, jh, TJPF_BGRA, 0) != 0) {
-			s->frames_dropped++;
-			blog(LOG_WARNING, "nikon: JPEG 解码失败：%s", tjGetErrorStr());
-			continue;
-		}
+		const int jw = dec.width;
+		const int jh = dec.height;
 
 		struct obs_source_frame out = {0};
 		out.width = (uint32_t) jw;
 		out.height = (uint32_t) jh;
-		out.format = VIDEO_FORMAT_BGRA;
-		out.data[0] = bgra;
-		out.linesize[0] = (uint32_t) jw * 4;
+		out.format = dec.format;
+		for (int i = 0; i < dec.planes && i < 3; i++) {
+			out.data[i] = dec.data[i];
+			out.linesize[i] = dec.linesize[i];
+		}
 		out.full_range = true;
+		out.trc = VIDEO_TRC_SRGB;
 		out.timestamp = os_gettime_ns();
-		/* 与 uvc-input.c 同一处坑：YUV 着色器无条件读 color_matrix / range 上下限，
-		 * 不填就是纯黑。BGRA 虽然不走 YUV 转换，照仓内先例（v4l2-input.c:128）填上无害。 */
-		video_format_get_parameters_for_format(VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL, VIDEO_FORMAT_BGRA,
-						       out.color_matrix, out.color_range_min, out.color_range_max);
+		/* JPEG YCbCr 按 JFIF 规范固定为 Rec. 601 完整范围；BGRA 回退路径沿用默认矩阵。 */
+		video_format_get_parameters_for_format(dec.used_yuv ? VIDEO_CS_601 : VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL,
+						       dec.format, out.color_matrix, out.color_range_min,
+						       out.color_range_max);
 		obs_source_output_video(s->source, &out);
 
 		last_len = jpeg_len;
@@ -927,9 +933,9 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 		s->cur_h = (uint32_t) jh;
 
 		if (s->frames_out == 1 || s->frames_out % 300 == 0)
-			blog(LOG_INFO, "nikon: 第 %llu 帧 %dx%d（JPEG %u 字节，累计丢弃 %llu）",
-			     (unsigned long long) s->frames_out, jw, jh, (unsigned) jpeg_len,
-			     (unsigned long long) s->frames_dropped);
+			blog(LOG_INFO, "nikon: 第 %llu 帧 %dx%d（%s，JPEG %u 字节，subsamp=%d cs=%d，累计丢弃 %llu）",
+			     (unsigned long long) s->frames_out, jw, jh, android_mjpeg_format_name(dec.format),
+			     (unsigned) jpeg_len, dec.subsamp, dec.colorspace, (unsigned long long) s->frames_dropped);
 		if (s->frames_out == 1 || s->frames_out % 150 == 0) {
 			char wb[16], hb[16], fob[24];
 			snprintf(wb, sizeof(wb), "%d", jw);
@@ -966,8 +972,7 @@ out:
 		obs_android_usb_close(c.bridge_fd); /* fd 归 Java，只还不关 */
 	if (rx)
 		bfree(rx);
-	if (bgra)
-		bfree(bgra);
+	android_mjpeg_buffer_free(&mjpeg_buf);
 
 	blog(LOG_INFO, "nikon: 本轮采集结束（已输出 %llu 帧，丢弃 %llu 帧）", (unsigned long long) s->frames_out,
 	     (unsigned long long) s->frames_dropped);

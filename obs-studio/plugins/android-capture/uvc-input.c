@@ -55,6 +55,7 @@
 
 #include <obs-module.h>
 #include "../android-common/android-locale.h"
+#include "../android-common/android-mjpeg-decode.h"
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -2183,68 +2184,101 @@ static bool frame_is_black(const uint8_t *buf, size_t len, int bpp)
 static bool frame_timestamp(struct uvc_source *s, uint64_t received_ns, bool has_pts, uint32_t pts,
 			    uint32_t clock_freq, bool same_batch_hint, uint64_t *out_ts);
 
-static bool push_frame_bgra(struct uvc_source *s, uint8_t *bgra, int w, int h, uint64_t received_ns, bool has_pts,
-			    uint32_t pts, uint32_t clock_freq, bool same_batch_hint)
+static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_frame *f, uint64_t received_ns,
+			     bool has_pts, uint32_t pts, uint32_t clock_freq, bool same_batch_hint)
 {
 	uint64_t ts = 0;
 	if (!frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, &ts))
 		return false;
+	const int w = f->width;
+	const int h = f->height;
 	struct obs_source_frame out = {0};
 	out.width = (uint32_t)w;
 	out.height = (uint32_t)h;
-	out.format = VIDEO_FORMAT_BGRA;
-	out.data[0] = bgra;
-	out.linesize[0] = (uint32_t)w * 4;
+	out.format = f->format;
+	for (int i = 0; i < f->planes && i < 3; i++) {
+		out.data[i] = f->data[i];
+		out.linesize[i] = f->linesize[i];
+	}
 	out.full_range = true;
+	out.trc = VIDEO_TRC_SRGB;
 	out.timestamp = ts;
-	/* YUV 着色器无条件读 color_matrix/range 上下限，不填就是纯黑（仓内先例 v4l2-input.c:128） */
-	video_format_get_parameters_for_format(VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL, VIDEO_FORMAT_BGRA, out.color_matrix,
-					       out.color_range_min, out.color_range_max);
+	/* JPEG YCbCr 按 JFIF 规范固定为 Rec. 601 完整范围；BGRA 回退路径照仓内先例填默认矩阵。 */
+	video_format_get_parameters_for_format(f->used_yuv ? VIDEO_CS_601 : VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL,
+					       f->format, out.color_matrix, out.color_range_min, out.color_range_max);
 	obs_source_output_video(s->source, &out);
 
-	/* 像素探针：WSL 复现已实锤——同一调用序列解 splash_raw.jpg 在四个解码器
-	 * （libjpeg-turbo 2.1.5/3.1.0 同族、Pillow、ffmpeg 7/8）下都得 B=G=R=7，与
-	 * Android 探针一致，即解码忠实、采集卡给的就是黑帧。这里升级成"中心 + 全帧
-	 * 均值/峰值"：全帧峰值 < 30 = 卡出黑场（查 HDMI 源/卡状态）；有明显内容但
-	 * 预览黑 = 前端显示问题 */
+	/* 像素探针：前 3 帧及每 300 帧统计中心与全帧均值/峰值，便于区分采集卡黑场与渲染问题。 */
 	if (s->frames_out < 3 || (s->frames_out + 1) % 300 == 0) {
 		const int cw = w < 64 ? w : 64;
 		const int ch = h < 64 ? h : 64;
-		uint64_t sb = 0, sg = 0, sr = 0;
-		for (int yy = 0; yy < ch; yy++) {
-			const uint8_t *row =
-				bgra + (size_t)(h / 2 - ch / 2 + yy) * (size_t)w * 4 + (size_t)(w / 2 - cw / 2) * 4;
-			for (int xx = 0; xx < cw; xx++) {
-				sb += row[xx * 4];
-				sg += row[xx * 4 + 1];
-				sr += row[xx * 4 + 2];
-			}
-		}
 		const uint64_t n = (uint64_t)cw * (uint64_t)ch;
-		uint64_t fb = 0, fg = 0, fr = 0;
-		unsigned mb = 0, mg = 0, mr = 0;
-		for (size_t p = 0; p < (size_t)w * (size_t)h; p++) {
-			const uint8_t b = bgra[p * 4], g = bgra[p * 4 + 1], r = bgra[p * 4 + 2];
-			fb += b;
-			fg += g;
-			fr += r;
-			if (b > mb)
-				mb = b;
-			if (g > mg)
-				mg = g;
-			if (r > mr)
-				mr = r;
-		}
 		const uint64_t fn = (uint64_t)w * (uint64_t)h;
-		const bool black = mb < 30 && mg < 30 && mr < 30;
-		blog(LOG_INFO,
-		     "uvc: 像素探针 帧#%llu 中心均值 B=%llu G=%llu R=%llu | 全帧均值 B=%llu G=%llu R=%llu "
-		     "全帧峰值 B=%u G=%u R=%u%s（showing=%d active=%d）",
-		     (unsigned long long)(s->frames_out + 1), (unsigned long long)(sb / n),
-		     (unsigned long long)(sg / n), (unsigned long long)(sr / n), (unsigned long long)(fb / fn),
-		     (unsigned long long)(fg / fn), (unsigned long long)(fr / fn), mb, mg, mr,
-		     black ? " —— 全帧黑：采集卡出的就是黑场，查 HDMI 源/卡" : " —— 有内容",
-		     obs_source_showing(s->source) ? 1 : 0, obs_source_active(s->source) ? 1 : 0);
+		if (f->used_yuv) {
+			const uint8_t *y_plane = f->data[0];
+			const size_t y_stride = f->linesize[0];
+			uint64_t sy = 0;
+			for (int yy = 0; yy < ch; yy++) {
+				const uint8_t *row = y_plane + (size_t)(h / 2 - ch / 2 + yy) * y_stride +
+						     (size_t)(w / 2 - cw / 2);
+				for (int xx = 0; xx < cw; xx++)
+					sy += row[xx];
+			}
+			uint64_t fy = 0;
+			unsigned my = 0;
+			for (int yy = 0; yy < h; yy++) {
+				const uint8_t *row = y_plane + (size_t)yy * y_stride;
+				for (int xx = 0; xx < w; xx++) {
+					const uint8_t v = row[xx];
+					fy += v;
+					if (v > my)
+						my = v;
+				}
+			}
+			const bool black = my < 30;
+			blog(LOG_INFO,
+			     "uvc: 像素探针 帧#%llu（%s）中心均值 Y=%llu | 全帧均值 Y=%llu 全帧峰值 Y=%u%s"
+			     "（showing=%d active=%d）",
+			     (unsigned long long)(s->frames_out + 1), android_mjpeg_format_name(f->format),
+			     (unsigned long long)(sy / n), (unsigned long long)(fy / fn), my,
+			     black ? " —— 全帧黑：采集卡出的就是黑场，查 HDMI 源/卡" : " —— 有内容",
+			     obs_source_showing(s->source) ? 1 : 0, obs_source_active(s->source) ? 1 : 0);
+		} else {
+			const uint8_t *bgra = f->data[0];
+			uint64_t sb = 0, sg = 0, sr = 0;
+			for (int yy = 0; yy < ch; yy++) {
+				const uint8_t *row = bgra + (size_t)(h / 2 - ch / 2 + yy) * (size_t)w * 4 +
+						     (size_t)(w / 2 - cw / 2) * 4;
+				for (int xx = 0; xx < cw; xx++) {
+					sb += row[xx * 4];
+					sg += row[xx * 4 + 1];
+					sr += row[xx * 4 + 2];
+				}
+			}
+			uint64_t fb = 0, fg = 0, fr = 0;
+			unsigned mb = 0, mg = 0, mr = 0;
+			for (size_t p = 0; p < (size_t)w * (size_t)h; p++) {
+				const uint8_t b = bgra[p * 4], g = bgra[p * 4 + 1], r = bgra[p * 4 + 2];
+				fb += b;
+				fg += g;
+				fr += r;
+				if (b > mb)
+					mb = b;
+				if (g > mg)
+					mg = g;
+				if (r > mr)
+					mr = r;
+			}
+			const bool black = mb < 30 && mg < 30 && mr < 30;
+			blog(LOG_INFO,
+			     "uvc: 像素探针 帧#%llu（BGRA）中心均值 B=%llu G=%llu R=%llu | 全帧均值 B=%llu G=%llu R=%llu "
+			     "全帧峰值 B=%u G=%u R=%u%s（showing=%d active=%d）",
+			     (unsigned long long)(s->frames_out + 1), (unsigned long long)(sb / n),
+			     (unsigned long long)(sg / n), (unsigned long long)(sr / n), (unsigned long long)(fb / fn),
+			     (unsigned long long)(fg / fn), (unsigned long long)(fr / fn), mb, mg, mr,
+			     black ? " —— 全帧黑：采集卡出的就是黑场，查 HDMI 源/卡" : " —— 有内容",
+			     obs_source_showing(s->source) ? 1 : 0, obs_source_active(s->source) ? 1 : 0);
+		}
 	}
 	return true;
 }
@@ -3471,8 +3505,8 @@ struct uvc_frame_delivery_ctx {
 	tjhandle tj;
 	struct uvc_codec_dec *codec_dec;
 	struct uvc_h26x_ts_ring h26x_ts_ring;
-	uint8_t *bgra;
-	size_t bgra_size;
+	struct android_mjpeg_buffer mjpeg_buf;
+	struct android_mjpeg_frame mjpeg_frame;
 	struct uvc_recovery *recovery;
 	uint64_t fps_window_start;
 	uint64_t fps_window_frames;
@@ -3624,48 +3658,42 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 	const bool same_batch_hint = (ctx->batch_id != 0 && ctx->batch_id == ctx->last_delivered_batch_id);
 	const uint64_t submit_started = os_gettime_ns();
 	if (mode->kind == MODE_MJPEG) {
-		int jw = 0, jh = 0, jsub = 0, jcs = 0;
-		if (tjDecompressHeader3(ctx->tj, st->frame_buf, flen, &jw, &jh, &jsub, &jcs) != 0 || jw <= 0 ||
-		    jh <= 0) {
+		const enum android_mjpeg_status mst =
+			android_mjpeg_decode(ctx->tj, st->frame_buf, flen, &ctx->mjpeg_buf, 8192,
+					     (size_t)MAX_FRAME_BYTES * 4u, &ctx->mjpeg_frame);
+		if (mst != ANDROID_MJPEG_OK) {
 			s->frames_dropped++;
-			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
-				blog(LOG_WARNING, "uvc: MJPEG 帧头解析失败（%u 字节）：%s", (unsigned)flen,
-				     tjGetErrorStr());
+			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0) {
+				if (mst == ANDROID_MJPEG_ERR_HEADER)
+					blog(LOG_WARNING, "uvc: MJPEG 帧头解析失败（%u 字节）：%s", (unsigned)flen,
+					     tjGetErrorStr());
+				else if (mst == ANDROID_MJPEG_ERR_DIMS)
+					blog(LOG_WARNING, "uvc: MJPEG 帧头尺寸异常（%dx%d），已丢弃该帧",
+					     ctx->mjpeg_frame.width, ctx->mjpeg_frame.height);
+				else if (mst == ANDROID_MJPEG_ERR_OOM)
+					blog(LOG_WARNING, "uvc: 分配 MJPEG 解码缓冲区失败（%dx%d），已丢弃该帧",
+					     ctx->mjpeg_frame.width, ctx->mjpeg_frame.height);
+				else
+					blog(LOG_WARNING, "uvc: MJPEG 解码失败：%s", tjGetErrorStr());
+			}
 			return UVC_DELIVER_CONTINUE;
 		}
-		if (s->frames_out == 0)
+		const int jw = ctx->mjpeg_frame.width;
+		const int jh = ctx->mjpeg_frame.height;
+		if (s->frames_out == 0) {
 			blog(LOG_INFO, "uvc: JPEG 头 %dx%d subsamp=%s(%d) colorspace=%s(%d)，载荷 %u 字节", jw,
-			     jh, tj_subsamp_name(jsub), jsub, tj_cs_name(jcs), jcs, (unsigned)flen);
-		const size_t need = (size_t)jw * (size_t)jh * 4;
-		if (jw > 8192 || jh > 8192 || need > MAX_FRAME_BYTES * 4) {
-			s->frames_dropped++;
-			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
-				blog(LOG_WARNING, "uvc: MJPEG 帧头尺寸异常（%dx%d），已丢弃该帧", jw, jh);
-			return UVC_DELIVER_CONTINUE;
+			     jh, tj_subsamp_name(ctx->mjpeg_frame.subsamp), ctx->mjpeg_frame.subsamp,
+			     tj_cs_name(ctx->mjpeg_frame.colorspace), ctx->mjpeg_frame.colorspace, (unsigned)flen);
+			blog(LOG_INFO, "uvc: 首帧 JPEG 解码成功（%dx%d -> %s，%zu 字节%s）", jw, jh,
+			     android_mjpeg_format_name(ctx->mjpeg_frame.format), ctx->mjpeg_frame.total_bytes,
+			     ctx->mjpeg_frame.yuv_fallback_to_bgra ? "，YUV 平面解码失败已回退 BGRA"
+								   : (ctx->mjpeg_frame.used_yuv ? "，YUV 直出" : ""));
 		}
-		if (need > ctx->bgra_size) {
-			bfree(ctx->bgra);
-			ctx->bgra = bmalloc(need);
-			ctx->bgra_size = ctx->bgra ? need : 0;
-		}
-		if (!ctx->bgra) {
-			s->frames_dropped++;
-			blog(LOG_WARNING, "uvc: 分配 BGRA 缓冲区失败（%zu 字节），已丢弃该帧", need);
-			return UVC_DELIVER_CONTINUE;
-		}
-		if (tjDecompress2(ctx->tj, st->frame_buf, flen, ctx->bgra, jw, jw * 4, jh, TJPF_BGRA, 0) != 0) {
-			s->frames_dropped++;
-			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
-				blog(LOG_WARNING, "uvc: MJPEG 解码失败：%s", tjGetErrorStr());
-			return UVC_DELIVER_CONTINUE;
-		}
-		if (s->frames_out == 0)
-			blog(LOG_INFO, "uvc: 首帧 JPEG 解码成功（%dx%d -> BGRA %zu 字节）", jw, jh, need);
 		const uint32_t prev_w = s->cur_w;
 		const uint32_t prev_h = s->cur_h;
 		ctx->last_delivered_batch_id = ctx->batch_id;
-		if (!push_frame_bgra(s, ctx->bgra, jw, jh, received_ns, st->has_pts, st->frame_pts,
-				     d->clock_frequency, same_batch_hint))
+		if (!push_frame_mjpeg(s, &ctx->mjpeg_frame, received_ns, st->has_pts, st->frame_pts,
+				      d->clock_frequency, same_batch_hint))
 			return UVC_DELIVER_CONTINUE;
 		s->cur_w = (uint32_t)jw;
 		s->cur_h = (uint32_t)jh;
@@ -3725,13 +3753,14 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 
 	if (!s->requested_interval && !raw_low_latency(s) && !ctx->yuyv_fallback_done &&
 	    (mode->kind == MODE_MJPEG || mode->kind == MODE_NV12)) {
-		const uint8_t *fb = mode->kind == MODE_MJPEG ? ctx->bgra : st->frame_buf;
+		const uint8_t *fb = mode->kind == MODE_MJPEG ? ctx->mjpeg_frame.data[0] : st->frame_buf;
 		const size_t fl =
-			mode->kind == MODE_MJPEG ? (size_t)s->cur_w * s->cur_h * 4 : (size_t)mode->w * mode->h;
+			mode->kind == MODE_MJPEG ? ctx->mjpeg_frame.plane_bytes[0] : (size_t)mode->w * mode->h;
+		const int bpp = (mode->kind == MODE_MJPEG && !ctx->mjpeg_frame.used_yuv) ? 4 : 1;
 		if (!ctx->black_win_start)
 			ctx->black_win_start = ctx->last_frame_ns;
 		ctx->black_checked++;
-		if (frame_is_black(fb, fl, mode->kind == MODE_MJPEG ? 4 : 1))
+		if (fb && fl > 0 && frame_is_black(fb, fl, bpp))
 			ctx->black_frames++;
 		if (ctx->last_frame_ns - ctx->black_win_start >= 3000000000ULL) {
 			ctx->yuyv_fallback_done = true;
@@ -4212,7 +4241,7 @@ out:
 		obs_android_usb_close(fd);
 	bfree(st.rgba_buf);
 	bfree(st.frame_buf);
-	bfree(fctx.bgra);
+	android_mjpeg_buffer_free(&fctx.mjpeg_buf);
 	if (modes_changed)
 		uvc_notify_properties_updated(s);
 	blog(LOG_INFO, "uvc[libuvc]: 本轮采集结束（本轮送出 %llu 帧，丢弃 %llu 帧；累计 %llu / %llu）",
@@ -5547,8 +5576,7 @@ out:
 	bfree(st.rgba_buf);
 	if (st.frame_buf)
 		bfree(st.frame_buf);
-	if (fctx.bgra)
-		bfree(fctx.bgra);
+	android_mjpeg_buffer_free(&fctx.mjpeg_buf);
 	if (modes_changed)
 		uvc_notify_properties_updated(s);
 
