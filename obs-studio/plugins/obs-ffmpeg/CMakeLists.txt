@@ -43,6 +43,8 @@ target_sources(
     obs-ffmpeg-mux.h
     obs-ffmpeg-output.c
     obs-ffmpeg-output.h
+    obs-ffmpeg-playlist-logic.h
+    obs-ffmpeg-playlist-source.c
     obs-ffmpeg-source.c
     obs-ffmpeg-video-encoders.c
     ffmpeg-submit-frame.h

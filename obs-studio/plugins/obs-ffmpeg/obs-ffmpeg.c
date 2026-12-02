@@ -32,6 +32,7 @@ MODULE_EXPORT const char *obs_module_description(void)
 }
 
 extern struct obs_source_info ffmpeg_source;
+extern struct obs_source_info ffmpeg_playlist_source;
 extern struct obs_output_info ffmpeg_output;
 extern struct obs_output_info ffmpeg_muxer;
 extern struct obs_output_info ffmpeg_mpegts_muxer;
@@ -362,6 +363,7 @@ bool obs_module_load(void)
 		blog(LOG_WARNING, "FFmpeg MediaCodec Java VM unavailable; MediaCodec video decoding disabled");
 #endif
 	obs_register_source(&ffmpeg_source);
+	obs_register_source(&ffmpeg_playlist_source);
 	obs_register_output(&ffmpeg_output);
 	obs_register_output(&ffmpeg_muxer);
 	obs_register_output(&ffmpeg_mpegts_muxer);
