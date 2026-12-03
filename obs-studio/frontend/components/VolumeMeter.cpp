@@ -10,6 +10,7 @@
 #include "moc_VolumeMeter.cpp"
 
 QPointer<QTimer> VolumeMeter::updateTimer = nullptr;
+int VolumeMeter::visibleMeterCount = 0;
 
 namespace {
 constexpr int INDICATOR_THICKNESS = 3;
@@ -333,10 +334,10 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 		updateTimer = new QTimer(qApp);
 #ifdef __ANDROID__
 		updateTimer->setTimerType(Qt::CoarseTimer);
-		updateTimer->start(66);
+		updateTimer->setInterval(66);
 #else
 		updateTimer->setTimerType(Qt::PreciseTimer);
-		updateTimer->start(16);
+		updateTimer->setInterval(16);
 #endif
 	}
 
@@ -400,8 +401,22 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 
 VolumeMeter::~VolumeMeter()
 {
+	setTimerVisible(false);
 	obs_volmeter_remove_callback(obsVolumeMeter, obsVolMeterChanged, this);
 	obs_volmeter_detach_source(obsVolumeMeter);
+}
+
+void VolumeMeter::setTimerVisible(bool visible)
+{
+	if (countedAsVisible == visible)
+		return;
+	countedAsVisible = visible;
+	if (visible) {
+		if (++visibleMeterCount == 1 && updateTimer)
+			updateTimer->start();
+	} else if (--visibleMeterCount == 0 && updateTimer) {
+		updateTimer->stop();
+	}
 }
 
 void VolumeMeter::obsSourceDestroyed(void *data, calldata_t *)
@@ -1111,7 +1126,14 @@ void VolumeMeter::showEvent(QShowEvent *event)
 	hasPendingTimerSnapshot = false;
 	pendingTimerRegion = QRegion();
 	needsRedraw.store(true, std::memory_order_release);
+	setTimerVisible(true);
 	QWidget::showEvent(event);
+}
+
+void VolumeMeter::hideEvent(QHideEvent *event)
+{
+	setTimerVisible(false);
+	QWidget::hideEvent(event);
 }
 
 void VolumeMeter::mousePressEvent(QMouseEvent *event)

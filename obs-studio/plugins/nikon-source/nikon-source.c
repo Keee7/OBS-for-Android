@@ -30,6 +30,7 @@
 #include <obs-module.h>
 #include "../android-common/android-locale.h"
 #include "../android-common/android-mjpeg-decode.h"
+#include "../android-common/android-usb-wait.h"
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -106,6 +107,7 @@ struct nikon_source {
 	pthread_t thread;
 	volatile long thread_started;
 	volatile long shutting_down;
+	struct android_usb_wait usb_wait;
 
 	/* 状态文本：采集线程写、UI 线程读，mtx 只护它（读到半条文案最多难看一帧） */
 	pthread_mutex_t mtx;
@@ -179,8 +181,7 @@ static void set_status_key(struct nikon_source *s, const char *key, const char *
 /* 可中断的睡眠：退避期间也要对 deactivate/destroy 及时响应 */
 static void sleep_check(struct nikon_source *s, uint32_t ms)
 {
-	while (ms-- && !os_atomic_load_long(&s->shutting_down))
-		os_sleep_ms(1);
+	os_event_timedwait(s->usb_wait.stop, ms);
 }
 
 /* ---------------- USB 错误恢复（简报 §8：Cancel → ClearFeature → DeviceReset） ---------------- */
@@ -502,21 +503,6 @@ static int start_liveview(struct nikon_source *s, struct nikon_cam *c)
 	return LIBUSB_ERROR_INTERRUPTED;
 }
 
-static bool nikon_usb_device_present(const char *path)
-{
-	if (!path || !*path)
-		return false;
-	struct obs_android_usb_device devs[8];
-	const int ndev = obs_android_usb_enum_devices(devs, 8);
-	if (ndev <= 0)
-		return false;
-	for (int i = 0; i < ndev; i++) {
-		if (strcmp(devs[i].name, path) == 0)
-			return true;
-	}
-	return false;
-}
-
 /* 完整跑一轮：拿 fd → libusb → 会话 → LiveView → 取帧循环，直到出错或关停。
  * 所有运行期资源在返回前全部拆干净（fd 归还总线），可安全重进。
  * fail_count 是跨轮传递的连续失败计数，>=2 时本轮启用 SET_CONFIGURATION 硬恢复。
@@ -547,7 +533,7 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 			snprintf(ejected_path, sizeof(ejected_path), "%s", s->ejected_device);
 		pthread_mutex_unlock(&s->mtx);
 		if (ejected) {
-			if (!ejected_path[0] || nikon_usb_device_present(ejected_path)) {
+			if (obs_android_usb_device_presence(ejected_path) != OBS_ANDROID_USB_ABSENT) {
 				set_status_key(s, "Status.SafelyEjected", NULL, 0);
 				if (parked_ejected)
 					*parked_ejected = true;
@@ -990,6 +976,7 @@ static void *nikon_thread_main(void *arg)
 	     s->lv_quality);
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
+		const struct obs_android_usb_revisions before = obs_android_usb_get_revisions();
 		bool parked_ejected = false;
 		const bool progress = nikon_run_once(s, &perm_requested, fail_count, &parked_ejected);
 		if (os_atomic_load_long(&s->shutting_down))
@@ -998,9 +985,6 @@ static void *nikon_thread_main(void *arg)
 			fail_count = 0;
 			retry_ms = 0;
 			while (!os_atomic_load_long(&s->shutting_down)) {
-				sleep_check(s, 500);
-				if (os_atomic_load_long(&s->shutting_down))
-					break;
 				bool still_ejected = false;
 				char ej_path[OBS_ANDROID_USB_NAME_LEN] = {0};
 				pthread_mutex_lock(&s->mtx);
@@ -1010,10 +994,20 @@ static void *nikon_thread_main(void *arg)
 				pthread_mutex_unlock(&s->mtx);
 				if (!still_ejected)
 					break;
-				if (ej_path[0] && !nikon_usb_device_present(ej_path))
+				if (!ej_path[0]) {
+					os_event_wait(s->usb_wait.stop);
+					break;
+				}
+				os_event_timedwait(s->usb_wait.changed, 2000);
+				if (os_atomic_load_long(&s->shutting_down) ||
+				    obs_android_usb_device_presence(ej_path) == OBS_ANDROID_USB_ABSENT)
 					break;
 			}
 			continue;
+		}
+		if (!s->usb_device[0]) {
+			os_event_wait(s->usb_wait.stop);
+			break;
 		}
 		fail_count = progress ? 0 : fail_count + 1;
 		/* 指数退避：相机是独占设备，连续敲门抢不过别人还刷爆日志（camera2 同款账） */
@@ -1024,7 +1018,9 @@ static void *nikon_thread_main(void *arg)
 		snprintf(prev, sizeof(prev), "%s", s->status);
 		pthread_mutex_unlock(&s->mtx);
 		blog(LOG_INFO, "nikon: %llu ms 后重试（上次状态：%s）", (unsigned long long) retry_ms, prev);
-		sleep_check(s, (uint32_t) retry_ms);
+		android_usb_wait_for_change(&s->usb_wait, &before,
+					    (1U << OBS_ANDROID_USB_TOPOLOGY_CHANGED) | (1U << OBS_ANDROID_USB_PERMISSION_CHANGED),
+					    (unsigned long)retry_ms);
 	}
 
 	blog(LOG_INFO, "nikon: 采集线程退出");
@@ -1037,9 +1033,11 @@ static void nikon_start_thread(struct nikon_source *s)
 {
 	if (os_atomic_load_long(&s->thread_started))
 		return;
+	android_usb_wait_start(&s->usb_wait);
 	os_atomic_set_long(&s->shutting_down, 0);
 	if (pthread_create(&s->thread, NULL, nikon_thread_main, s) != 0) {
 		blog(LOG_ERROR, "nikon: 采集线程创建失败");
+		android_usb_wait_finish(&s->usb_wait);
 		return;
 	}
 	os_atomic_set_long(&s->thread_started, 1);
@@ -1050,10 +1048,12 @@ static void nikon_stop_thread(struct nikon_source *s)
 	if (!os_atomic_load_long(&s->thread_started))
 		return;
 	os_atomic_set_long(&s->shutting_down, 1);
+	android_usb_wait_cancel(&s->usb_wait);
 	/* join 最坏要堵一个 PTP 超时（命令 2 s / 数据 5 s）。这条调用落在 deactivate/destroy
 	 * 上（UI 或视频线程），与 camera2-input.c 里"拆除停渲染循环 133 ms"是同一类取舍：
 	 * 触发点都是人手点的（删源/切场景/关程序），不为此再引一条任务线程。 */
 	pthread_join(s->thread, NULL);
+	android_usb_wait_finish(&s->usb_wait);
 	os_atomic_set_long(&s->thread_started, 0);
 }
 
@@ -1088,6 +1088,11 @@ static void *nikon_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct nikon_source *s = bzalloc(sizeof(*s));
 	s->source = source;
+	if (!android_usb_wait_init(&s->usb_wait)) {
+		blog(LOG_ERROR, "nikon: failed to initialize capture wait events");
+		bfree(s);
+		return NULL;
+	}
 	/* 与 camera2-input.c 同：PTHREAD_MUTEX_INITIALIZER 过不了 windows pthread 移植层 */
 	pthread_mutex_init_value(&s->mtx);
 	if (pthread_mutex_init(&s->mtx, NULL) != 0)
@@ -1102,6 +1107,7 @@ static void nikon_destroy(void *data)
 	if (!s)
 		return;
 	nikon_stop_thread(s);
+	android_usb_wait_destroy(&s->usb_wait);
 	pthread_mutex_destroy(&s->mtx);
 	bfree(s);
 }

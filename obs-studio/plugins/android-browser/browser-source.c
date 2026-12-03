@@ -33,7 +33,7 @@ struct browser_source {
 	char *url, *css;
 	bool transparent, reroute_audio, desktop_mode, fit_width;
 	long alpha_mode;
-	bool dirty, reload, probed;
+	bool dirty, reload;
 	/* Transparent sources take the ImageReader path; see render(). */
 	bool reader_mode, has_image;
 	int status; /* 0 starting, 1 receiving frames, 2 retrying */
@@ -151,7 +151,6 @@ static void close_graphics(struct browser_source *s)
 	if (s->external)
 		gs_android_external_texture_destroy(s->external);
 	s->external = NULL;
-	s->probed = false;
 	s->has_image = false;
 }
 static const char *name(void *unused)
@@ -369,47 +368,6 @@ static void destroy(void *data)
 	bfree(s->css);
 	bfree(s);
 }
-/* One-shot instrument for the transparency path. SurfaceFlinger owns the
- * virtual display, so the only way to tell "the compositor wrote opaque
- * black" from "OBS dropped the alpha" is to sample the texture the compositor
- * produced. One staging readback per source activation. */
-static void probe_alpha(struct browser_source *s)
-{
-	if (s->probed || !s->image || !s->width || !s->height)
-		return;
-	s->probed = true;
-	if ((uint64_t)s->width * s->height > 8u * 1024u * 1024u) {
-		blog(LOG_INFO, "android-browser: alpha probe skipped for %ux%u", s->width, s->height);
-		return;
-	}
-	gs_stagesurf_t *stage = gs_stagesurface_create(s->width, s->height, GS_RGBA);
-	if (!stage)
-		return;
-	gs_stage_texture(stage, s->image);
-	uint8_t *ptr = NULL;
-	uint32_t linesize = 0;
-	if (gs_stagesurface_map(stage, &ptr, &linesize) && ptr) {
-		uint8_t amin = 255, amax = 0;
-		for (uint32_t y = 0; y < s->height; y++) {
-			const uint8_t *row = ptr + (size_t)y * linesize;
-			for (uint32_t x = 0; x < s->width; x++) {
-				const uint8_t a = row[(size_t)x * 4 + 3];
-				amin = a < amin ? a : amin;
-				amax = a > amax ? a : amax;
-			}
-		}
-		const uint32_t cx = s->width > 1 ? s->width - 2 : 0;
-		const uint32_t cy = s->height > 1 ? s->height - 2 : 0;
-		const uint8_t *p = ptr + (size_t)cy * linesize + (size_t)cx * 4;
-		blog(LOG_INFO,
-		     "android-browser: alpha probe a=[%u,%u] corner_rgba=(%u,%u,%u,%u) transparent=%d",
-		     amin, amax, p[0], p[1], p[2], p[3], (int)s->transparent);
-		gs_stagesurface_unmap(stage);
-	} else {
-		blog(LOG_WARNING, "android-browser: alpha probe read-back failed");
-	}
-	gs_stagesurface_destroy(stage);
-}
 static void render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
@@ -492,8 +450,6 @@ static void render(void *data, gs_effect_t *effect)
 			s->next_frame = now + 1000000000ULL / s->fps;
 		}
 		if (s->image) {
-			if (now - s->started_at > 1500000000ULL)
-				probe_alpha(s);
 			/* Same alpha contract as the screen-capture source: the blend
 			 * state and the shader technique are stated explicitly, because a
 			 * scene item's blend mode must not be able to turn clear pixels

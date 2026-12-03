@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <obs.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,8 +33,8 @@ void ndi_finder_remove_source_extra_ips(const void *owner_key);
 /* Convenience wrapper for global/default owner_key (NULL). */
 void ndi_finder_set_extra_ips(const char *extra_ips);
 
-/* Triggers an immediate background refresh. */
-void ndi_finder_refresh(void);
+/* Requests a property update once a scan publishes. Force recreates the SDK finder. */
+void ndi_finder_request_snapshot(obs_source_t *source, bool force);
 
 /* Copies current discovered sources snapshot into out[0..max-1]. */
 int ndi_finder_get_sources(struct ndi_discovered_source *out, int max);

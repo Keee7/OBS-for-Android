@@ -36,6 +36,7 @@
 #include "OBSAndroidUsb.hpp" // USB host 总线注册（logcat tag OBS-usb）
 #include "OBSAndroidNdi.hpp" // NDI mDNS/NsdManager 发现桥（logcat tag OBS-ndi）
 #include <QDir>
+#include <QJniEnvironment>
 #include <QListView> // 3-4 命中区：列表行高
 #include <QStandardPaths>
 #include <QToolBar> // 3-4 命中区：场景/源两排工具按钮
@@ -204,67 +205,41 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 		Qt::DirectConnection);
 
 #ifdef __ANDROID__
-	/* 3-5 前台保活：有输出在跑就把进程钉在前台档（HOME 切后台不再被当成缓存进程回收 ——
-	 * 8.20 实测的 `has died: cch CRE`）。
-	 *
-	 * 这里**不**做"Started 起 / Stopped 停"的配对计数：推流可以在 StreamingStopFail 那条路上
-	 * 停掉、录制可以因写盘错误直接 Stopped，配对少一条就永久漏着通知。改成"读一次真相
-	 * （StreamingActive()/RecordingActive()）再决定起停"，幂等、不会漏。
-	 *
-	 * 但"信号来了当场读"build 52 实测是错的：`RecordingStopped` 发出的那一刻，
-	 * `obs_output_active(fileOutput)` **还是 true**（日志里那一次复核又 start 了一遍，
-	 * 连录三次后 Java 侧 describe 仍是 stop=0，通知永远挂着 —— libobs 要到 `stop_thread`
-	 * 函数尾才 `os_atomic_set_bool(&output->active, false)`，前端那句 `emit RecordingStopped()`
-	 * 排在它前面）。改成：状态信号只把复核排回 GUI 线程事件循环（＝排在当前这层信号栈之后）
-	 * 并打开 1 秒看门狗，看门狗读到 idle 才停服务 —— build 53 实测下一个 tick
-	 * 就读到 false 并 `stopService #1` + `onDestroy`。代价 = 输出结束后最多 1 秒才松手，
-	 * 换来不依赖信号配对（`StreamingStopFail` 那条路仍被看门狗兜住）。看门狗持续运行，
-	 * 以便输出尚未启动时也能发现已激活的相机或麦克风源。
-	 * 排队这一步还有个附带好处：`QTimer` 只能被它的主人线程动，复核统一在 GUI 线程做就不用操心这个。 */
-	QTimer *keepAliveWatchdog = new QTimer(this);
-	keepAliveWatchdog->setInterval(1000);
+	androidKeepAliveWatchdog = new QTimer(this);
+	androidKeepAliveWatchdog->setInterval(1000);
+	connect(androidKeepAliveWatchdog, &QTimer::timeout, this, [this] { SyncAndroidKeepAlive(); });
 
-	auto applyKeepAlive = [this, keepAliveWatchdog](const char *why) {
-		const bool streaming = StreamingActive();
-		const bool recording = RecordingActive();
-		const bool replayBuffer = ReplayBufferActive();
-		const bool keepScreenOnEnabled =
-			config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
-		const char *state = (streaming && recording) ? "streaming+recording"
-			      : streaming                     ? "streaming"
-			      : recording                     ? "recording"
-			                                      : "idle";
-		QString detail;
-		obsAndroidKeepAliveSetRunning(streaming || recording, state, &detail);
-		obsAndroidKeepAliveSetScreenOn(keepScreenOnEnabled, streaming || recording || replayBuffer);
-		/* 看门狗每秒复核一次，只在状态真的变了时才占日志。本 lambda 只在 GUI 线程跑，static 不用加锁。 */
-		static QString lastState;
-		const QString now = QString::fromUtf8(state);
-		if (now != lastState) {
-			lastState = now;
-			blog(LOG_INFO, "OBSBasic: 前台保活状态更新（触发=%s）-> %s", why, detail.toUtf8().constData());
-		}
-		if (!keepAliveWatchdog->isActive())
-			keepAliveWatchdog->start();
+	// Output signals can arrive before libobs clears output->active. Reconcile
+	// on the GUI thread and keep checking until the output really goes idle.
+	auto syncKeepAlive = [this] {
+		QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 	};
-	keepAliveWatchdog->start();
-	/* 排队而不是就地执行：要的是"当前这层信号栈跑完之后"再读真相，那一刻 active 才落定。 */
-	auto syncKeepAlive = [this, applyKeepAlive](const char *why) {
-		QMetaObject::invokeMethod(this, [applyKeepAlive, why] { applyKeepAlive(why); }, Qt::QueuedConnection);
+	connect(this, &OBSBasic::StreamingStarted, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::StreamingStopping, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::StreamingStopped, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingStarted, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingStopping, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingStopped, this, syncKeepAlive, Qt::DirectConnection);
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+		if (state == Qt::ApplicationActive)
+			SyncAndroidKeepAlive(true);
+	});
+
+	QJniEnvironment env;
+	jclass projectionClass = env.findClass("com/obsproject/studio/ObsProjectionHost");
+	static const JNINativeMethod projectionChanged = {
+		"nativeOnProjectionChanged", "()V", reinterpret_cast<void *>(+[](JNIEnv *, jclass) {
+			QMetaObject::invokeMethod(
+				qGuiApp,
+				[] {
+					if (auto *main = OBSBasic::Get())
+						main->SyncAndroidKeepAlive();
+				},
+				Qt::QueuedConnection);
+		}),
 	};
-	connect(keepAliveWatchdog, &QTimer::timeout, this, [applyKeepAlive] { applyKeepAlive("watchdog"); });
-	connect(this, &OBSBasic::StreamingStarted, this, [syncKeepAlive] { syncKeepAlive("StreamingStarted"); },
-		Qt::DirectConnection);
-	connect(this, &OBSBasic::StreamingStopping, this, [syncKeepAlive] { syncKeepAlive("StreamingStopping"); },
-		Qt::DirectConnection);
-	connect(this, &OBSBasic::StreamingStopped, this, [syncKeepAlive] { syncKeepAlive("StreamingStopped"); },
-		Qt::DirectConnection);
-	connect(this, &OBSBasic::RecordingStarted, this, [syncKeepAlive] { syncKeepAlive("RecordingStarted"); },
-		Qt::DirectConnection);
-	connect(this, &OBSBasic::RecordingStopping, this, [syncKeepAlive] { syncKeepAlive("RecordingStopping"); },
-		Qt::DirectConnection);
-	connect(this, &OBSBasic::RecordingStopped, this, [syncKeepAlive] { syncKeepAlive("RecordingStopped"); },
-		Qt::DirectConnection);
+	androidProjectionEvents = projectionClass && env->RegisterNatives(projectionClass, &projectionChanged, 1) == JNI_OK;
+	env.checkAndClearExceptions();
 
 	/* P-17：先把相机权限总线接进 libobs，再弹首启那一批申请框 —— 采集源插件只链 libobs，
 	 * 没有这一句它就问不到 CAMERA（obs_android_camera_ready() 恒 false）。 */
@@ -1174,6 +1149,22 @@ void OBSBasic::InitOBSCallbacks()
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_remove", OBSBasic::SourceRemoved, this);
 	signalHandlers.emplace_back(obs_get_signal_handler(), "source_rename", OBSBasic::SourceRenamed, this);
 #ifdef __ANDROID__
+	for (const char *signal : {"source_activate", "source_deactivate", "source_remove"}) {
+		signalHandlers.emplace_back(
+			obs_get_signal_handler(), signal,
+			[](void *data, calldata_t *params) {
+				auto *source = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+				const char *id = source ? obs_source_get_id(source) : nullptr;
+				if (!id || (std::string_view(id) != "android_camera_input" &&
+					    std::string_view(id) != "android_audio_input"))
+					return;
+				auto *main = static_cast<OBSBasic *>(data);
+				QMetaObject::invokeMethod(main, [main] { main->SyncAndroidKeepAlive(); },
+							  Qt::QueuedConnection);
+			},
+			this);
+	}
+	QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 	signalHandlers.emplace_back(
 		obs_get_signal_handler(), "source_create",
 		[](void *data, calldata_t *params) {
@@ -2427,6 +2418,10 @@ void OBSBasic::closeWindow()
 	/* Clear all scene data (dialogs, widgets, widget sub-items, scenes,
 	 * sources, etc) so that all references are released before shutdown */
 	ClearSceneData();
+#ifdef __ANDROID__
+	androidKeepAliveWatchdog->stop();
+	obsAndroidKeepAliveShutdown();
+#endif
 
 	OnEvent(OBS_FRONTEND_EVENT_EXIT);
 
@@ -2581,8 +2576,36 @@ void OBSBasic::SetDisplayAffinity(QWindow *window)
 #endif
 }
 
+#ifdef __ANDROID__
+void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
+{
+	if (isClosing())
+		return;
+	const bool streaming = StreamingActive();
+	const bool recording = RecordingActive();
+	const bool replay = ReplayBufferActive();
+	const bool keepScreenOn = config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
+	const char *state = streaming && recording ? "streaming+recording" : streaming ? "streaming" :
+								     recording ? "recording" : "idle";
+	bool captureActive;
+	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording, state, captureActive);
+	obsAndroidKeepAliveSetScreenOn(keepScreenOn, streaming || recording || replay, reapplyScreenFlag);
+
+	const bool watch = streaming || recording || replay || captureActive || !synced || !androidProjectionEvents;
+	if (watch && !androidKeepAliveWatchdog->isActive())
+		androidKeepAliveWatchdog->start();
+	else if (!watch)
+		androidKeepAliveWatchdog->stop();
+}
+#endif
+
 void OBSBasic::OnEvent(enum obs_frontend_event event)
 {
+#ifdef __ANDROID__
+	if (event == OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED || event == OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING ||
+	    event == OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED)
+		QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
+#endif
 	if (api) {
 		api->on_event(event);
 	}

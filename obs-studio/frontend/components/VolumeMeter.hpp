@@ -52,6 +52,9 @@ private:
 	OBSVolMeter obsVolumeMeter;
 
 	static QPointer<QTimer> updateTimer;
+	static int visibleMeterCount;
+	bool countedAsVisible = false;
+	void setTimerVisible(bool visible);
 
 	static void obsVolMeterChanged(void *data, const float magnitude[MAX_AUDIO_CHANNELS],
 				       const float peak[MAX_AUDIO_CHANNELS], const float inputPeak[MAX_AUDIO_CHANNELS]);
@@ -231,6 +234,7 @@ public:
 
 	virtual void resizeEvent(QResizeEvent *event) override;
 	virtual void showEvent(QShowEvent *event) override;
+	virtual void hideEvent(QHideEvent *event) override;
 	virtual void mousePressEvent(QMouseEvent *event) override;
 	virtual void wheelEvent(QWheelEvent *event) override;
 

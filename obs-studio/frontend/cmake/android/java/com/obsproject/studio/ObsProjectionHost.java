@@ -72,6 +72,16 @@ public final class ObsProjectionHost {
 
     private ObsProjectionHost() {}
 
+    private static native void nativeOnProjectionChanged();
+
+    private static void notifyProjectionChanged() {
+        try {
+            nativeOnProjectionChanged();
+        } catch (UnsatisfiedLinkError ignored) {
+            // A native host without the callback continues to check projection state.
+        }
+    }
+
     /* ===================== 给 native / 别的组件用的静态口 ===================== */
 
     /**
@@ -511,7 +521,8 @@ public final class ObsProjectionHost {
         wantProjection = false; // 意图位跟着一起落，否则保活服务会一直白占 mediaProjection 那一档
         lastAction = "MediaProjection 投影已释放（" + why + "）";
         Log.i(TAG, lastAction);
-        ObsForegroundService.retypeIfNeeded(); // 前台服务里 mediaProjection 那一位要跟着落
+        ObsForegroundService.projectionEnded();
+        notifyProjectionChanged();
         return true;
     }
 
@@ -519,7 +530,7 @@ public final class ObsProjectionHost {
      * 保活服务挑前台类型时问的就是这一格：**"打算投影"或"已经握着令牌"**都算要 mediaProjection 那一档。
      * 只用 hasProjection() 会死锁在顺序上 —— 令牌要等服务改好档才要得下来（见 takeToken 上面那段实测）。
      */
-    public static synchronized boolean projectionActive() {
+    public static boolean projectionActive() {
         return wantProjection || projection != null;
     }
 
@@ -590,6 +601,7 @@ public final class ObsProjectionHost {
         // Android requires this foreground service type before exchanging the result for a token.
         Log.i(TAG, "已获取屏幕录制授权，正在更新前台服务类型以创建投影对象");
         ObsForegroundService.ensureProjectionForeground(app, () -> takeToken(app, resultCode, data, generation));
+        notifyProjectionChanged();
     }
 
     /**
@@ -652,7 +664,8 @@ public final class ObsProjectionHost {
                     }
                     if (current) {
                         Log.w(TAG, line);
-                        ObsForegroundService.retypeIfNeeded(); // 只有真的收回了当前令牌才要落那一档
+                        ObsForegroundService.projectionEnded();
+                        notifyProjectionChanged();
                     } else {
                         Log.i(TAG, line);
                     }
@@ -690,11 +703,14 @@ public final class ObsProjectionHost {
         wantProjection = false;
         Log.w(TAG, "屏幕投影已中止（" + why + "），已更新前台服务状态");
         ObsForegroundService.releaseProjectionForeground(app);
+        notifyProjectionChanged();
     }
 
     private static void consentRequestFailed() {
+        final boolean changed = wantProjection;
         wantProjection = false;
         consentRequestPending = false;
+        if (changed) notifyProjectionChanged();
     }
 
     private static synchronized void abortConsent(int generation) {

@@ -67,6 +67,7 @@ struct ndi_source {
 	volatile long thread_started;
 	volatile long stopping;
 	volatile long hidden;
+	os_event_t *stop_event;
 
 	char source_name[NDI_FINDER_NAME_LEN];
 	char manual_name[NDI_FINDER_NAME_LEN];
@@ -246,12 +247,7 @@ static void deliver_audio_frame(struct ndi_source *s, const NDIlib_audio_frame_v
 
 static void sleep_interruptible(struct ndi_source *s, uint32_t ms)
 {
-	uint32_t slept = 0;
-	while (slept < ms && !os_atomic_load_long(&s->stopping)) {
-		const uint32_t step = (ms - slept) > 50U ? 50U : (ms - slept);
-		os_sleep_ms(step);
-		slept += step;
-	}
+	os_event_timedwait(s->stop_event, ms);
 }
 
 static bool resolve_target_source(struct ndi_source *s, NDIlib_source_t *out, char *name_buf, size_t name_sz,
@@ -279,11 +275,29 @@ static bool resolve_target_source(struct ndi_source *s, NDIlib_source_t *out, ch
 	return true;
 }
 
+static void release_finder_task(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	ndi_finder_release();
+}
+
+static void release_finder_async(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	obs_queue_task(OBS_TASK_DESTROY, release_finder_task, NULL, false);
+}
+
 static void *ndi_recv_thread(void *arg)
 {
 	struct ndi_source *s = arg;
 	uint32_t backoff_ms = NDI_RETRY_MIN_MS;
+	if (!s->source_name[0] && !s->manual_name[0]) {
+		set_status(s, obs_module_text("Ndi.Status.NoSource"));
+		os_event_wait(s->stop_event);
+		return NULL;
+	}
 
+	ndi_finder_acquire();
 	while (!os_atomic_load_long(&s->stopping)) {
 		const struct ndi_api *api = ndi_runtime_acquire();
 		if (!api) {
@@ -395,6 +409,7 @@ static void *ndi_recv_thread(void *arg)
 		}
 	}
 
+	release_finder_async(NULL);
 	return NULL;
 }
 
@@ -402,6 +417,7 @@ static void ndi_start_thread(struct ndi_source *s)
 {
 	if (os_atomic_load_long(&s->thread_started))
 		return;
+	os_event_reset(s->stop_event);
 	os_atomic_set_long(&s->stopping, 0);
 	if (pthread_create(&s->thread, NULL, ndi_recv_thread, s) == 0)
 		os_atomic_set_long(&s->thread_started, 1);
@@ -412,6 +428,7 @@ static void ndi_stop_thread(struct ndi_source *s)
 	if (!os_atomic_load_long(&s->thread_started))
 		return;
 	os_atomic_set_long(&s->stopping, 1);
+	os_event_signal(s->stop_event);
 	pthread_join(s->thread, NULL);
 	os_atomic_set_long(&s->thread_started, 0);
 }
@@ -459,8 +476,11 @@ static void *ndi_source_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct ndi_source *s = bzalloc(sizeof(*s));
 	s->source = source;
+	if (os_event_init(&s->stop_event, OS_EVENT_TYPE_MANUAL) != 0) {
+		bfree(s);
+		return NULL;
+	}
 	pthread_mutex_init(&s->mtx, NULL);
-	ndi_finder_acquire();
 	apply_settings(s, settings);
 	os_atomic_set_long(&s->hidden, obs_source_showing(source) ? 0 : 1);
 	if (obs_source_active(source) ||
@@ -474,7 +494,7 @@ static void ndi_source_destroy(void *data)
 	struct ndi_source *s = data;
 	ndi_stop_thread(s);
 	ndi_finder_remove_source_extra_ips(s);
-	ndi_finder_release();
+	os_event_destroy(s->stop_event);
 	pthread_mutex_destroy(&s->mtx);
 	bfree(s);
 }
@@ -550,16 +570,6 @@ static void format_status_text(struct ndi_source *s, char *out, size_t out_sz)
 	}
 }
 
-static void refresh_status_property(obs_properties_t *props, struct ndi_source *s)
-{
-	obs_property_t *st = obs_properties_get(props, "ndi_status");
-	if (!st)
-		return;
-	char status_text[384] = {0};
-	format_status_text(s, status_text, sizeof(status_text));
-	obs_property_set_description(st, status_text);
-}
-
 static void populate_source_list(obs_property_t *list, const char *current)
 {
 	obs_property_list_clear(list);
@@ -593,15 +603,12 @@ static void populate_source_list(obs_property_t *list, const char *current)
 
 static bool on_refresh_sources(obs_properties_t *props, obs_property_t *property, void *data)
 {
+	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
 	struct ndi_source *s = data;
-	ndi_finder_refresh();
-	os_sleep_ms(450);
-	obs_property_t *list = obs_properties_get(props, "ndi_source_name");
-	if (list)
-		populate_source_list(list, s ? s->source_name : "");
-	refresh_status_property(props, s);
-	return true;
+	if (s)
+		ndi_finder_request_snapshot(s->source, true);
+	return false;
 }
 
 static bool on_extra_ips_modified(void *priv, obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
@@ -618,11 +625,15 @@ static bool on_extra_ips_modified(void *priv, obs_properties_t *props, obs_prope
 static obs_properties_t *ndi_source_properties(void *data)
 {
 	struct ndi_source *s = data;
-	obs_properties_t *props = obs_properties_create();
+	if (s)
+		ndi_finder_acquire();
+	obs_properties_t *props = obs_properties_create_param(s, s ? release_finder_async : NULL);
 
 	obs_property_t *src_list = obs_properties_add_list(
 		props, "ndi_source_name", obs_module_text("Ndi.Prop.Source"), OBS_COMBO_TYPE_LIST,
 		OBS_COMBO_FORMAT_STRING);
+	if (s)
+		ndi_finder_request_snapshot(s->source, false);
 	populate_source_list(src_list, s ? s->source_name : "");
 	obs_properties_add_button2(props, "ndi_refresh", obs_module_text("Ndi.Prop.Refresh"), on_refresh_sources, s);
 

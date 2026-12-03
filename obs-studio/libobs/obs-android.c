@@ -232,6 +232,47 @@ void obs_key_combination_to_str(obs_key_combination_t combination, struct dstr *
  * 变化的是 Java 侧的快照，不是这个指针，所以不加锁是安全的，加 os_mutex 反而要在
  * 每条包装函数的错误路径上解锁、更容易出错。 */
 static const struct obs_android_usb_host *usb_host;
+static pthread_mutex_t usb_events_mutex = PTHREAD_MUTEX_INITIALIZER;
+static DARRAY(os_event_t *) usb_change_events;
+static struct obs_android_usb_revisions usb_revisions;
+
+void obs_android_usb_add_change_event(os_event_t *event)
+{
+	pthread_mutex_lock(&usb_events_mutex);
+	if (da_find(usb_change_events, &event, 0) == DARRAY_INVALID)
+		da_push_back(usb_change_events, &event);
+	pthread_mutex_unlock(&usb_events_mutex);
+}
+
+void obs_android_usb_remove_change_event(os_event_t *event)
+{
+	pthread_mutex_lock(&usb_events_mutex);
+	const size_t idx = da_find(usb_change_events, &event, 0);
+	if (idx != DARRAY_INVALID)
+		da_erase(usb_change_events, idx);
+	if (!usb_change_events.num)
+		da_free(usb_change_events);
+	pthread_mutex_unlock(&usb_events_mutex);
+}
+
+void obs_android_usb_notify_change(enum obs_android_usb_change change)
+{
+	if ((unsigned)change >= OBS_ANDROID_USB_CHANGE_COUNT)
+		return;
+	pthread_mutex_lock(&usb_events_mutex);
+	usb_revisions.value[change]++;
+	for (size_t i = 0; i < usb_change_events.num; i++)
+		os_event_signal(usb_change_events.array[i]);
+	pthread_mutex_unlock(&usb_events_mutex);
+}
+
+struct obs_android_usb_revisions obs_android_usb_get_revisions(void)
+{
+	pthread_mutex_lock(&usb_events_mutex);
+	const struct obs_android_usb_revisions revisions = usb_revisions;
+	pthread_mutex_unlock(&usb_events_mutex);
+	return revisions;
+}
 
 void obs_android_set_usb_host(const struct obs_android_usb_host *host)
 {
@@ -243,6 +284,14 @@ void obs_android_set_usb_host(const struct obs_android_usb_host *host)
 bool obs_android_usb_ready(void)
 {
 	return usb_host != NULL;
+}
+
+enum obs_android_usb_presence obs_android_usb_device_presence(const char *name)
+{
+	const struct obs_android_usb_host *h = usb_host;
+	if (!h || !h->get_presence || !name || !*name)
+		return OBS_ANDROID_USB_UNKNOWN;
+	return h->get_presence(h->param, name);
 }
 
 int obs_android_usb_enum_devices(struct obs_android_usb_device *out, int max)

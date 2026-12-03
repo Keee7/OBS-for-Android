@@ -281,6 +281,11 @@ class OBSBasic : public OBSMainWindow {
 private:
 	obs_frontend_callbacks *api = nullptr;
 	std::vector<OBSSignal> signalHandlers;
+#ifdef __ANDROID__
+	QTimer *androidKeepAliveWatchdog = nullptr;
+	bool androidProjectionEvents = false;
+	void SyncAndroidKeepAlive(bool reapplyScreenFlag = false);
+#endif
 
 	bool loaded = false;
 	bool isClosing_ = false;

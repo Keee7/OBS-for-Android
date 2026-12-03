@@ -73,6 +73,21 @@ public final class ObsCameraHighSpeedHost {
 
     private ObsCameraHighSpeedHost() {}
 
+    private static native void nativeOnSessionFailed(long sessionId);
+
+    // Publish while holding st.lock so stop() can discard the native entry
+    // after every in-flight notification for this session is complete.
+    private static void markFailedLocked(SessionState st, String message) {
+        if (st.closed || st.failed) return;
+        st.error = message != null ? message : "unknown error";
+        st.failed = true;
+        try {
+            nativeOnSessionFailed(st.id);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Older native hosts read isFailed() directly.
+        }
+    }
+
     private static Handler ensureHandler() {
         synchronized (THREAD_LOCK) {
             if (sThread == null || !sThread.isAlive()) {
@@ -181,7 +196,10 @@ public final class ObsCameraHighSpeedHost {
         final SessionState st = new SessionState(id, cameraId, surface, fpsLo, fpsHi);
         SESSIONS.put(id, st);
 
-        handler.post(() -> openAsync(manager, st, handler));
+        if (!handler.post(() -> openAsync(manager, st, handler))) {
+            SESSIONS.remove(id);
+            return 0L;
+        }
         return id;
     }
 
@@ -219,10 +237,7 @@ public final class ObsCameraHighSpeedHost {
                         if (st.device == camera) {
                             st.device = null;
                         }
-                        if (!st.closed && !st.failed) {
-                            st.error = "camera disconnected";
-                            st.failed = true;
-                        }
+                        markFailedLocked(st, "camera disconnected");
                     }
                     safeCloseDevice(camera);
                 }
@@ -234,10 +249,7 @@ public final class ObsCameraHighSpeedHost {
                         if (st.device == camera) {
                             st.device = null;
                         }
-                        if (!st.closed && !st.failed) {
-                            st.error = "camera error=" + error;
-                            st.failed = true;
-                        }
+                        markFailedLocked(st, "camera error=" + error);
                     }
                     safeCloseDevice(camera);
                 }
@@ -309,8 +321,7 @@ public final class ObsCameraHighSpeedHost {
             if (st.closed) {
                 return;
             }
-            st.error = msg != null ? msg : "unknown error";
-            st.failed = true;
+            markFailedLocked(st, msg);
             sess = st.session;
             dev = st.device;
             st.session = null;
@@ -326,8 +337,7 @@ public final class ObsCameraHighSpeedHost {
     }
 
     private static void failSessionLocked(SessionState st, String msg) {
-        st.error = msg != null ? msg : "unknown error";
-        st.failed = true;
+        markFailedLocked(st, msg);
         final CameraConstrainedHighSpeedCaptureSession sess = st.session;
         final CameraDevice dev = st.device;
         st.session = null;

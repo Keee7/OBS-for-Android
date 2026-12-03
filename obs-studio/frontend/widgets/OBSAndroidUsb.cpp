@@ -6,6 +6,7 @@
 #include <obs.h> // obs_android_set_usb_host / struct obs_android_usb_device
 
 #include <QByteArray>
+#include <QJniEnvironment>
 #include <QStringList>
 #include <QJniObject>
 #include <utility/AndroidJniContext.hpp>
@@ -15,6 +16,11 @@
 /* Java 侧的桥类（frontend/cmake/android/java/com/obsproject/studio/ObsUsbHost.java）
  * 全是 public static 方法，所以只用 QJniObject::callStaticObjectMethod / callStaticMethod。 */
 static const char kUsbHostClass[] = "com/obsproject/studio/ObsUsbHost";
+
+static void JNICALL onUsbChanged(JNIEnv *, jclass, jint change)
+{
+	obs_android_usb_notify_change(static_cast<obs_android_usb_change>(change));
+}
 
 static QString jstringToQString(const QJniObject &s)
 {
@@ -84,6 +90,20 @@ static void jbCloseFd(void *param, int fd)
 	QJniObject::callStaticMethod<void>(kUsbHostClass, "closeFd", "(I)V", fd);
 }
 
+static obs_android_usb_presence jbGetPresence(void *, const char *name)
+{
+	const auto path = QJniObject::fromString(QString::fromUtf8(name));
+	const jint presence = QJniObject::callStaticMethod<jint>(kUsbHostClass, "devicePresence", "(Ljava/lang/String;)I",
+							     path.object<jstring>());
+	switch (presence) {
+	case OBS_ANDROID_USB_PRESENT:
+	case OBS_ANDROID_USB_ABSENT:
+		return static_cast<obs_android_usb_presence>(presence);
+	default:
+		return OBS_ANDROID_USB_UNKNOWN;
+	}
+}
+
 /* 生命周期约定与相机总线（kCameraHost）相同：文件级 const、退出时不注销。四条腿里拿不到
  * Java 对象/类时全部按失败值返回（-1 / 空表），不会在拆链途中抛 JNI 异常 —— 这就是
  * 这张表可以不为退出专门注销的原因。 */
@@ -93,6 +113,7 @@ static const struct obs_android_usb_host kUsbHost = {
 	jbRequestPermission,
 	jbOpenFd,
 	jbCloseFd,
+	jbGetPresence,
 };
 
 bool obsAndroidUsbRegisterBus(QString *detail)
@@ -127,6 +148,13 @@ bool obsAndroidUsbRegisterBus(QString *detail)
 	}
 
 	obs_android_set_usb_host(&kUsbHost);
+	QJniEnvironment env;
+	jclass cls = env.findClass(kUsbHostClass);
+	static const JNINativeMethod method = {"nativeOnUsbChanged", "(I)V", reinterpret_cast<void *>(onUsbChanged)};
+	if (!cls || env->RegisterNatives(cls, &method, 1) != JNI_OK) {
+		env.checkAndClearExceptions();
+		blog(LOG_WARNING, "OBSAndroidUsb: USB events unavailable; capture sources will check device snapshots");
+	}
 
 	/* 现调探针（与屏幕总线注册处同一个思路）：这一轮还没有任何采集源来问，所以
 	 * "native → libobs 总线 → JNI → Java snapshot 走得通"这件事只有靠这一发有一手证据。

@@ -4,7 +4,7 @@
  * 忠实移植，仅改了包名与两条广播 action 的字符串前缀）。
  *
  * 职责边界：这个类只做 Android Framework 那一侧必须做的事 —— 枚举、申请授权、
- * openDevice 拿 fd、监听热插拔。它不理解 OBS，也不链 JNI 符号；native 侧
+ * openDevice 拿 fd，并通过已注册的 JNI 回调通知设备与授权变化。native 侧
  * （frontend/widgets/OBSAndroidUsb.cpp）用 QJniObject 静态调这里的 public static 方法，
  * 再通过 libobs 的 obs_android_usb_* 总线转交给采集插件（android-capture/uvc-input.c）。
  *
@@ -81,6 +81,21 @@ public final class ObsUsbHost {
     private static long pendingPermissionAtMs = 0L;
 
     private ObsUsbHost() {}
+
+    // Match obs_android_usb_change in obs-android.h.
+    private static final int TOPOLOGY_CHANGED = 0;
+    private static final int PERMISSION_CHANGED = 1;
+    private static final int LEASE_RETURNED = 2;
+
+    private static native void nativeOnUsbChanged(int change);
+
+    private static void notifyUsbChanged(int change) {
+        try {
+            nativeOnUsbChanged(change);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Capture sources can still read the current device snapshot.
+        }
+    }
 
     /** native 在 obs_startup 前后各调一次都行；重复调用是幂等的。 */
     public static synchronized boolean install(Context ctx) {
@@ -174,6 +189,12 @@ public final class ObsUsbHost {
               .append(isVideoDevice(d) ? "1" : "0");
         }
         return sb.toString();
+    }
+
+    // Match obs_android_usb_presence in obs-android.h. Inspect the full device map.
+    public static synchronized int devicePresence(String name) {
+        if (manager == null || name == null || name.isEmpty()) return 0;
+        return manager.getDeviceList().containsKey(name) ? 1 : 2;
     }
 
     /** 给人看的名字：vid:pid + 产品名 + 授权状态。getProductName() 要 API 31 且有权限才稳。 */
@@ -312,6 +333,7 @@ public final class ObsUsbHost {
         }
         Log.i(TAG, "closeFd(" + fd + ") 已关闭 " + loan.name
               + "（剩余活跃连接=" + connections.size() + "，借出fd=" + loans.size() + "）");
+        notifyUsbChanged(LEASE_RETURNED);
     }
 
     private static void disconnect(String name) {
@@ -373,6 +395,8 @@ public final class ObsUsbHost {
                 }
             }
             dropDisconnected();
+            if (plug) notifyUsbChanged(TOPOLOGY_CHANGED);
+            if (PERMISSION_ACTION.equals(action)) notifyUsbChanged(PERMISSION_CHANGED);
             Log.i(TAG, "收到广播 " + action + "（热插拔计数 " + hotplugEvents + "，当前设备数 "
                        + (manager == null ? -1 : manager.getDeviceList().size()) + "）");
         }

@@ -11,11 +11,12 @@ void obsAndroidKeepAliveSetLocale(const char *locale);
 
 // running=true → 起前台服务（state 进通知栏文案，如 "streaming"/"recording"/"streaming+recording"）；
 // running=false → 停。幂等：重复 true 只刷文案，重复 false 不再惊动 Java。
-// 返回是否让 Java 侧认了这次请求；detail 带一行原文（含 Java describe() 的计数器）供 blog。
-bool obsAndroidKeepAliveSetRunning(bool running, const char *state, QString *detail = nullptr);
+// 返回是否让 Java 侧接受了这次请求，同时报告是否有活跃的相机或麦克风源。
+bool obsAndroidKeepAliveSetRunning(bool running, const char *state, bool &captureActive);
+void obsAndroidKeepAliveShutdown();
 
 // 一行状态快照（起停请求数 / running / wakelock / 最后一次错误），给日志与冒烟用。
 QString obsAndroidKeepAliveStatus();
 
 // 根据设置与当前推流/录制/回放缓存/屏幕采集状态控制 Activity 的 FLAG_KEEP_SCREEN_ON。
-void obsAndroidKeepAliveSetScreenOn(bool enabled, bool outputActive);
+void obsAndroidKeepAliveSetScreenOn(bool enabled, bool outputActive, bool reapply = false);

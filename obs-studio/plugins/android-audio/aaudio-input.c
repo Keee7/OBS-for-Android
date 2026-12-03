@@ -69,7 +69,8 @@ struct aaudio_source {
 	AAudioStream *stream;
 	pthread_t thread;
 	bool thread_started;
-	os_event_t *stop_event;
+	atomic_bool stopping;
+	os_event_t *wake_event;
 
 	/* settings */
 	int32_t device_id;
@@ -567,14 +568,35 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *
 static void *aaudio_watch_thread(void *param)
 {
 	struct aaudio_source *data = param;
-	while (os_event_try(data->stop_event) != 0) {
-		os_sleep_ms(250);
-		if (os_event_try(data->stop_event) == 0)
+	unsigned wait_ms = 0;
+	unsigned retry_ms = 1000;
+	uint64_t route_revision = 0;
+	while (!atomic_load(&data->stopping)) {
+		if (wait_ms)
+			os_event_timedwait(data->wake_event, wait_ms);
+		if (atomic_load(&data->stopping))
 			break;
-
 		if (!data->stream) {
-			if (!aaudio_stream_open(data))
-				os_sleep_ms(750);
+			const uint64_t revision = obs_android_audio_route_revision();
+			if (revision != route_revision)
+				retry_ms = 1000;
+			route_revision = revision;
+			if (obs_android_audio_ready() && !obs_android_audio_has_permission()) {
+				/* Permission changes do not always produce a route event. */
+				wait_ms = 2000;
+				continue;
+			}
+			if (!aaudio_stream_open(data)) {
+				wait_ms = retry_ms;
+				if (retry_ms < 8000)
+					retry_ms *= 2;
+				continue;
+			}
+			data->last_push_ns = os_gettime_ns();
+			data->last_rate_check_ns = data->last_push_ns;
+			data->last_cb_count = atomic_load_explicit(&data->cb_count, memory_order_relaxed);
+			retry_ms = 1000;
+			wait_ms = 250;
 			continue;
 		}
 
@@ -594,17 +616,18 @@ static void *aaudio_watch_thread(void *param)
 			     data->rate > 0 ? (double)total_frames / (double)data->rate : 0.0);
 			data->last_logged_pushes = pushes;
 		}
-		const bool stalled = data->last_push_ns && now - data->last_push_ns > 1200000000ULL;
+		const bool stalled = now - data->last_push_ns > 1200000000ULL;
 
 		/* 空转判定：正常约 50 次/秒（960 帧一块），超过 500 次/秒说明 HAL 在
 		 * 拿重复数据兜圈子，state 还停在 3/4 之间，只能靠频率认出来。 */
 		bool spinning = false;
-		if (now - data->last_rate_check_ns >= 500000000ULL) {
+		const uint64_t elapsed = now - data->last_rate_check_ns;
+		if (elapsed >= 500000000ULL) {
 			const uint32_t cb_count = atomic_load_explicit(&data->cb_count, memory_order_relaxed);
 			const uint32_t delta = cb_count - data->last_cb_count;
 			data->last_cb_count = cb_count;
 			data->last_rate_check_ns = now;
-			spinning = delta > 250;
+			spinning = (uint64_t)delta * 2000000ULL > elapsed;
 		}
 
 		if (st == AAUDIO_STREAM_STATE_DISCONNECTED || st == AAUDIO_STREAM_STATE_CLOSED || stalled ||
@@ -615,19 +638,25 @@ static void *aaudio_watch_thread(void *param)
 			aaudio_stream_close(data);
 			data->last_push_ns = 0;
 			data->clock_start_ns = 0;
-			data->last_cb_count = atomic_load_explicit(&data->cb_count, memory_order_relaxed);
-			data->last_rate_check_ns = 0;
-			os_sleep_ms(300);
+			wait_ms = 550;
 		}
 	}
 	return NULL;
 }
 
+static void aaudio_route_changed(void *param)
+{
+	struct aaudio_source *data = param;
+	os_event_signal(data->wake_event);
+}
+
 static void aaudio_capture_stop(struct aaudio_source *data)
 {
 	if (data->thread_started) {
-		os_event_signal(data->stop_event);
+		atomic_store(&data->stopping, true);
+		os_event_signal(data->wake_event);
 		pthread_join(data->thread, NULL);
+		obs_android_audio_remove_route_callback(aaudio_route_changed, data);
 		data->thread_started = false;
 	}
 
@@ -642,8 +671,6 @@ static void aaudio_capture_stop(struct aaudio_source *data)
 	blog(LOG_INFO, "aaudio: 采集已停止（共回调 %llu 次 / %llu 帧）",
 	     (unsigned long long) atomic_load_explicit(&data->pushes, memory_order_relaxed),
 	     (unsigned long long) atomic_load_explicit(&data->frames_total, memory_order_relaxed));
-
-	os_event_reset(data->stop_event);
 }
 
 static bool aaudio_capture_start(struct aaudio_source *data)
@@ -651,13 +678,12 @@ static bool aaudio_capture_start(struct aaudio_source *data)
 	if (data->thread_started)
 		return true;
 
-	/* 先试一次；失败不阻塞激活，交给监护线程重试（插卡/开应用先后顺序不定）。 */
-	if (!data->stream)
-		aaudio_stream_open(data);
-
+	os_event_reset(data->wake_event);
+	atomic_store(&data->stopping, false);
+	obs_android_audio_add_route_callback(aaudio_route_changed, data);
 	if (pthread_create(&data->thread, NULL, aaudio_watch_thread, data) != 0) {
 		blog(LOG_ERROR, "aaudio: 创建监护线程失败");
-		aaudio_stream_close(data);
+		obs_android_audio_remove_route_callback(aaudio_route_changed, data);
 		return false;
 	}
 
@@ -680,8 +706,9 @@ static void *aaudio_create(obs_data_t *settings, obs_source_t *source)
 	atomic_init(&data->frames_total, 0);
 	atomic_init(&data->last_peak, 0);
 	atomic_init(&data->last_cb_frames, 0);
+	atomic_init(&data->stopping, false);
 
-	if (os_event_init(&data->stop_event, OS_EVENT_TYPE_MANUAL) != 0) {
+	if (os_event_init(&data->wake_event, OS_EVENT_TYPE_AUTO) != 0) {
 		blog(LOG_ERROR, "aaudio: os_event_init 失败");
 		bfree(data);
 		return NULL;
@@ -698,7 +725,7 @@ static void aaudio_destroy(void *ptr)
 		return;
 
 	aaudio_capture_stop(data);
-	os_event_destroy(data->stop_event);
+	os_event_destroy(data->wake_event);
 	bfree(data);
 }
 

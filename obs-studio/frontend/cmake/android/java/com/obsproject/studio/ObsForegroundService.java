@@ -79,8 +79,8 @@ public final class ObsForegroundService extends Service {
     private static volatile String lastPromoteType = "<none>";
     /** 等"服务已带投影档"这一步的续体（只有一条活动投影 ⇒ 一个格子够） */
     private static volatile Runnable pendingAfterPromote = null;
-    /** 这个服务是不是我们替投影空手起起来的 —— 决定令牌换不成时该不该把它停掉 */
-    private static volatile boolean startedForProjection = false;
+    /** OBS requested the service for output or camera/microphone capture. */
+    private static boolean nativeRequested = false;
     /** OBS 前端选定的语言（BCP-47，如 "en-US" / "zh-CN"），空串表示跟随系统 */
     private static volatile String appLocale = "";
 
@@ -145,6 +145,12 @@ public final class ObsForegroundService extends Service {
      * 那一刻应用在前景，正常不会走到；真走到了就是要改触发点位的信号。
      */
     public static synchronized boolean start(Context ctx, String state) {
+        if (!startService(ctx, state)) return false;
+        nativeRequested = true;
+        return true;
+    }
+
+    private static boolean startService(Context ctx, String state) {
         if (ctx == null) {
             lastError = "start(null context)";
             Log.e(TAG, lastError);
@@ -171,6 +177,18 @@ public final class ObsForegroundService extends Service {
     }
 
     public static synchronized boolean stop(Context ctx) {
+        if (ObsProjectionHost.projectionActive()) {
+            nativeRequested = false;
+            lastState = "screen-capture";
+            retypeIfNeeded();
+            return true;
+        }
+        if (!stopService(ctx)) return false;
+        nativeRequested = false;
+        return true;
+    }
+
+    private static boolean stopService(Context ctx) {
         stopRequests++;
         if (ctx == null) {
             lastError = "stop(null context)";
@@ -299,6 +317,10 @@ public final class ObsForegroundService extends Service {
         synchronized (ObsForegroundService.class) {
             pending = pendingAfterPromote;
             pendingAfterPromote = null;
+            if (!nativeRequested && !ObsProjectionHost.projectionActive()) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
         }
         if (pending != null && promoted) {
             Log.i(TAG, "前台服务已切换为 MEDIA_PROJECTION 类型，继续获取授权");
@@ -432,50 +454,33 @@ public final class ObsForegroundService extends Service {
             });
             return;
         }
-        startedForProjection = true;
         pendingAfterPromote = after;
-        if (!start(ctx, "screen-capture")) {
-            /* 起服务本身就失败了：不能留一个永远等不到改档的续体挂在那儿。
-               startedForProjection 跟着落回去 —— 服务根本没起来，没有要回滚的通知。 */
+        if (!startService(ctx, "screen-capture")) {
             pendingAfterPromote = null;
-            startedForProjection = false;
             Log.e(TAG, "启动投影前台服务失败，中止获取投影：" + lastError);
             releaseProjectionForeground(ctx);
         }
     }
 
-    /**
-     * 令牌真的换到了（ObsProjectionHost.takeToken 成功那一发调）。把 startedForProjection 落回 false。
-     *
-     * 为什么必须有这一下：这面旗子的含义是"服务是**我们为了投影、空着手**起起来的，投影没成
-     * 就该把它收掉"。令牌一旦到手，投影就成立了 —— 旗子的使命已经完成。不清它，旗子会一直挂着，
-     * 于是**之后任何一次** releaseProjectionForeground()（例如下一轮 getMediaProjection 抛异常、
-     * promote 失败）都会判成 wasOurs 去 stop() 整个服务：此刻如果推流/录制正在跑，保活就是被
-     * 投影那条腿的失败顺手拆掉的，进程回到可被系统回收的状态。收尾只该落 mediaProjection 那一档
-     * （那是 retypeIfNeeded 的事），不该收服务本身。
-     */
+    /** Discard the continuation once the projection token is established. */
     public static synchronized void projectionEstablished() {
-        startedForProjection = false;
         pendingAfterPromote = null;
     }
 
-    /**
-     * 投影没了令牌（被拒 / 取令牌失败）时的收尾：
-     * 服务若是我们在 ensureProjectionForeground 里空手起起来的，就把它停掉（不然会留一条
-     * 没人认领的常驻通知 —— 原生那侧的保活看门狗只在有输出在跑时才复核，这时不会来收）；
-     * 本来就有的（正在推流/录制）则只重算类型，把 mediaProjection 那一位落回去，别的不动。
-     */
     public static synchronized void releaseProjectionForeground(Context ctx) {
         ObsProjectionHost.projectionForegroundFailed();
-        final boolean wasOurs = startedForProjection;
-        startedForProjection = false;
         pendingAfterPromote = null;
-        if (wasOurs && instance != null && ctx != null) {
-            Log.i(TAG, "未获取投影授权，正在停止临时启动的前台服务");
-            stop(ctx);
-            return;
-        }
-        retypeIfNeeded();
+        syncAfterProjection(ctx);
+    }
+
+    public static synchronized void projectionEnded() {
+        syncAfterProjection(instance);
+    }
+
+    private static void syncAfterProjection(Context ctx) {
+        if (ObsProjectionHost.projectionActive()) return;
+        if (nativeRequested) retypeIfNeeded();
+        else if (ctx != null) stopService(ctx);
     }
 
     private Context localizedContext() {

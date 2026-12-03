@@ -3,6 +3,8 @@
 #include "ndi-finder.h"
 #include "ndi-runtime.h"
 
+#include <util/darray.h>
+
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,13 +17,15 @@
 
 static pthread_mutex_t g_finder_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_finder_cond = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t g_finder_state_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_finder_thread;
 static bool g_finder_running = false;
 static bool g_finder_joining = false;
 static bool g_finder_stop = false;
 static bool g_finder_recreate = false;
+static bool g_finder_has_snapshot = false;
 static int g_finder_refs = 0;
+typedef DARRAY(obs_weak_source_t *) refresh_requests_t;
+static refresh_requests_t g_refresh_requests;
 
 #define NDI_FINDER_MAX_OWNERS 32
 
@@ -156,6 +160,22 @@ static void upsert_discovered_source(struct ndi_discovered_source *list, int *co
 	dst->from_sdk = from_sdk;
 }
 
+static void finish_refresh_requests(refresh_requests_t *requests, bool published)
+{
+	for (size_t i = 0; i < requests->num; i++) {
+		obs_weak_source_t *weak = requests->array[i];
+		if (published) {
+			obs_source_t *source = obs_weak_source_get_source(weak);
+			if (source) {
+				obs_source_update_properties(source);
+				obs_source_release(source);
+			}
+		}
+		obs_weak_source_release(weak);
+	}
+	da_free(*requests);
+}
+
 static void *finder_thread_main(void *arg)
 {
 	(void)arg;
@@ -176,6 +196,8 @@ static void *finder_thread_main(void *arg)
 		snprintf(user_ips, sizeof(user_ips), "%s", g_user_extra_ips);
 		bool need_recreate = g_finder_recreate;
 		g_finder_recreate = false;
+		refresh_requests_t requests = g_refresh_requests;
+		da_init(g_refresh_requests);
 		pthread_mutex_unlock(&g_finder_mtx);
 
 		if (!api)
@@ -229,7 +251,13 @@ static void *finder_thread_main(void *arg)
 		g_source_count = merged_count;
 		if (merged_count > 0)
 			memcpy(g_sources, merged, (size_t)merged_count * sizeof(g_sources[0]));
-		if (!g_finder_stop && !g_finder_recreate) {
+		g_finder_has_snapshot = true;
+		const bool published = !g_finder_stop;
+		pthread_mutex_unlock(&g_finder_mtx);
+		finish_refresh_requests(&requests, published);
+
+		pthread_mutex_lock(&g_finder_mtx);
+		if (!g_finder_stop && !g_finder_recreate && !g_refresh_requests.num) {
 			struct timespec ts;
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_nsec += 500000000L; /* 500 ms */
@@ -249,40 +277,37 @@ static void *finder_thread_main(void *arg)
 	return NULL;
 }
 
+static void start_finder_locked(void)
+{
+	g_finder_stop = false;
+	g_finder_recreate = true;
+#if defined(__ANDROID__)
+	obs_android_ndi_acquire_discovery();
+#endif
+	if (pthread_create(&g_finder_thread, NULL, finder_thread_main, NULL) == 0) {
+		g_finder_running = true;
+	} else {
+#if defined(__ANDROID__)
+		obs_android_ndi_release_discovery();
+#endif
+	}
+}
+
 void ndi_finder_acquire(void)
 {
 	pthread_mutex_lock(&g_finder_mtx);
-	/* Wait if a previous release() is currently joining the exiting finder thread. */
-	while (g_finder_joining)
-		pthread_cond_wait(&g_finder_state_cond, &g_finder_mtx);
-
 	g_finder_refs++;
-	if (!g_finder_running) {
-		g_finder_stop = false;
-		g_finder_recreate = true;
-#if defined(__ANDROID__)
-		obs_android_ndi_acquire_discovery();
-#endif
-		if (pthread_create(&g_finder_thread, NULL, finder_thread_main, NULL) == 0) {
-			g_finder_running = true;
-		} else {
-#if defined(__ANDROID__)
-			obs_android_ndi_release_discovery();
-#endif
-		}
-	}
+	if (!g_finder_running && !g_finder_joining)
+		start_finder_locked();
 	pthread_mutex_unlock(&g_finder_mtx);
 }
 
 void ndi_finder_release(void)
 {
 	pthread_mutex_lock(&g_finder_mtx);
-	while (g_finder_joining)
-		pthread_cond_wait(&g_finder_state_cond, &g_finder_mtx);
-
 	if (g_finder_refs > 0)
 		g_finder_refs--;
-	const bool should_stop = (g_finder_refs == 0 && g_finder_running);
+	const bool should_stop = g_finder_refs == 0 && g_finder_running && !g_finder_joining;
 	pthread_t thread_to_join;
 	if (should_stop) {
 		g_finder_stop = true;
@@ -290,7 +315,13 @@ void ndi_finder_release(void)
 		thread_to_join = g_finder_thread;
 		pthread_cond_broadcast(&g_finder_cond);
 	}
+	refresh_requests_t abandoned = {0};
+	if (g_finder_refs == 0) {
+		abandoned = g_refresh_requests;
+		da_init(g_refresh_requests);
+	}
 	pthread_mutex_unlock(&g_finder_mtx);
+	finish_refresh_requests(&abandoned, false);
 
 	if (should_stop) {
 		pthread_join(thread_to_join, NULL);
@@ -301,7 +332,9 @@ void ndi_finder_release(void)
 		g_finder_running = false;
 		g_finder_joining = false;
 		g_source_count = 0;
-		pthread_cond_broadcast(&g_finder_state_cond);
+		g_finder_has_snapshot = false;
+		if (g_finder_refs > 0)
+			start_finder_locked();
 		pthread_mutex_unlock(&g_finder_mtx);
 	}
 }
@@ -349,11 +382,19 @@ void ndi_finder_set_extra_ips(const char *extra_ips)
 	ndi_finder_set_source_extra_ips(NULL, extra_ips);
 }
 
-void ndi_finder_refresh(void)
+void ndi_finder_request_snapshot(obs_source_t *source, bool force)
 {
 	pthread_mutex_lock(&g_finder_mtx);
-	g_finder_recreate = true;
-	pthread_cond_broadcast(&g_finder_cond);
+	if (source && g_finder_refs > 0 && (force || !g_finder_has_snapshot || g_finder_joining)) {
+		obs_weak_source_t *weak = obs_source_get_weak_source(source);
+		if (da_find(g_refresh_requests, &weak, 0) == DARRAY_INVALID)
+			da_push_back(g_refresh_requests, &weak);
+		else
+			obs_weak_source_release(weak);
+		if (force)
+			g_finder_recreate = true;
+		pthread_cond_signal(&g_finder_cond);
+	}
 	pthread_mutex_unlock(&g_finder_mtx);
 }
 

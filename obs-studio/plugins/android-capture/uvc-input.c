@@ -56,6 +56,7 @@
 #include <obs-module.h>
 #include "../android-common/android-locale.h"
 #include "../android-common/android-mjpeg-decode.h"
+#include "../android-common/android-usb-wait.h"
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -72,6 +73,7 @@
 #include "uvc-backend-libuvc.h"
 #include "uvc-codec-dec.h"
 #include "uvc-cadence-stats.h"
+#include "uvc-clock.h"
 #include "uvc-recovery.h"
 #include "uvc-ts-smoother.h"
 
@@ -112,7 +114,7 @@
 #define MAX_CONSEC_USB_ERR 5
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 8000ULL
-#define PERM_POLL_MS 500ULL
+#define PERM_POLL_MS 2000ULL
 /* 同一实例连续这么多轮没送出任何帧 = 实例已死（IN 路径全 -1，只有拔插能救），
  * 退避拉到 30s 一档，别 1 秒一轮地锤（真机 1617：猝死后 GET probe -1 无限循环） */
 #define DEAD_ROUND_LIMIT 5U
@@ -285,6 +287,7 @@ struct uvc_source {
 	pthread_t thread;
 	volatile long thread_started;
 	volatile long shutting_down;
+	struct android_usb_wait usb_wait;
 
 	/* USB identity, capture status and descriptor snapshot shared with the properties dialog. */
 	pthread_mutex_t mtx;
@@ -549,8 +552,7 @@ static inline bool uvc_stopping(struct uvc_source *s)
 /* 可中断的睡眠：退避期间也要对 deactivate/destroy 及时响应 */
 static void sleep_check(struct uvc_source *s, uint32_t ms)
 {
-	while (ms-- && !uvc_stopping(s))
-		os_sleep_ms(1);
+	os_event_timedwait(s->usb_wait.stop, ms);
 }
 
 static bool uvc_modes_equal(const struct uvc_mode *a, int na, const struct uvc_mode *b, int nb)
@@ -2714,19 +2716,6 @@ struct uvc_active_pump {
 	bool cancel_timed_out;
 };
 
-static bool uvc_retire_step_deadline(bool monotonic, struct timespec *ts, uint32_t timeout_ms)
-{
-	if (clock_gettime(monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts) != 0)
-		return false;
-	ts->tv_sec += timeout_ms / 1000U;
-	ts->tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
-	if (ts->tv_nsec >= 1000000000L) {
-		ts->tv_sec += 1;
-		ts->tv_nsec -= 1000000000L;
-	}
-	return true;
-}
-
 static void uvc_retire_gate_release(struct uvc_retire_gate *g)
 {
 	if (!g)
@@ -2755,18 +2744,7 @@ static struct uvc_retire_gate *uvc_source_retain_retire_gate(struct uvc_source *
 				free(g);
 				g = NULL;
 			} else {
-				pthread_condattr_t attr;
-				const bool have_attr = pthread_condattr_init(&attr) == 0;
-				bool cond_ok = false;
-				if (have_attr && pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
-					g->monotonic_cond = true;
-					cond_ok = pthread_cond_init(&g->cond, &attr) == 0;
-				} else {
-					cond_ok = pthread_cond_init(&g->cond, NULL) == 0;
-				}
-				if (have_attr)
-					pthread_condattr_destroy(&attr);
-				if (!cond_ok) {
+				if (!uvc_cond_init(&g->cond, &g->monotonic_cond)) {
 					pthread_mutex_destroy(&g->mtx);
 					free(g);
 					g = NULL;
@@ -2835,7 +2813,7 @@ static bool uvc_retire_wait_idle(struct uvc_source *s, unsigned max_wait_ms)
 		const uint64_t rem_ms = (end_ns - now + 999999ULL) / 1000000ULL;
 		const unsigned step_ms = rem_ms > 20U ? 20U : (unsigned)rem_ms;
 		struct timespec ts;
-		if (uvc_retire_step_deadline(g->monotonic_cond, &ts, step_ms))
+		if (uvc_wait_deadline(g->monotonic_cond, &ts, step_ms))
 			pthread_cond_timedwait(&g->cond, &g->mtx, &ts);
 		else
 			break;
@@ -2863,7 +2841,7 @@ static bool uvc_retire_wait_drained(struct uvc_source *s, unsigned max_wait_ms)
 		const uint64_t rem_ms = (end_ns - now + 999999ULL) / 1000000ULL;
 		const unsigned step_ms = rem_ms > 20U ? 20U : (unsigned)rem_ms;
 		struct timespec ts;
-		if (uvc_retire_step_deadline(g->monotonic_cond, &ts, step_ms))
+		if (uvc_wait_deadline(g->monotonic_cond, &ts, step_ms))
 			pthread_cond_timedwait(&g->cond, &g->mtx, &ts);
 		else
 			break;
@@ -3258,6 +3236,7 @@ struct uvc_audio_worker {
 	pthread_t thread;
 	bool started;
 	bool sync_init;
+	bool monotonic_cond;
 	pthread_mutex_t mtx;
 	pthread_cond_t cond;
 	volatile long stop;
@@ -3287,19 +3266,6 @@ static void uvc_audio_error_cb(AAudioStream *stream, void *context, aaudio_resul
 		return;
 	atomic_store_explicit(&w->error_disconnected, true, memory_order_release);
 	uvc_audio_worker_signal(w);
-}
-
-static bool uvc_audio_wait_deadline(struct timespec *ts, uint32_t timeout_ms)
-{
-	if (clock_gettime(CLOCK_MONOTONIC, ts) != 0)
-		return false;
-	ts->tv_sec += timeout_ms / 1000U;
-	ts->tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
-	if (ts->tv_nsec >= 1000000000L) {
-		ts->tv_sec += 1;
-		ts->tv_nsec -= 1000000000L;
-	}
-	return true;
 }
 
 static AAudioStream *uvc_audio_open(struct uvc_source *s, const char *usb_device, bool first_attempt,
@@ -3427,7 +3393,7 @@ static void *uvc_audio_worker_main(void *arg)
 			       !atomic_exchange_explicit(&w->error_disconnected, false, memory_order_acq_rel) &&
 			       AAudioStream_getState(stream) != AAUDIO_STREAM_STATE_DISCONNECTED) {
 				struct timespec ts;
-				if (uvc_audio_wait_deadline(&ts, 2000))
+				if (uvc_wait_deadline(w->monotonic_cond, &ts, 2000))
 					pthread_cond_timedwait(&w->cond, &w->mtx, &ts);
 				else
 					pthread_cond_wait(&w->cond, &w->mtx);
@@ -3448,7 +3414,7 @@ static void *uvc_audio_worker_main(void *arg)
 			if (now_rev != attempt_rev || now_perm != attempt_perm)
 				break;
 			struct timespec ts;
-			if (uvc_audio_wait_deadline(&ts, 1000))
+			if (uvc_wait_deadline(w->monotonic_cond, &ts, 1000))
 				pthread_cond_timedwait(&w->cond, &w->mtx, &ts);
 			else
 				pthread_cond_wait(&w->cond, &w->mtx);
@@ -3467,19 +3433,12 @@ static void uvc_audio_worker_start(struct uvc_audio_worker *w, struct uvc_source
 		return;
 	snprintf(w->usb_device, sizeof(w->usb_device), "%s", usb_device);
 
-	pthread_condattr_t attr;
-	bool have_attr = pthread_condattr_init(&attr) == 0;
 	bool cond_ok = false;
 	if (pthread_mutex_init(&w->mtx, NULL) == 0) {
-		if (have_attr && pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0)
-			cond_ok = pthread_cond_init(&w->cond, &attr) == 0;
-		else
-			cond_ok = pthread_cond_init(&w->cond, NULL) == 0;
+		cond_ok = uvc_cond_init(&w->cond, &w->monotonic_cond);
 		if (!cond_ok)
 			pthread_mutex_destroy(&w->mtx);
 	}
-	if (have_attr)
-		pthread_condattr_destroy(&attr);
 	if (!cond_ok) {
 		blog(LOG_WARNING, "uvc: failed to initialize audio worker sync primitives");
 		return;
@@ -3536,28 +3495,19 @@ static int find_usb_device(const struct obs_android_usb_device *devs, int count,
 		}
 	}
 
-	if (have_id) {
+	/* An old path can be recovered only when the model matches a unique candidate. */
+	if (have_id && count < 8) {
+		int match = -1;
 		for (int i = 0; i < count; ++i) {
-			if (usb_device_matches_id(&devs[i], usb_id))
-				return i;
+			if (!usb_device_matches_id(&devs[i], usb_id))
+				continue;
+			if (match >= 0)
+				return -1;
+			match = i;
 		}
+		return match;
 	}
 	return -1;
-}
-
-static bool uvc_usb_device_present(const char *path)
-{
-	if (!path || !*path)
-		return false;
-	struct obs_android_usb_device devs[8];
-	const int ndev = obs_android_usb_enum_devices(devs, 8);
-	if (ndev <= 0)
-		return false;
-	for (int i = 0; i < ndev; ++i) {
-		if (strcmp(devs[i].name, path) == 0)
-			return true;
-	}
-	return false;
 }
 
 enum uvc_deliver_result {
@@ -4373,7 +4323,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 				s->wait_kind = UVC_WAIT_RETIRE;
 				return false;
 			}
-			if (!ejected_path[0] || uvc_usb_device_present(ejected_path)) {
+			if (obs_android_usb_device_presence(ejected_path) != OBS_ANDROID_USB_ABSENT) {
 				set_status_key(s, "Status.SafelyEjected", NULL, 0);
 				s->wait_kind = UVC_WAIT_EJECTED;
 				return false;
@@ -5655,36 +5605,6 @@ out:
 	return progress;
 }
 
-static bool uvc_blocked_device_unchanged(const struct uvc_source *s)
-{
-	if (!s->blocked_device[0])
-		return true; /* NoDeviceSelected: stays parked until settings change */
-	struct obs_android_usb_device devs[8];
-	const int ndev = obs_android_usb_enum_devices(devs, 8);
-	if (ndev <= 0)
-		return false;
-	for (int i = 0; i < ndev; ++i) {
-		if (strcmp(devs[i].name, s->blocked_device) == 0)
-			return true;
-	}
-	return false;
-}
-
-static uint64_t uvc_usb_topology_hash(void)
-{
-	struct obs_android_usb_device devs[8];
-	const int ndev = obs_android_usb_enum_devices(devs, 8);
-	uint64_t h = 1469598103934665603ULL ^ (uint64_t)(ndev + 1);
-	for (int i = 0; i < ndev; ++i) {
-		for (const char *p = devs[i].name; *p; ++p)
-			h = (h ^ (uint8_t)*p) * 1099511628211ULL;
-		h = (h ^ 0xFFU) * 1099511628211ULL;
-		for (const char *p = devs[i].label; *p; ++p)
-			h = (h ^ (uint8_t)*p) * 1099511628211ULL;
-	}
-	return h;
-}
-
 static void *uvc_thread_main(void *arg)
 {
 	struct uvc_source *s = arg;
@@ -5697,6 +5617,7 @@ static void *uvc_thread_main(void *arg)
 	     s->usb_id, s->fmt_setting, s->width, s->height, s->fps);
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
+		struct obs_android_usb_revisions before = obs_android_usb_get_revisions();
 		/* 死活按"本轮有没有送出帧"判，不能按 progress：猝死的实例 claim/SET 仍通
 		 * （progress=true），但 GET/bulk 全 -1、永远送不出帧（真机 1617 实录） */
 		const uint64_t out_before = s->frames_out;
@@ -5717,9 +5638,6 @@ static void *uvc_thread_main(void *arg)
 				snprintf(last_logged_wait, sizeof(last_logged_wait), "%s", prev);
 			}
 			while (!os_atomic_load_long(&s->shutting_down)) {
-				sleep_check(s, 500);
-				if (os_atomic_load_long(&s->shutting_down))
-					break;
 				bool still_ejected = false;
 				char ej_path[OBS_ANDROID_USB_NAME_LEN] = {0};
 				pthread_mutex_lock(&s->mtx);
@@ -5729,7 +5647,12 @@ static void *uvc_thread_main(void *arg)
 				pthread_mutex_unlock(&s->mtx);
 				if (!still_ejected)
 					break;
-				if (ej_path[0] && !uvc_usb_device_present(ej_path))
+				if (!ej_path[0]) {
+					os_event_wait(s->usb_wait.stop);
+					break;
+				}
+				os_event_timedwait(s->usb_wait.changed, 2000);
+				if (uvc_stopping(s) || obs_android_usb_device_presence(ej_path) == OBS_ANDROID_USB_ABSENT)
 					break;
 			}
 			last_logged_wait[0] = '\0';
@@ -5742,11 +5665,15 @@ static void *uvc_thread_main(void *arg)
 			dead_rounds = 0;
 			retry_ms = 0;
 			blog(LOG_INFO, "uvc: 暂停自动重连，等待修改配置或更换设备（当前状态：%s）", prev);
+			if (!s->blocked_device[0]) {
+				os_event_wait(s->usb_wait.stop);
+				break;
+			}
 			while (!os_atomic_load_long(&s->shutting_down)) {
-				sleep_check(s, 2000);
+				os_event_timedwait(s->usb_wait.changed, 2000);
 				if (os_atomic_load_long(&s->shutting_down))
 					break;
-				if (!uvc_blocked_device_unchanged(s)) {
+				if (obs_android_usb_device_presence(s->blocked_device) == OBS_ANDROID_USB_ABSENT) {
 					blog(LOG_INFO, "uvc: 检测到 USB 设备变化，重新检测设备能力");
 					break;
 				}
@@ -5765,16 +5692,14 @@ static void *uvc_thread_main(void *arg)
 				blog(LOG_INFO, "uvc: 等待 USB 等时带宽释放（%s）", prev);
 				snprintf(last_logged_wait, sizeof(last_logged_wait), "%s", prev);
 			}
-			const uint64_t topo0 = uvc_usb_topology_hash();
-			for (int step = 0; step < 5 && !os_atomic_load_long(&s->shutting_down); ++step) {
-				sleep_check(s, 1000);
-				if (os_atomic_load_long(&s->shutting_down))
-					break;
-				if (uvc_usb_topology_hash() != topo0) {
-					blog(LOG_INFO, "uvc: 检测到 USB 总线设备变化，立即重试带宽分配");
-					break;
-				}
-			}
+			/* Discard our own lease return. Limit retries when multiple sources
+			 * contend for the same bandwidth and wake each other on close. */
+			const struct obs_android_usb_revisions after = obs_android_usb_get_revisions();
+			before.value[OBS_ANDROID_USB_LEASE_RETURNED] = after.value[OBS_ANDROID_USB_LEASE_RETURNED];
+			sleep_check(s, 250);
+			if (android_usb_wait_for_change(&s->usb_wait, &before,
+							(1U << OBS_ANDROID_USB_TOPOLOGY_CHANGED) | (1U << OBS_ANDROID_USB_LEASE_RETURNED), 4750))
+				blog(LOG_INFO, "uvc: USB 拓扑或租约变化，重试带宽分配");
 			continue;
 		}
 		if (s->wait_kind == UVC_WAIT_PERMISSION) {
@@ -5783,7 +5708,9 @@ static void *uvc_thread_main(void *arg)
 				blog(LOG_INFO, "uvc: 等待 USB 授权（%s）", prev);
 				snprintf(last_logged_wait, sizeof(last_logged_wait), "%s", prev);
 			}
-			sleep_check(s, (uint32_t)retry_ms);
+			android_usb_wait_for_change(&s->usb_wait, &before,
+						    (1U << OBS_ANDROID_USB_TOPOLOGY_CHANGED) | (1U << OBS_ANDROID_USB_PERMISSION_CHANGED),
+						    (unsigned long)retry_ms);
 			continue;
 		}
 		if (s->wait_kind == UVC_WAIT_DEVICE) {
@@ -5793,7 +5720,8 @@ static void *uvc_thread_main(void *arg)
 				blog(LOG_INFO, "uvc: 等待 USB 设备接入（%s）", prev);
 				snprintf(last_logged_wait, sizeof(last_logged_wait), "%s", prev);
 			}
-			sleep_check(s, (uint32_t)retry_ms);
+			android_usb_wait_for_change(&s->usb_wait, &before, 1U << OBS_ANDROID_USB_TOPOLOGY_CHANGED,
+						    (unsigned long)retry_ms);
 			continue;
 		}
 		if (s->wait_kind == UVC_WAIT_RETIRE) {
@@ -5838,9 +5766,11 @@ static void uvc_start_thread(struct uvc_source *s)
 {
 	if (os_atomic_load_long(&s->thread_started))
 		return;
+	android_usb_wait_start(&s->usb_wait);
 	os_atomic_set_long(&s->shutting_down, 0);
 	if (pthread_create(&s->thread, NULL, uvc_thread_main, s) != 0) {
 		blog(LOG_ERROR, "uvc: 采集线程创建失败");
+		android_usb_wait_finish(&s->usb_wait);
 		return;
 	}
 	os_atomic_set_long(&s->thread_started, 1);
@@ -5851,10 +5781,12 @@ static void uvc_stop_thread(struct uvc_source *s)
 	if (!os_atomic_load_long(&s->thread_started))
 		return;
 	os_atomic_set_long(&s->shutting_down, 1);
+	android_usb_wait_cancel(&s->usb_wait);
 	uvc_retire_gate_signal(s);
 	/* join 最坏堵一个 bulk 超时（1 s）。落在 deactivate/destroy（UI/视频线程）上，
 	 * 与 nikon-source 里"join 最坏堵一个 PTP 超时"是同一类取舍。 */
 	pthread_join(s->thread, NULL);
+	android_usb_wait_finish(&s->usb_wait);
 	os_atomic_set_long(&s->thread_started, 0);
 }
 
@@ -6272,6 +6204,11 @@ static void *uvc_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct uvc_source *s = bzalloc(sizeof(*s));
 	s->source = source;
+	if (!android_usb_wait_init(&s->usb_wait)) {
+		blog(LOG_ERROR, "uvc: failed to initialize capture wait events");
+		bfree(s);
+		return NULL;
+	}
 	pthread_mutex_init_value(&s->mtx);
 	if (pthread_mutex_init(&s->mtx, NULL) != 0)
 		blog(LOG_ERROR, "uvc: 初始化互斥锁失败，状态文本更新将不受互斥保护");
@@ -6304,6 +6241,7 @@ static void uvc_destroy(void *data)
 		return;
 	uvc_stop_thread(s);
 	uvc_source_release_retire_gate(s);
+	android_usb_wait_destroy(&s->usb_wait);
 	pthread_mutex_destroy(&s->mtx);
 	bfree(s);
 }

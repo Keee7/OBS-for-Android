@@ -169,6 +169,8 @@ struct camera2_stream {
 
 	int32_t width, height; // 问设备要的尺寸（设备可能圆整，实际以每帧 AImage 为准）
 	int32_t fps_lo, fps_hi; // 这次实际下发给 AE 的帧率对，0/0 = 没下发（用设备默认）
+	int32_t auto_canvas_fps;
+	char camera_id[CAMERA_ID_LEN];
 	float zoom_min, zoom_max;
 	float zoom_applied;
 };
@@ -216,6 +218,7 @@ struct camera2_source {
 	uint64_t gpu_last_render_ns;
 	bool gpu_external_stale;
 	volatile long gpu_active;
+	volatile long gpu_received_frame;
 	volatile long gpu_disabled;
 	volatile long gpu_fallback_pending;
 	volatile long cpu_width;
@@ -652,8 +655,7 @@ static bool read_camera_caps(ACameraManager *manager, const struct camera2_info 
 
 /* 自动档的尺寸：<= CAP_MAX_* 里面积最大的一档；一档都没有就退回表里最大的那条并 WARNING。
  * 表已按面积排好，所以第一个满足上限的就是答案。 */
-static bool caps_pick_auto_size(const struct camera2_info *cam, const struct camera2_caps *caps, int32_t *out_w,
-				int32_t *out_h)
+static bool caps_pick_auto_size(const struct camera2_caps *caps, int32_t *out_w, int32_t *out_h)
 {
 	for (int i = 0; i < caps->num_sizes; i++) {
 		if (caps->w[i] <= CAP_MAX_WIDTH && caps->h[i] <= CAP_MAX_HEIGHT) {
@@ -663,13 +665,10 @@ static bool caps_pick_auto_size(const struct camera2_info *cam, const struct cam
 		}
 	}
 	if (caps->num_sizes > 0) {
-		blog(LOG_WARNING, "android-camera: 相机 '%s' 在 %dx%d 以内无可用 YUV_420_888 分辨率，回退到最大分辨率 %dx%d",
-		     cam->id, CAP_MAX_WIDTH, CAP_MAX_HEIGHT, (int) caps->w[0], (int) caps->h[0]);
 		*out_w = caps->w[0];
 		*out_h = caps->h[0];
 		return true;
 	}
-	blog(LOG_WARNING, "android-camera: 相机 '%s' 未提供任何 YUV_420_888 输出分辨率", cam->id);
 	return false;
 }
 
@@ -743,73 +742,85 @@ static int32_t obs_canvas_target_fps(void)
 	return fps > 0 ? (int32_t)fps : 30;
 }
 
-/* 把"用户想要哪档"落成"这次真下发哪档"。两处的退回理由是同一条：偏好是磁盘上的值、
- * 也可能上一台相机留下的，而这张表是此刻这台相机的 —— 对不上时"开起来"比"开不起来"好，
- * 但一定要留一条 WARNING，否则用户只会觉得"我明明选了 4K"。 */
-static bool resolve_capture_size(const struct camera2_info *cam, const struct camera2_caps *caps, int32_t want_w,
-				 int32_t want_h, int32_t *out_w, int32_t *out_h)
-{
-	if (want_w > 0 && want_h > 0) {
-		if (caps_has_size(caps, want_w, want_h)) {
-			*out_w = want_w;
-			*out_h = want_h;
-			return true;
-		}
-		blog(LOG_WARNING,
-		     "android-camera: 配置的分辨率 %dx%d 不在相机 '%s' 支持列表中，已回退为自动选择",
-		     (int) want_w, (int) want_h, cam->id);
-	}
-	return caps_pick_auto_size(cam, caps, out_w, out_h);
-}
+struct camera2_capture_plan {
+	int32_t auto_w, auto_h;
+	int32_t width, height;
+	int32_t normal_lo, normal_hi;
+	int32_t high_lo, high_hi;
+	bool size_fallback;
+	bool normal_fps_fallback;
+};
 
-static bool resolve_fps_range(const struct camera2_info *cam, const struct camera2_caps *caps, int32_t want_lo,
-			      int32_t want_hi, int32_t *out_lo, int32_t *out_hi)
+static struct camera2_capture_plan resolve_capture_plan(const struct camera2_caps *caps, int32_t want_w,
+						       int32_t want_h, int32_t want_lo, int32_t want_hi,
+						       int32_t canvas_fps, bool allow_high_speed)
 {
-	if (want_lo > 0 && want_hi > 0) {
-		if (caps_has_fps(caps, want_lo, want_hi)) {
-			*out_lo = want_lo;
-			*out_hi = want_hi;
-			return true;
-		}
-		blog(LOG_WARNING, "android-camera: 配置的帧率范围 %d-%d fps 不在相机 '%s' 支持列表中，已回退为自动选择",
-		     (int) want_lo, (int) want_hi, cam->id);
+	struct camera2_capture_plan plan = {0};
+	if (!caps_pick_auto_size(caps, &plan.auto_w, &plan.auto_h))
+		return plan;
+
+	const bool explicit_size = want_w > 0 && want_h > 0;
+	const bool use_requested_size = explicit_size && caps_has_size(caps, want_w, want_h);
+	plan.width = use_requested_size ? want_w : plan.auto_w;
+	plan.height = use_requested_size ? want_h : plan.auto_h;
+	plan.size_fallback = explicit_size && !use_requested_size;
+
+	const bool explicit_fps = want_lo > 0 && want_hi > 0;
+	if (explicit_fps && caps_has_fps(caps, want_lo, want_hi)) {
+		plan.normal_lo = want_lo;
+		plan.normal_hi = want_hi;
+		return plan;
 	}
-	return caps_pick_auto_fps(caps, out_lo, out_hi);
+
+	caps_pick_auto_fps(caps, &plan.normal_lo, &plan.normal_hi);
+	plan.normal_fps_fallback = explicit_fps;
+	if (allow_high_speed) {
+		if (explicit_fps && caps_has_high_speed(caps, plan.width, plan.height, want_lo, want_hi)) {
+			plan.high_lo = want_lo;
+			plan.high_hi = want_hi;
+		} else if (!explicit_fps && canvas_fps > plan.normal_hi) {
+			caps_pick_auto_high_speed(caps, plan.width, plan.height, canvas_fps, &plan.high_lo, &plan.high_hi);
+		}
+	}
+	return plan;
 }
 
 /* 定下这次要开哪台。设置里存的是**洗过的** id（属性下拉的值），所以要拿它去对清单里的 id，
  * 再用配上的那条 raw 去开设备 —— 不这么绕一刀的话，要么开着个不存在的 id，要么把
  * 不受控字符串直接递进 NDK。 */
-static bool choose_camera(struct camera2_source *c, struct camera2_info *out)
+static bool choose_camera(ACameraManager *manager, const char *camera_id, int facing_pref, struct camera2_info *out,
+			  struct camera2_source *capture)
 {
+	if (!manager)
+		return false;
 	struct camera2_info cams[MAX_CAMERAS];
-	const int n = enum_cameras(c->manager, cams, MAX_CAMERAS);
+	const int n = enum_cameras(manager, cams, MAX_CAMERAS);
 	if (n <= 0) {
-		set_error_key(c, "Err.NoCameras", NULL, 0);
+		if (capture)
+			set_error_key(capture, "Err.NoCameras", NULL, 0);
 		return false;
 	}
 
-	if (c->camera_id[0]) {
+	if (camera_id[0]) {
 		for (int i = 0; i < n; i++) {
-			if (strcmp(cams[i].id, c->camera_id) == 0) {
+			if (strcmp(cams[i].id, camera_id) == 0) {
 				*out = cams[i];
 				return true;
 			}
 		}
-		blog(LOG_WARNING,
-		     "android-camera: 配置的相机 '%s' 不在当前 NDK 相机列表中（设备已变更或仅支持 Legacy 级别），"
-		     "将按朝向偏好选择",
-		     c->camera_id);
+		if (capture)
+			blog(LOG_WARNING, "android-camera: 配置的相机 '%s' 不在当前相机列表中，将按朝向偏好选择", camera_id);
 	}
 
 	for (int i = 0; i < n; i++) {
-		if (c->facing_pref < 0 || cams[i].facing == c->facing_pref) {
+		if (facing_pref < 0 || cams[i].facing == facing_pref) {
 			*out = cams[i];
 			return true;
 		}
 	}
 
-	blog(LOG_WARNING, "android-camera: 未找到朝向=%d 的相机，已回退到首台相机 '%s'", c->facing_pref, cams[0].id);
+	if (capture)
+		blog(LOG_WARNING, "android-camera: 未找到朝向=%d 的相机，已回退到首台相机 '%s'", facing_pref, cams[0].id);
 	*out = cams[0];
 	return true;
 }
@@ -1209,23 +1220,18 @@ static bool has_deinterlacing(const obs_source_t *source)
 	return source && obs_source_get_deinterlace_mode(source) != OBS_DEINTERLACE_MODE_DISABLE;
 }
 
+static bool can_use_gpu_passthrough(const struct camera2_source *c, bool enabled, long color_space, long color_range)
+{
+	if (!enabled || color_space != VIDEO_CS_DEFAULT || color_range != VIDEO_RANGE_DEFAULT)
+		return false;
+	return !c || (!os_atomic_load_long(&c->gpu_disabled) && !has_deinterlacing(c->source) &&
+		      !has_active_async_video_filter(c->source));
+}
+
 static bool should_use_gpu_passthrough(const struct camera2_source *c)
 {
-	if (!c)
-		return false;
-	if (!os_atomic_load_long(&c->gpu_passthrough_pref))
-		return false;
-	if (os_atomic_load_long(&c->gpu_disabled))
-		return false;
-	if (os_atomic_load_long(&c->color_space_pref) != VIDEO_CS_DEFAULT)
-		return false;
-	if (os_atomic_load_long(&c->color_range_pref) != VIDEO_RANGE_DEFAULT)
-		return false;
-	if (has_deinterlacing(c->source))
-		return false;
-	if (has_active_async_video_filter(c->source))
-		return false;
-	return true;
+	return can_use_gpu_passthrough(c, os_atomic_load_long(&c->gpu_passthrough_pref) != 0,
+				       os_atomic_load_long(&c->color_space_pref), os_atomic_load_long(&c->color_range_pref));
 }
 
 /* 这次采集到底开没开。只问那几个句柄、不另立一个"我开着呢"的布尔位：多一个标志就是多一处
@@ -1289,6 +1295,7 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 	s->gpu_mode = false;
 	s->gpu_format = 0;
 	c->gpu_image = NULL;
+	os_atomic_set_long(&c->gpu_received_frame, 0);
 	c->gpu_width = 0;
 	c->gpu_height = 0;
 	c->gpu_last_render_ns = 0;
@@ -1338,7 +1345,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		set_error_key(c, "Err.NoManager", NULL, 0);
 		return false;
 	}
-	if (!choose_camera(c, &cam))
+	if (!choose_camera(c->manager, c->camera_id, c->facing_pref, &cam, c))
 		return false;
 	if (!cam.raw[0]) {
 		const char *args[] = {cam.id};
@@ -1366,40 +1373,28 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		return false;
 	}
 
-	int32_t w = 0, h = 0;
-	if (!resolve_capture_size(&cam, &caps, c->cap_w_pref, c->cap_h_pref, &w, &h)) {
+	c->last_canvas_fps = obs_canvas_target_fps();
+	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
+	const bool allow_high_speed = want_gpu && obs_android_camera_high_speed_ready() &&
+				      !os_atomic_load_long(&c->high_speed_disabled);
+	const struct camera2_capture_plan plan = resolve_capture_plan(&caps, c->cap_w_pref, c->cap_h_pref, c->fps_lo_pref,
+								     c->fps_hi_pref, c->last_canvas_fps, allow_high_speed);
+	const int32_t w = plan.width, h = plan.height;
+	if (w <= 0 || h <= 0) {
 		const char *args[] = {cam.id};
 		set_error_key(c, "Err.NoSizes", args, 1);
 		return false;
 	}
+	if (plan.size_fallback)
+		blog(LOG_WARNING, "android-camera: 相机 '%s' 不支持 %dx%d，已回退为 %dx%d", cam.id,
+		     (int)c->cap_w_pref, (int)c->cap_h_pref, (int)w, (int)h);
 
 	const float eff_zoom = clamp_zoom_ratio(c->zoom_ratio_pref, cam.zoom_min, cam.zoom_max);
 	const bool can_zoom = cam.zoom_max > cam.zoom_min + 0.01f;
-	c->last_canvas_fps = obs_canvas_target_fps();
+	const int32_t auto_canvas_fps = (c->fps_lo_pref == 0 && c->fps_hi_pref == 0) ? c->last_canvas_fps : 0;
 
-	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
-	int32_t hs_lo = 0, hs_hi = 0;
-	bool want_hs = false;
-	if (want_gpu && !os_atomic_load_long(&c->high_speed_disabled) && obs_android_camera_high_speed_ready()) {
-		if (c->fps_lo_pref > 0 && c->fps_hi_pref > 0) {
-			if (!caps_has_fps(&caps, c->fps_lo_pref, c->fps_hi_pref) &&
-			    caps_has_high_speed(&caps, w, h, c->fps_lo_pref, c->fps_hi_pref)) {
-				hs_lo = c->fps_lo_pref;
-				hs_hi = c->fps_hi_pref;
-				want_hs = true;
-			}
-		} else {
-			int32_t norm_lo = 0, norm_hi = 0;
-			const int32_t canvas_fps = c->last_canvas_fps;
-			caps_pick_auto_fps(&caps, &norm_lo, &norm_hi);
-			if (canvas_fps > norm_hi &&
-			    caps_pick_auto_high_speed(&caps, w, h, canvas_fps, &hs_lo, &hs_hi)) {
-				want_hs = true;
-			}
-		}
-	}
-
-	if (want_hs) {
+	const int32_t hs_lo = plan.high_lo, hs_hi = plan.high_hi;
+	if (hs_hi > 0) {
 		AImageReader *reader = NULL;
 		ANativeWindow *win = NULL;
 		const media_status_t hrst = AImageReader_newWithUsage(
@@ -1419,6 +1414,8 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			const int64_t hs_id = obs_android_camera_start_high_speed(cam.raw, win, hs_lo, hs_hi);
 			if (hs_id > 0) {
 				s->high_speed_id = hs_id;
+				snprintf(s->camera_id, sizeof(s->camera_id), "%s", cam.raw);
+				s->auto_canvas_fps = auto_canvas_fps;
 				s->width = w;
 				s->height = h;
 				s->fps_lo = hs_lo;
@@ -1469,8 +1466,11 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		}
 	}
 
-	int32_t flo = 0, fhi = 0;
-	const bool have_fps = resolve_fps_range(&cam, &caps, c->fps_lo_pref, c->fps_hi_pref, &flo, &fhi);
+	const int32_t flo = plan.normal_lo, fhi = plan.normal_hi;
+	const bool have_fps = fhi > 0;
+	if (plan.normal_fps_fallback)
+		blog(LOG_WARNING, "android-camera: 相机 '%s' 无法使用 %d-%d fps，回退为普通会话自动帧率", cam.id,
+		     (int)c->fps_lo_pref, (int)c->fps_hi_pref);
 	if (!have_fps)
 		blog(LOG_WARNING, "android-camera: 相机 '%s' 未提供 AE 帧率列表，将使用设备默认帧率", cam.id);
 
@@ -1673,6 +1673,8 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	s->height = h;
 	s->fps_lo = have_fps ? flo : 0;
 	s->fps_hi = have_fps ? fhi : 0;
+	s->auto_canvas_fps = auto_canvas_fps;
+	snprintf(s->camera_id, sizeof(s->camera_id), "%s", cam.raw);
 	s->zoom_min = cam.zoom_min;
 	s->zoom_max = cam.zoom_max;
 	s->zoom_applied = eff_zoom;
@@ -1920,6 +1922,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 					c->gpu_external, matrix, in_fence, &release_fence_fd);
 				if (rendered) {
 					c->gpu_image = rendered;
+					os_atomic_set_long(&c->gpu_received_frame, 1);
 					c->frames_out++;
 					os_atomic_inc_long(&c->frame_seq);
 					if (c->frames_out == 1)
@@ -2442,36 +2445,9 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 	return false;
 }
 
-static bool choose_camera_for_props(ACameraManager *manager, const char *camera_id, int facing_pref,
-				    struct camera2_info *out)
-{
-	if (!manager)
-		return false;
-	struct camera2_info cams[MAX_CAMERAS];
-	const int n = enum_cameras(manager, cams, MAX_CAMERAS);
-	if (n <= 0)
-		return false;
-	if (camera_id && camera_id[0]) {
-		for (int i = 0; i < n; i++) {
-			if (strcmp(cams[i].id, camera_id) == 0) {
-				*out = cams[i];
-				return true;
-			}
-		}
-	}
-	for (int i = 0; i < n; i++) {
-		if (facing_pref < 0 || cams[i].facing == facing_pref) {
-			*out = cams[i];
-			return true;
-		}
-	}
-	*out = cams[0];
-	return true;
-}
-
 static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, ACameraManager *manager,
 				      const char *camera_id, int facing_pref, int32_t want_w, int32_t want_h,
-				      bool gpu_enabled)
+				      bool gpu_enabled, long color_space, long color_range)
 {
 	obs_property_t *sizes = obs_properties_get(props, "cap_size");
 	obs_property_t *fpsl = obs_properties_get(props, "fps");
@@ -2486,13 +2462,32 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 	struct camera2_info sel;
 	bool have_sel = false;
 	bool have_caps = false;
-	int32_t eff_w = 0, eff_h = 0;
-	if (manager && choose_camera_for_props(manager, camera_id, facing_pref, &sel)) {
+	if (choose_camera(manager, camera_id, facing_pref, &sel, NULL)) {
 		have_sel = true;
 		have_caps = read_camera_caps(manager, &sel, &caps);
-		if (have_caps)
-			resolve_capture_size(&sel, &caps, want_w, want_h, &eff_w, &eff_h);
 	}
+	const bool can_high_speed = can_use_gpu_passthrough(c, gpu_enabled, color_space, color_range) &&
+				    obs_android_camera_high_speed_ready();
+	const int32_t canvas_fps = obs_canvas_target_fps();
+	bool high_speed_failed = c && os_atomic_load_long(&c->high_speed_disabled) != 0;
+	int32_t live_w = 0, live_h = 0, live_lo = 0, live_hi = 0;
+	if (have_sel && c && pthread_mutex_trylock(&c->mtx) == 0) {
+		const bool same_camera = strcmp(c->s.camera_id, sel.raw) == 0;
+		high_speed_failed = same_camera && high_speed_failed;
+		if (same_camera && (c->s.session || (c->s.high_speed_id > 0 && os_atomic_load_long(&c->gpu_received_frame))) &&
+		    c->s.auto_canvas_fps == canvas_fps && (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) == gpu_enabled &&
+		    os_atomic_load_long(&c->color_space_pref) == color_space &&
+		    os_atomic_load_long(&c->color_range_pref) == color_range) {
+			live_w = c->s.width;
+			live_h = c->s.height;
+			live_lo = c->s.fps_lo;
+			live_hi = c->s.fps_hi;
+		}
+		pthread_mutex_unlock(&c->mtx);
+	}
+	const struct camera2_capture_plan plan = have_caps ? resolve_capture_plan(&caps, want_w, want_h, 0, 0,
+									      canvas_fps, can_high_speed && !high_speed_failed)
+							 : (struct camera2_capture_plan){0};
 
 	if (zoom) {
 		const bool can_zoom = have_sel && sel.zoom_max > sel.zoom_min + 0.01f;
@@ -2503,11 +2498,10 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 
 	char auto_size[128];
 	{
-		int32_t auto_w = 0, auto_h = 0;
-		if (have_caps && caps_pick_auto_size(&sel, &caps, &auto_w, &auto_h) && auto_w > 0 && auto_h > 0) {
+		if (plan.auto_w > 0 && plan.auto_h > 0) {
 			char aw[16], ah[16];
-			snprintf(aw, sizeof(aw), "%d", (int)auto_w);
-			snprintf(ah, sizeof(ah), "%d", (int)auto_h);
+			snprintf(aw, sizeof(aw), "%d", (int)plan.auto_w);
+			snprintf(ah, sizeof(ah), "%d", (int)plan.auto_h);
 			const char *args[] = {aw, ah};
 			format_locale_args(auto_size, sizeof(auto_size), "Resolution.AutoResolved", args, 2);
 		} else {
@@ -2537,35 +2531,15 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 
 	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
 		char auto_fps[128];
-		int32_t auto_lo = 0, auto_hi = 0;
-		bool have_auto_fps = false;
-		const bool live_match = c && (c->s.session || c->s.high_speed_id > 0) && c->s.fps_hi > 0 &&
-					c->s.width == eff_w && c->s.height == eff_h &&
-					(os_atomic_load_long(&c->gpu_active) != 0) == gpu_enabled &&
-					c->fps_lo_pref == 0 && c->fps_hi_pref == 0;
-		if (live_match) {
-			auto_lo = c->s.fps_lo;
-			auto_hi = c->s.fps_hi;
-			have_auto_fps = true;
-		} else {
-			have_auto_fps = caps_pick_auto_fps(&caps, &auto_lo, &auto_hi);
-			if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0 &&
-			    (!c || !os_atomic_load_long(&c->high_speed_disabled))) {
-				const int32_t canvas_fps = obs_canvas_target_fps();
-				int32_t hs_lo = 0, hs_hi = 0;
-				if (canvas_fps > auto_hi &&
-				    caps_pick_auto_high_speed(&caps, eff_w, eff_h, canvas_fps, &hs_lo, &hs_hi)) {
-					auto_lo = hs_lo;
-					auto_hi = hs_hi;
-					have_auto_fps = true;
-				}
-			}
-		}
-		if (have_auto_fps && auto_lo > 0 && auto_hi > 0) {
+		const bool live_match = live_w > 0 && live_w == plan.width && live_h == plan.height;
+		const int32_t auto_lo = live_match ? live_lo : (plan.high_hi > 0 ? plan.high_lo : plan.normal_lo);
+		const int32_t auto_hi = live_match ? live_hi : (plan.high_hi > 0 ? plan.high_hi : plan.normal_hi);
+		if (auto_lo > 0 && auto_hi > 0) {
 			char fps_range[32];
 			snprintf(fps_range, sizeof(fps_range), "%d-%d", (int)auto_lo, (int)auto_hi);
 			const char *args[] = {fps_range};
-			format_locale_args(auto_fps, sizeof(auto_fps), "FrameRate.AutoResolved", args, 1);
+			format_locale_args(auto_fps, sizeof(auto_fps),
+					   live_match ? "FrameRate.AutoResolved" : "FrameRate.AutoPlanned", args, 1);
 			obs_property_list_add_string(fpsl, auto_fps, "");
 		} else {
 			obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
@@ -2580,9 +2554,9 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 					   args, 1);
 			obs_property_list_add_string(fpsl, label, val);
 		}
-		if (gpu_enabled && obs_android_camera_high_speed_ready() && eff_w > 0 && eff_h > 0) {
+		if (can_high_speed) {
 			for (int i = 0; i < caps.num_hs; i++) {
-				if (caps.hs[i].w != eff_w || caps.hs[i].h != eff_h)
+				if (caps.hs[i].w != plan.width || caps.hs[i].h != plan.height)
 					continue;
 				if (caps_has_fps(&caps, caps.hs[i].fps_lo, caps.hs[i].fps_hi))
 					continue;
@@ -2619,7 +2593,8 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 		cw = ch = 0;
 	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
 
-	populate_camera_cap_props(props, c, manager, cam_id, facing_pref, cw, ch, gpu_enabled);
+	populate_camera_cap_props(props, c, manager, cam_id, facing_pref, cw, ch, gpu_enabled,
+				  obs_data_get_int(settings, "colorspace"), obs_data_get_int(settings, "color_range"));
 
 	if (own_manager && manager)
 		ACameraManager_delete(manager);
@@ -2712,7 +2687,9 @@ static obs_properties_t *camera2_properties(void *data)
 
 	populate_camera_cap_props(props, c, manager, c ? c->camera_id : "", c ? c->facing_pref : -1,
 				  c ? c->cap_w_pref : 0, c ? c->cap_h_pref : 0,
-				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true);
+				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true,
+				  c ? os_atomic_load_long(&c->color_space_pref) : VIDEO_CS_DEFAULT,
+				  c ? os_atomic_load_long(&c->color_range_pref) : VIDEO_RANGE_DEFAULT);
 
 	obs_property_t *cs = obs_properties_add_list(props, "colorspace", obs_module_text("ColorSpace"),
 						     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2720,12 +2697,14 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_list_add_int(cs, obs_module_text("ColorSpace.601"), VIDEO_CS_601);
 	obs_property_list_add_int(cs, obs_module_text("ColorSpace.709"), VIDEO_CS_709);
 	obs_property_set_long_description(cs, obs_module_text("ColorSpace.Description"));
+	obs_property_set_modified_callback2(cs, on_camera_prop_modified, c);
 
 	obs_property_t *range = obs_properties_add_list(props, "color_range", obs_module_text("ColorRange"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(range, obs_module_text("ColorRange.CameraDefault"), VIDEO_RANGE_DEFAULT);
 	obs_property_list_add_int(range, obs_module_text("ColorRange.Partial"), VIDEO_RANGE_PARTIAL);
 	obs_property_list_add_int(range, obs_module_text("ColorRange.Full"), VIDEO_RANGE_FULL);
+	obs_property_set_modified_callback2(range, on_camera_prop_modified, c);
 
 	if (c) {
 		struct dstr state;

@@ -6,6 +6,7 @@
 #include <QJniEnvironment>
 #include <QJniObject>
 #include <utility/AndroidJniContext.hpp>
+#include <utility/AndroidJniTextureTransform.hpp>
 
 /* "接面"那一格要 ANativeWindow_toSurface：它属于 libandroid，而**只有前端 link 了它**
  * （build.ninja 里 frontend/libobs_*.so 那行有 -landroid -lmediandk，插件按 android-camera 的取舍
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string.h>
+#include <unordered_set>
 
 #include <obs.hpp>
 
@@ -128,6 +130,8 @@ static void onAndroidApplicationChanged(Qt::ApplicationState state)
 {
 	const bool allowed = stateAllowsCapture(state);
 	const bool was = g_captureAllowed.exchange(allowed);
+	if (state == Qt::ApplicationActive)
+		obs_android_audio_notify_route_change();
 	blog(LOG_INFO, "OBSAndroidPermissions[Android]: 应用状态 state=%d，允许采集 %d → %d", (int)state, (int)was,
 	     (int)allowed);
 }
@@ -172,6 +176,30 @@ static int64_t cameraStartHighSpeed(void *param, const char *camera_id, void *na
 	return (int64_t)session_id;
 }
 
+static std::mutex highSpeedFailureMutex;
+static std::unordered_set<int64_t> failedHighSpeedSessions;
+static bool highSpeedFailureCallbackRegistered;
+
+static void JNICALL onHighSpeedSessionFailed(JNIEnv *, jclass, jlong sessionId)
+{
+	std::lock_guard lock(highSpeedFailureMutex);
+	failedHighSpeedSessions.insert(sessionId);
+}
+
+static bool registerHighSpeedFailureCallback()
+{
+	QJniEnvironment env;
+	jclass cls = env.findClass(kCameraHighSpeedClass);
+	static const JNINativeMethod method = {
+		"nativeOnSessionFailed", "(J)V", reinterpret_cast<void *>(onHighSpeedSessionFailed),
+	};
+	if (!cls || env->RegisterNatives(cls, &method, 1) != JNI_OK) {
+		env.checkAndClearExceptions();
+		return false;
+	}
+	return true;
+}
+
 static void cameraStopHighSpeed(void *param, int64_t session_id, const char *reason)
 {
 	(void)param;
@@ -180,6 +208,8 @@ static void cameraStopHighSpeed(void *param, int64_t session_id, const char *rea
 	const QJniObject why = QJniObject::fromString(QString::fromUtf8(reason ? reason : ""));
 	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "stop", "(JLjava/lang/String;)V",
 					   (jlong)session_id, why.object<jstring>());
+	std::lock_guard lock(highSpeedFailureMutex);
+	failedHighSpeedSessions.erase(session_id);
 }
 
 static bool cameraHighSpeedFailed(void *param, int64_t session_id)
@@ -187,15 +217,21 @@ static bool cameraHighSpeedFailed(void *param, int64_t session_id)
 	(void)param;
 	if (session_id <= 0)
 		return true;
-	const jboolean failed =
-		QJniObject::callStaticMethod<jboolean>(kCameraHighSpeedClass, "isFailed", "(J)Z", (jlong)session_id);
+	bool failed;
+	if (highSpeedFailureCallbackRegistered) {
+		std::lock_guard lock(highSpeedFailureMutex);
+		failed = failedHighSpeedSessions.find(session_id) != failedHighSpeedSessions.end();
+	} else {
+		failed = QJniObject::callStaticMethod<jboolean>(kCameraHighSpeedClass, "isFailed", "(J)Z",
+							     (jlong)session_id) != 0;
+	}
 	if (failed) {
 		const QJniObject err = QJniObject::callStaticObjectMethod(
 			kCameraHighSpeedClass, "lastError", "(J)Ljava/lang/String;", (jlong)session_id);
 		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 session#%lld 异步失败：%s",
 		     (long long)session_id, err.isValid() ? err.toString().toUtf8().constData() : "(无详情)");
 	}
-	return failed != 0;
+	return failed;
 }
 
 static void cameraSetHighSpeedZoom(void *param, int64_t session_id, float zoom_ratio)
@@ -285,6 +321,7 @@ void obsAndroidPermissionsRegisterCameraBus()
 	QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, qGuiApp,
 			 &onAndroidApplicationChanged);
 
+	highSpeedFailureCallbackRegistered = registerHighSpeedFailureCallback();
 	obs_android_set_camera_host(&kCameraHost);
 	blog(LOG_INFO, "OBSAndroidPermissions[Android]: 相机权限和采集状态回调已注册，初始允许采集=%d",
 	     (int)g_captureAllowed.load());
@@ -675,7 +712,10 @@ static float screenGetRefreshRate(void *)
 }
 
 static constexpr auto kScreenGpuClass = "com/obsproject/studio/ObsScreenGpuHost";
-struct ScreenGpuHandle { QJniObject object; };
+struct ScreenGpuHandle {
+	QJniObject object;
+	AndroidJniTextureTransform transform;
+};
 static void *screenGpuCreate(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
 {
  const QJniObject context = obsAndroidContext();
@@ -688,14 +728,8 @@ static void *screenGpuCreate(uint32_t texture, uint32_t width, uint32_t height, 
 }
 static int screenGpuUpdate(void *ptr, float matrix[16])
 {
- auto *h = static_cast<ScreenGpuHandle *>(ptr);
- QJniEnvironment env;
- jfloatArray a = env->NewFloatArray(16);
- if (!a) return -1;
- int result = h->object.callMethod<jint>("update", "([F)I", a);
- if (result == 1) env->GetFloatArrayRegion(a, 0, 16, matrix);
- env->DeleteLocalRef(a);
- return result;
+	auto *h = static_cast<ScreenGpuHandle *>(ptr);
+	return h->transform.update(h->object, matrix);
 }
 static void screenGpuDestroy(void *ptr)
 {

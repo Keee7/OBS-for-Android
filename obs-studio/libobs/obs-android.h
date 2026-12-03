@@ -45,6 +45,12 @@ struct obs_android_usb_device {
 	bool is_video;
 };
 
+enum obs_android_usb_presence {
+	OBS_ANDROID_USB_UNKNOWN,
+	OBS_ANDROID_USB_PRESENT,
+	OBS_ANDROID_USB_ABSENT,
+};
+
 /** App（壳）注册进来的回调表。任何一项都可以是 NULL，libobs 的包装函数会按"失败"处理。 */
 struct obs_android_usb_host {
 	void *param;
@@ -60,6 +66,7 @@ struct obs_android_usb_host {
 
 	/** 关掉 open_fd 拿到的连接。libusb 侧不需要它，但 fd 泄漏在 Android 上会占住设备。 */
 	void (*close_fd)(void *param, int fd);
+	enum obs_android_usb_presence (*get_presence)(void *param, const char *name);
 };
 
 /** App 启动时调用；传 NULL 可注销（壳在 obs_shutdown 之后、退出前调）。 */
@@ -73,6 +80,27 @@ EXPORT int obs_android_usb_enum_devices(struct obs_android_usb_device *out, int 
 EXPORT int obs_android_usb_request_permission(const char *name);
 EXPORT int obs_android_usb_open(const char *name);
 EXPORT void obs_android_usb_close(int fd);
+EXPORT enum obs_android_usb_presence obs_android_usb_device_presence(const char *name);
+
+/* A USB change signals each registered auto-reset event.
+ * Remove the event before destroying it. Consumers still verify the snapshot. */
+struct os_event_data;
+EXPORT void obs_android_usb_add_change_event(struct os_event_data *event);
+EXPORT void obs_android_usb_remove_change_event(struct os_event_data *event);
+
+enum obs_android_usb_change {
+	OBS_ANDROID_USB_TOPOLOGY_CHANGED,
+	OBS_ANDROID_USB_PERMISSION_CHANGED,
+	OBS_ANDROID_USB_LEASE_RETURNED,
+	OBS_ANDROID_USB_CHANGE_COUNT,
+};
+
+struct obs_android_usb_revisions {
+	uint64_t value[OBS_ANDROID_USB_CHANGE_COUNT];
+};
+
+EXPORT void obs_android_usb_notify_change(enum obs_android_usb_change change);
+EXPORT struct obs_android_usb_revisions obs_android_usb_get_revisions(void);
 
 /* ------------------------------------------------------------------------- */
 /* Android 音频输入设备总线（与 USB 总线同构，但少两条腿）                  */

@@ -4,6 +4,7 @@
 #include <QJniObject>
 #include <QJniEnvironment>
 #include <utility/AndroidJniContext.hpp>
+#include <utility/AndroidJniTextureTransform.hpp>
 #include <android/hardware_buffer_jni.h>
 #include <climits>
 #include <cstdint>
@@ -11,6 +12,7 @@
 static constexpr auto hostClass = "com/obsproject/studio/ObsBrowserHost";
 struct BrowserHandle {
 	QJniObject object;
+	AndroidJniTextureTransform transform;
 	jshortArray audioScratch = nullptr;
 	jsize audioScratchShorts = 0;
 	jintArray audioFormat = nullptr;
@@ -97,19 +99,10 @@ static void *takeBrowserBuffer(void *ptr)
 		return nullptr;
 	return AHardwareBuffer_fromHardwareBuffer(env.jniEnv(), buffer.object<jobject>());
 }
-static int updateBrowser(void *ptr, float matrix[16]){
+static int updateBrowser(void *ptr, float matrix[16])
+{
 	auto *h = static_cast<BrowserHandle *>(ptr);
-	QJniEnvironment env;
-	jfloatArray a = env->NewFloatArray(16);
-	if (!a) {
-		return -1;
-	}
-	int ok = h->object.callMethod<jint>("update", "([F)I", a);
-	if (ok == 1) {
-		env->GetFloatArrayRegion(a, 0, 16, matrix);
-	}
-	env->DeleteLocalRef(a);
-	return ok;
+	return h->transform.update(h->object, matrix);
 }
 static void reloadBrowser(void *ptr)
 {
