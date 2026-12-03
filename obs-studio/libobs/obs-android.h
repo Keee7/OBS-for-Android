@@ -178,21 +178,14 @@ EXPORT void obs_android_audio_add_route_callback(obs_android_audio_route_cb cb, 
 EXPORT void obs_android_audio_remove_route_callback(obs_android_audio_route_cb cb, void *param);
 
 /* ------------------------------------------------------------------------- */
-/* 内置摄像头（Camera2 NDK）的权限总线                                    */
+/* 内置摄像头（权限与前后台生命周期总线）                                      */
 /* ------------------------------------------------------------------------- */
 
-/* 相机总线过两格：**权限**（CAMERA 授予态）与**此刻该不该持有设备**（前后台）。除此之外
- * 这一条仍然比另外两条窄得多 —— Camera2 NDK 自己就能枚举设备
- * （ACameraManager_getCameraIdList）、读静态特性（LENS_FACING）、开设备、取帧
- * （AImageReader + ACameraCaptureSession），全都不需要 Java；
- * 唯独这两格只长在 Java 那一侧：checkSelfPermission 要 Context，Activity 生命周期
- * 只有 Qt 的 applicationStateChanged 看得到，而插件是纯 C、只链 libobs、拿不到 JavaVM。
- *
- * 没有它也能编能跑，但报不出人话：没授予时 getCameraIdList 给空清单，
- * 与"这台机器真没相机"是同一种表现（见音频总线里同样的两句之分）。
- *
- * 线程约定与音频总线相同：可能在视频线程（源 activate）或 UI 线程（属性页）上被调，
- * 实现方自己保证线程安全，且 request_permission **不得阻塞等用户点框**。 */
+/* 为什么这条总线还保留在 libobs：
+ *   1) CAMERA 运行时权限的查询/申请只能在前端 Activity 上做；
+ *   2) 前后台切换（Qt ApplicationState）也只有前端看得见。
+ * 至于 Camera2 的设备枚举、能力查询、会话启停与实时变焦，已由插件通过 libobs 提供
+ * 的 JavaVM + AppContext 直接调用 Java ObsCameraHost 完成，不再经 libobs 转发。 */
 struct obs_android_camera_host {
 	void *param;
 
@@ -204,33 +197,9 @@ struct obs_android_camera_host {
 	int (*request_permission)(void *param);
 
 	/** 此刻该不该**持有**相机设备 —— 与权限正交：权限是"能不能开"，这一格是"现在该不该占着"。
-	 * 落地要它是因为 Android 的 Activity 停到后台时窗口会没（`onStopped`），而 Camera2 不会
-	 * 替我们把设备交还：退后台不松手，下次进应用就是 `CAMERA_IN_USE`（开不起来，
-	 * 且这条错误在别的机型上还可能表现为"预览停在最后一帧"）。
-	 *
 	 * **未注册/未填这一格时返回 true**（fail-open），与上面 has_capture_permission 的
-	 * fail-closed 刻意相反：权限问不到时"当作没有"只是报不出人话，而这一格问不到时
-	 * "当作不能采集"会直接把相机判死 —— 两者后果不对称，所以默认值也不同。 */
+	 * fail-closed 刻意相反。 */
 	bool (*capture_allowed)(void *param);
-
-	/** 异步启动 Camera2 Constrained High-Speed 会话（60/120/240 fps 等，仅 Java Camera2 API 提供）。
-	 *  native_window 是插件 AImageReader(PRIVATE + GPU_SAMPLED_IMAGE) 的 ANativeWindow*，
-	 *  由前端转为 Surface 后交给 Java 侧异步建高速会话并下发 repeating burst。
-	 *  返回 >0 的独立会话 ID（不阻塞调用线程、不影响其他源会话），0 表示参数无效或立即失败。 */
-	int64_t (*start_high_speed)(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
-				    int32_t fps_hi);
-
-	/** 停止并释放指定 session_id 的高速会话与相机设备（必须在删除对应 AImageReader 之前调用）。 */
-	void (*stop_high_speed)(void *param, int64_t session_id, const char *reason);
-
-	/** 非阻塞查询指定高速会话是否已异步失败（如 openCamera/configureFailed/onError）。 */
-	bool (*high_speed_failed)(void *param, int64_t session_id);
-
-	/** 热更新指定高速会话的变焦倍率（CONTROL_ZOOM_RATIO，不断流）。 */
-	void (*set_high_speed_zoom)(void *param, int64_t session_id, float zoom_ratio);
-
-	/** 查询指定相机支持的高速录像配置（每条 4 个 int32：w, h, fps_lo, fps_hi），返回条数。 */
-	int (*get_high_speed_configs)(void *param, const char *camera_id, int32_t *out_quads, int max_configs);
 };
 
 /** App 启动时调用；传 NULL 可注销。 */
@@ -245,15 +214,6 @@ EXPORT int obs_android_camera_request_permission(void);
 
 /** 总线未注册、或没填 capture_allowed 时返回 true —— 见结构体里那段"后果不对称"的说明。 */
 EXPORT bool obs_android_camera_capture_allowed(void);
-
-/** 高速相机桥接是否可用，以及按会话 ID 隔离的异步起停与状态查询包装。 */
-EXPORT bool obs_android_camera_high_speed_ready(void);
-EXPORT int64_t obs_android_camera_start_high_speed(const char *camera_id, void *native_window, int32_t fps_lo,
-						   int32_t fps_hi);
-EXPORT void obs_android_camera_stop_high_speed(int64_t session_id, const char *reason);
-EXPORT bool obs_android_camera_high_speed_failed(int64_t session_id);
-EXPORT void obs_android_camera_set_high_speed_zoom(int64_t session_id, float zoom_ratio);
-EXPORT int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs);
 
 /* ------------------------------------------------------------------------- */
 /* 屏幕采集（MediaProjection）总线：问、要、还、量、接、收          */

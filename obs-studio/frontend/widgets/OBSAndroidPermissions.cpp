@@ -7,11 +7,6 @@
 #include <QJniObject>
 #include <utility/AndroidJniContext.hpp>
 #include <utility/AndroidJniTextureTransform.hpp>
-
-/* "接面"那一格要 ANativeWindow_toSurface：它属于 libandroid，而**只有前端 link 了它**
- * （build.ninja 里 frontend/libobs_*.so 那行有 -landroid -lmediandk，插件按 android-camera 的取舍
- * 一律不 link android）—— 所以这道转换只能落在本文件，插件把 ANativeWindow* 当不透明 void* 递过来。
- * minSdk 29 ≥ 26，这个符号不需要运行时判档。 */
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 
@@ -23,9 +18,7 @@
 
 #include <atomic>
 #include <cstdio>
-#include <mutex>
 #include <string.h>
-#include <unordered_set>
 
 #include <obs.hpp>
 
@@ -136,159 +129,11 @@ static void onAndroidApplicationChanged(Qt::ApplicationState state)
 	     (int)allowed);
 }
 
-static const char kCameraHighSpeedClass[] = "com/obsproject/studio/ObsCameraHighSpeedHost";
-
-static int64_t cameraStartHighSpeed(void *param, const char *camera_id, void *native_window, int32_t fps_lo,
-				    int32_t fps_hi)
-{
-	(void)param;
-	if (!camera_id || !*camera_id || !native_window)
-		return 0;
-	const QJniObject ctx = obsAndroidContext();
-	if (!ctx.isValid()) {
-		blog(LOG_WARNING, "OBSAndroidPermissions: 启动高速相机失败：QtNative.getContext() 返回空");
-		return 0;
-	}
-
-	QJniEnvironment env;
-	ANativeWindow *window = static_cast<ANativeWindow *>(native_window);
-	jobject surface = ANativeWindow_toSurface(env.jniEnv(), window);
-	if (!surface) {
-		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 ANativeWindow_toSurface 返回空（window=%p）",
-		     native_window);
-		return 0;
-	}
-
-	const QJniObject jid = QJniObject::fromString(QString::fromUtf8(camera_id));
-	const jlong session_id = QJniObject::callStaticMethod<jlong>(
-		kCameraHighSpeedClass, "start",
-		"(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;II)J", ctx.object<jobject>(),
-		jid.object<jstring>(), surface, (jint)fps_lo, (jint)fps_hi);
-
-	if (session_id <= 0) {
-		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机启动被拒（id='%s' fps=%d-%d）", camera_id,
-		     (int)fps_lo, (int)fps_hi);
-		QJniObject(surface).callMethod<void>("release", "()V");
-	}
-
-	if (env->GetObjectRefType(surface) == JNILocalRefType)
-		env->DeleteLocalRef(surface);
-	return (int64_t)session_id;
-}
-
-static std::mutex highSpeedFailureMutex;
-static std::unordered_set<int64_t> failedHighSpeedSessions;
-static bool highSpeedFailureCallbackRegistered;
-
-static void JNICALL onHighSpeedSessionFailed(JNIEnv *, jclass, jlong sessionId)
-{
-	std::lock_guard lock(highSpeedFailureMutex);
-	failedHighSpeedSessions.insert(sessionId);
-}
-
-static bool registerHighSpeedFailureCallback()
-{
-	QJniEnvironment env;
-	jclass cls = env.findClass(kCameraHighSpeedClass);
-	static const JNINativeMethod method = {
-		"nativeOnSessionFailed", "(J)V", reinterpret_cast<void *>(onHighSpeedSessionFailed),
-	};
-	if (!cls || env->RegisterNatives(cls, &method, 1) != JNI_OK) {
-		env.checkAndClearExceptions();
-		return false;
-	}
-	return true;
-}
-
-static void cameraStopHighSpeed(void *param, int64_t session_id, const char *reason)
-{
-	(void)param;
-	if (session_id <= 0)
-		return;
-	const QJniObject why = QJniObject::fromString(QString::fromUtf8(reason ? reason : ""));
-	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "stop", "(JLjava/lang/String;)V",
-					   (jlong)session_id, why.object<jstring>());
-	std::lock_guard lock(highSpeedFailureMutex);
-	failedHighSpeedSessions.erase(session_id);
-}
-
-static bool cameraHighSpeedFailed(void *param, int64_t session_id)
-{
-	(void)param;
-	if (session_id <= 0)
-		return true;
-	bool failed;
-	if (highSpeedFailureCallbackRegistered) {
-		std::lock_guard lock(highSpeedFailureMutex);
-		failed = failedHighSpeedSessions.find(session_id) != failedHighSpeedSessions.end();
-	} else {
-		failed = QJniObject::callStaticMethod<jboolean>(kCameraHighSpeedClass, "isFailed", "(J)Z",
-							     (jlong)session_id) != 0;
-	}
-	if (failed) {
-		const QJniObject err = QJniObject::callStaticObjectMethod(
-			kCameraHighSpeedClass, "lastError", "(J)Ljava/lang/String;", (jlong)session_id);
-		blog(LOG_WARNING, "OBSAndroidPermissions: 高速相机 session#%lld 异步失败：%s",
-		     (long long)session_id, err.isValid() ? err.toString().toUtf8().constData() : "(无详情)");
-	}
-	return failed;
-}
-
-static void cameraSetHighSpeedZoom(void *param, int64_t session_id, float zoom_ratio)
-{
-	(void)param;
-	if (session_id <= 0 || zoom_ratio <= 0.0f)
-		return;
-	QJniObject::callStaticMethod<void>(kCameraHighSpeedClass, "setZoomRatio", "(JF)V", (jlong)session_id,
-					   (jfloat)zoom_ratio);
-}
-
-static int cameraGetHighSpeedConfigs(void *param, const char *camera_id, int32_t *out_quads, int max_configs)
-{
-	(void)param;
-	if (!camera_id || !*camera_id || !out_quads || max_configs <= 0)
-		return 0;
-	const QJniObject ctx = obsAndroidContext();
-	if (!ctx.isValid())
-		return 0;
-
-	const QJniObject jid = QJniObject::fromString(QString::fromUtf8(camera_id));
-	const QJniObject arr = QJniObject::callStaticObjectMethod(
-		kCameraHighSpeedClass, "getHighSpeedConfigs", "(Landroid/content/Context;Ljava/lang/String;)[I",
-		ctx.object<jobject>(), jid.object<jstring>());
-	if (!arr.isValid())
-		return 0;
-
-	QJniEnvironment env;
-	const jintArray ja = arr.object<jintArray>();
-	const jsize n = env->GetArrayLength(ja);
-	const int count = (int)(n / 4) < max_configs ? (int)(n / 4) : max_configs;
-	if (count <= 0)
-		return 0;
-
-	jint *els = env->GetIntArrayElements(ja, nullptr);
-	if (!els)
-		return 0;
-	for (int i = 0; i < count * 4; i++)
-		out_quads[i] = (int32_t)els[i];
-	env->ReleaseIntArrayElements(ja, els, JNI_ABORT);
-	return count;
-}
-
 static const struct obs_android_camera_host kCameraHost = {
 	nullptr,
 	cameraHasPermission,
 	cameraRequestPermission,
-	/* 第三条腿：位置对应 struct 里的 capture_allowed（照字段顺序写，与上面两条同一个形状）。
-	 * 少了这一格就是 NULL，而 obs_android_camera_capture_allowed() 对 NULL 是 fail-open
-	 * （返回 true）—— 忘了接的后果不是编不过，是"退后台不交还设备"，
-	 * 而那要到真机上才看得见。 */
 	cameraCaptureAllowed,
-	cameraStartHighSpeed,
-	cameraStopHighSpeed,
-	cameraHighSpeedFailed,
-	cameraSetHighSpeedZoom,
-	cameraGetHighSpeedConfigs,
 };
 
 void obsAndroidPermissionsRegisterCameraBus()
@@ -342,7 +187,6 @@ void obsAndroidPermissionsRegisterCameraBus()
 	QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, qGuiApp,
 			 &onAndroidApplicationChanged);
 
-	highSpeedFailureCallbackRegistered = registerHighSpeedFailureCallback();
 	obs_android_set_camera_host(&kCameraHost);
 	blog(LOG_INFO, "OBSAndroidPermissions[Android]: 相机权限和采集状态回调已注册，初始允许采集=%d",
 	     (int)g_captureAllowed.load());
