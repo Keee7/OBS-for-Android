@@ -37,6 +37,7 @@
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
+#include <QSizeGrip>
 #include <QSlider>
 #include <QStyle>
 #include <QTextEdit>
@@ -106,6 +107,16 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		if (keepVisible && dlgVisible)
 			cw->show();
 	};
+	auto reparentItemPreservingVisibility = [&](auto &&self, QLayoutItem *it, QWidget *newParent) -> void {
+		if (!it)
+			return;
+		if (QWidget *cw = it->widget()) {
+			reparentPreservingVisibility(cw, newParent);
+		} else if (QLayout *sub = it->layout()) {
+			for (int i = 0; i < sub->count(); ++i)
+				self(self, sub->itemAt(i), newParent);
+		}
+	};
 
 	if (!oldLayout) {
 		/* 无根布局的绝对定位对话框（例如 obs-websocket 的 ConnectInfo）：
@@ -114,7 +125,7 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		const QList<QWidget *> children = dlg->findChildren<QWidget *>(Qt::FindDirectChildrenOnly);
 		QList<QWidget *> movable;
 		for (QWidget *cw : children) {
-			if (cw && !cw->isWindow())
+			if (cw && !cw->isWindow() && !qobject_cast<QSizeGrip *>(cw))
 				movable.push_back(cw);
 		}
 		if (movable.isEmpty()) {
@@ -155,8 +166,13 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		newGrid->setHorizontalSpacing(oldGrid->horizontalSpacing());
 		newGrid->setVerticalSpacing(oldGrid->verticalSpacing());
 		for (const auto &e : entries) {
-			reparentPreservingVisibility(e.item->widget(), container);
-			newGrid->addItem(e.item, e.r, e.c, e.rs, e.cs, e.item->alignment());
+			reparentItemPreservingVisibility(reparentItemPreservingVisibility, e.item, container);
+			if (QLayout *sub = e.item->layout()) {
+				sub->setParent(nullptr);
+				newGrid->addLayout(sub, e.r, e.c, e.rs, e.cs, e.item->alignment());
+			} else {
+				newGrid->addItem(e.item, e.r, e.c, e.rs, e.cs, e.item->alignment());
+			}
 		}
 		delete oldLayout;
 	} else if (auto *oldForm = qobject_cast<QFormLayout *>(oldLayout)) {
@@ -201,19 +217,23 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		newForm->setFieldGrowthPolicy(oldForm->fieldGrowthPolicy());
 		newForm->setFormAlignment(oldForm->formAlignment());
 		newForm->setLabelAlignment(oldForm->labelAlignment());
+		auto addFormItem = [&](int row, QFormLayout::ItemRole role, QLayoutItem *it) {
+			if (!it)
+				return;
+			reparentItemPreservingVisibility(reparentItemPreservingVisibility, it, container);
+			if (QLayout *sub = it->layout()) {
+				sub->setParent(nullptr);
+				newForm->setLayout(row, role, sub);
+			} else {
+				newForm->setItem(row, role, it);
+			}
+		};
 		for (int r = 0; r < rows.size(); ++r) {
 			if (rows[r].spanning) {
-				reparentPreservingVisibility(rows[r].spanning->widget(), container);
-				newForm->setItem(r, QFormLayout::SpanningRole, rows[r].spanning);
+				addFormItem(r, QFormLayout::SpanningRole, rows[r].spanning);
 			} else {
-				if (rows[r].label) {
-					reparentPreservingVisibility(rows[r].label->widget(), container);
-					newForm->setItem(r, QFormLayout::LabelRole, rows[r].label);
-				}
-				if (rows[r].field) {
-					reparentPreservingVisibility(rows[r].field->widget(), container);
-					newForm->setItem(r, QFormLayout::FieldRole, rows[r].field);
-				}
+				addFormItem(r, QFormLayout::LabelRole, rows[r].label);
+				addFormItem(r, QFormLayout::FieldRole, rows[r].field);
 			}
 		}
 		delete oldLayout;
@@ -223,6 +243,7 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		newBox->setContentsMargins(oldLayout->contentsMargins());
 		newBox->setSpacing(oldLayout->spacing());
 		while (oldLayout->count() > 0) {
+			const int stretch = oldBox ? oldBox->stretch(0) : 0;
 			QLayoutItem *it = oldLayout->takeAt(0);
 			if (!it)
 				continue;
@@ -233,8 +254,15 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 					continue;
 				}
 			}
-			reparentPreservingVisibility(it->widget(), container);
-			newBox->addItem(it);
+			reparentItemPreservingVisibility(reparentItemPreservingVisibility, it, container);
+			if (QLayout *sub = it->layout()) {
+				sub->setParent(nullptr);
+				newBox->addLayout(sub, stretch);
+			} else {
+				newBox->addItem(it);
+				if (stretch > 0)
+					newBox->setStretch(newBox->count() - 1, stretch);
+			}
 		}
 		delete oldLayout;
 	}
