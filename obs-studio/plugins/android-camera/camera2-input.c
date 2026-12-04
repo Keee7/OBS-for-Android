@@ -85,7 +85,6 @@ struct camera2_source {
 	obs_source_t *source;
 
 	char camera_id[CAMERA_ID_LEN];
-	int facing_pref;
 	volatile long color_space_pref;
 	volatile long color_range_pref;
 	volatile long gpu_passthrough_pref;
@@ -449,8 +448,7 @@ static struct camera2_resolved_mode resolve_capture_mode(const struct camera2_mo
 /* 定下这次要开哪台。设置里存的是**洗过的** id（属性下拉的值），所以要拿它去对清单里的 id，
  * 再用配上的那条 raw 去开设备 —— 不这么绕一刀的话，要么开着个不存在的 id，要么把
  * 不受控字符串直接递进 NDK。 */
-static bool choose_camera(const char *camera_id, int facing_pref, struct camera2_info *out,
-			  struct camera2_source *capture)
+static bool choose_camera(const char *camera_id, struct camera2_info *out, struct camera2_source *capture)
 {
 	struct camera2_info cams[MAX_CAMERAS];
 	const int n = enum_cameras(cams, MAX_CAMERAS);
@@ -468,18 +466,18 @@ static bool choose_camera(const char *camera_id, int facing_pref, struct camera2
 			}
 		}
 		if (capture)
-			blog(LOG_WARNING, "android-camera: 配置的相机 '%s' 不在当前相机列表中，将按朝向偏好选择", camera_id);
+			blog(LOG_WARNING, "android-camera: 配置的相机 '%s' 不在当前相机列表中，将回退到默认后置主摄", camera_id);
 	}
 
 	for (int i = 0; i < n; i++) {
-		if (facing_pref < 0 || cams[i].facing == facing_pref) {
+		if (cams[i].facing == CAM_FACING_BACK) {
 			*out = cams[i];
 			return true;
 		}
 	}
 
 	if (capture)
-		blog(LOG_WARNING, "android-camera: 未找到朝向=%d 的相机，已回退到首台相机 '%s'", facing_pref, cams[0].id);
+		blog(LOG_WARNING, "android-camera: 未找到后置相机，已回退到首台相机 '%s'", cams[0].id);
 	*out = cams[0];
 	return true;
 }
@@ -925,7 +923,7 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		set_error_key(c, "Err.NoManager", NULL, 0);
 		return false;
 	}
-	if (!choose_camera(c->camera_id, c->facing_pref, &cam, c))
+	if (!choose_camera(c->camera_id, &cam, c))
 		return false;
 	if (!cam.raw[0]) {
 		const char *args[] = {cam.id};
@@ -1119,8 +1117,8 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 
 	obs_data_t *live = obs_source_get_settings(c->source);
 	if (live) {
-		if (obs_data_get_int(live, "facing") != (long long)cam.facing)
-			obs_data_set_int(live, "facing", cam.facing);
+		if (strcmp(obs_data_get_string(live, "camera_id"), cam.id) != 0)
+			obs_data_set_string(live, "camera_id", cam.id);
 		char size_str[32], fps_str[24];
 		snprintf(size_str, sizeof(size_str), "%dx%d", (int)w, (int)h);
 		if (strcmp(obs_data_get_string(live, "cap_size"), size_str) != 0)
@@ -1625,7 +1623,6 @@ static const char *camera2_getname(void *unused)
 static void camera2_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "camera_id", "");
-	obs_data_set_default_int(settings, "facing", -1);
 	obs_data_set_default_bool(settings, "gpu_passthrough", true);
 	obs_data_set_default_int(settings, "colorspace", VIDEO_CS_DEFAULT);
 	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
@@ -1640,9 +1637,6 @@ static void camera2_get_defaults(obs_data_t *settings)
 static void camera2_load_settings(struct camera2_source *data, obs_data_t *settings)
 {
 	scrub_id(data->camera_id, sizeof(data->camera_id), obs_data_get_string(settings, "camera_id"));
-
-	const long long f = obs_data_get_int(settings, "facing");
-	data->facing_pref = (f == CAM_FACING_FRONT || f == CAM_FACING_BACK) ? (int) f : -1;
 
 	os_atomic_set_long(&data->gpu_passthrough_pref, obs_data_get_bool(settings, "gpu_passthrough") ? 1 : 0);
 
@@ -1682,7 +1676,6 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 	pthread_once(&image_dataspace_once, load_image_dataspace);
 	struct camera2_source *data = bzalloc(sizeof(*data));
 	data->source = source;
-	data->facing_pref = -1;
 	/* 不用 PTHREAD_MUTEX_INITIALIZER 赋初值：那是 windows 的 pthread 移植层
 	 * 过不了初始化器（threading.h 就是为这件事提供 init_value 的）。 */
 	pthread_mutex_init_value(&data->mtx);
@@ -1742,8 +1735,8 @@ static void camera2_destroy(void *data)
 static void camera2_activate(void *data)
 {
 	struct camera2_source *c = data;
-	blog(LOG_INFO, "android-camera: 源 '%s' 已激活，目标相机='%s'（朝向偏好=%d）",
-	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(未指定)", c->facing_pref);
+	blog(LOG_INFO, "android-camera: 源 '%s' 已激活，目标相机='%s'",
+	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
 	log_camera_bus_state("activate");
 
 	if (!open_capture(c))
@@ -1779,7 +1772,6 @@ static void camera2_update(void *data, obs_data_t *settings)
 {
 	struct camera2_source *c = data;
 	char old_id[CAMERA_ID_LEN];
-	const int old_facing = c->facing_pref;
 	const int32_t old_w = c->cap_w_pref, old_h = c->cap_h_pref;
 	const int32_t old_flo = c->fps_lo_pref, old_fhi = c->fps_hi_pref;
 	const int old_rotation = c->rotation;
@@ -1795,21 +1787,20 @@ static void camera2_update(void *data, obs_data_t *settings)
 		obs_source_set_async_rotation(c->source, c->rotation);
 
 	const bool id_changed = strcmp(old_id, c->camera_id) != 0;
-	const bool facing_changed = old_facing != c->facing_pref;
 	const bool size_changed = old_w != c->cap_w_pref || old_h != c->cap_h_pref;
 	const bool fps_changed = old_flo != c->fps_lo_pref || old_fhi != c->fps_hi_pref;
 	const bool zoom_changed = fabsf(old_zoom - c->zoom_ratio_pref) > 0.001f;
 
-	if (id_changed || facing_changed || size_changed)
+	if (id_changed || size_changed)
 		os_atomic_set_long(&c->gpu_disabled, 0);
-	if (id_changed || facing_changed || size_changed || fps_changed)
+	if (id_changed || size_changed || fps_changed)
 		os_atomic_set_long(&c->high_speed_disabled, 0);
 
 	const bool is_open = capture_is_open(c);
 	const bool want_gpu = is_open ? stream_wants_gpu_passthrough(c) : should_use_gpu_passthrough(c);
 	const bool mode_changed = is_open && (want_gpu != was_gpu);
 
-	if (!id_changed && !facing_changed && !size_changed && !fps_changed && !mode_changed) {
+	if (!id_changed && !size_changed && !fps_changed && !mode_changed) {
 		if (zoom_changed && capture_is_open(c))
 			apply_live_zoom(c);
 		return; // 旋转、变焦以及 CPU 路径下的色彩偏好调整不重建会话
@@ -1819,9 +1810,9 @@ static void camera2_update(void *data, obs_data_t *settings)
 	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上，切换 GPU 直通/CPU 路径也需要重配
 	 * AImageReader —— 并成一条"拆了重开"，日志里那句变了什么写全，别只报相机名。 */
 	blog(LOG_INFO,
-	     "android-camera: 采集配置已变更：相机 '%s'->'%s'，朝向 %d->%d，分辨率 %dx%d->%dx%d，帧率 %d-%d->%d-%d，"
+	     "android-camera: 采集配置已变更：相机 '%s'->'%s'，分辨率 %dx%d->%dx%d，帧率 %d-%d->%d-%d，"
 	     "GPU直通 %s->%s（0/空 = 自动）",
-	     old_id, c->camera_id, old_facing, c->facing_pref, (int) old_w, (int) old_h, (int) c->cap_w_pref,
+	     old_id, c->camera_id, (int) old_w, (int) old_h, (int) c->cap_w_pref,
 	     (int) c->cap_h_pref, (int) old_flo, (int) old_fhi, (int) c->fps_lo_pref, (int) c->fps_hi_pref,
 	     was_gpu ? "开" : "关", want_gpu ? "开" : "关");
 
@@ -1859,7 +1850,7 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 }
 
 static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, obs_data_t *settings,
-				      const char *camera_id, int facing_pref, int32_t want_w, int32_t want_h,
+				      const char *camera_id, int32_t want_w, int32_t want_h,
 				      int32_t want_lo, int32_t want_hi, bool gpu_enabled, long color_space,
 				      long color_range)
 {
@@ -1876,9 +1867,11 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 	struct camera2_info sel;
 	bool have_sel = false;
 	bool have_modes = false;
-	if (choose_camera(camera_id, facing_pref, &sel, NULL)) {
+	if (choose_camera(camera_id, &sel, NULL)) {
 		have_sel = true;
 		have_modes = read_camera_modes(&sel, &tbl);
+		if (settings && strcmp(obs_data_get_string(settings, "camera_id"), sel.id) != 0)
+			obs_data_set_string(settings, "camera_id", sel.id);
 	}
 	const bool gpu_allowed = can_use_gpu_passthrough(c, gpu_enabled, color_space, color_range);
 	bool high_speed_failed = c && os_atomic_load_long(&c->high_speed_disabled) != 0;
@@ -1994,8 +1987,6 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 
 	char cam_id[CAMERA_ID_LEN];
 	scrub_id(cam_id, sizeof(cam_id), obs_data_get_string(settings, "camera_id"));
-	const long long f = obs_data_get_int(settings, "facing");
-	const int facing_pref = (f == CAM_FACING_FRONT || f == CAM_FACING_BACK) ? (int)f : -1;
 	int cw = 0, ch = 0;
 	if (sscanf(obs_data_get_string(settings, "cap_size"), "%dx%d", &cw, &ch) != 2 || cw <= 0 || ch <= 0)
 		cw = ch = 0;
@@ -2004,7 +1995,7 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 		flo = fhi = 0;
 	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
 
-	populate_camera_cap_props(props, c, settings, cam_id, facing_pref, cw, ch, flo, fhi, gpu_enabled,
+	populate_camera_cap_props(props, c, settings, cam_id, cw, ch, flo, fhi, gpu_enabled,
 				  obs_data_get_int(settings, "colorspace"), obs_data_get_int(settings, "color_range"));
 	return true;
 }
@@ -2034,34 +2025,24 @@ static obs_properties_t *camera2_properties(void *data)
 	} else {
 		for (int i = 0; i < n; i++) {
 			char text[CAMERA_ID_LEN + 160];
-			char rot[16];
-			snprintf(rot, sizeof(rot), "%d", cams[i].orientation);
 			if (cams[i].focal_35mm > 0) {
 				char mm[16];
 				snprintf(mm, sizeof(mm), "%d", cams[i].focal_35mm);
 				const char *args[] = {facing_name(cams[i].facing), cams[i].id,
-						      lens_kind_name(cams[i].focal_35mm), mm, rot};
+						      lens_kind_name(cams[i].focal_35mm), mm};
 				const bool multi = cams[i].logical_multi && cams[i].zoom_min < 0.99f;
 				format_locale_args(text, sizeof(text),
 						   multi ? "Camera.ItemFormatLensMulti" : "Camera.ItemFormatLens",
-						   args, 5);
+						   args, 4);
 			} else {
-				const char *args[] = {facing_name(cams[i].facing), cams[i].id, rot};
-				format_locale_args(text, sizeof(text), "Camera.ItemFormat", args, 3);
+				const char *args[] = {facing_name(cams[i].facing), cams[i].id};
+				format_locale_args(text, sizeof(text), "Camera.ItemFormat", args, 2);
 			}
 			obs_property_list_add_string(list, text, cams[i].id);
 		}
-		obs_property_list_add_string(list, obs_module_text("Camera.Auto"), "");
 	}
 	obs_property_set_long_description(list, obs_module_text("Camera.Description"));
 	obs_property_set_modified_callback2(list, on_camera_prop_modified, c);
-
-	obs_property_t *facing = obs_properties_add_list(props, "facing", obs_module_text("Facing"),
-							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(facing, obs_module_text("Facing.Any"), -1);
-	obs_property_list_add_int(facing, obs_module_text("Facing.Back"), CAM_FACING_BACK);
-	obs_property_list_add_int(facing, obs_module_text("Facing.Front"), CAM_FACING_FRONT);
-	obs_property_set_modified_callback2(facing, on_camera_prop_modified, c);
 
 	/* 画面旋转：设备侧 SENSOR_ORIENTATION 只说"传感器装歪多少度"，真正该转多少
 	 * 还要叠加当前显示旋转与前置镜像，而本插件没有一条腿去读 Display.getRotation ——
@@ -2092,7 +2073,7 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_set_long_description(zoom, obs_module_text("ZoomRatio.Description"));
 
 	obs_data_t *live = c ? obs_source_get_settings(c->source) : NULL;
-	populate_camera_cap_props(props, c, live, c ? c->camera_id : "", c ? c->facing_pref : -1,
+	populate_camera_cap_props(props, c, live, c ? c->camera_id : "",
 				  c ? c->cap_w_pref : CAP_MAX_WIDTH, c ? c->cap_h_pref : CAP_MAX_HEIGHT,
 				  c ? c->fps_lo_pref : DEFAULT_TARGET_FPS, c ? c->fps_hi_pref : DEFAULT_TARGET_FPS,
 				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true,
