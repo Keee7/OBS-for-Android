@@ -8,13 +8,24 @@
 namespace android_jni {
 
 class Env {
+	struct ThreadAttachment {
+		JavaVM *vm = nullptr;
+		~ThreadAttachment()
+		{
+			if (vm)
+				vm->DetachCurrentThread();
+		}
+	};
+
 	JavaVM *vm = static_cast<JavaVM *>(obs_android_get_java_vm());
 	JNIEnv *env = nullptr;
 	bool attached = false;
 	bool frame = false;
 
 public:
-	Env()
+	enum class Attachment { Scoped, Thread };
+
+	explicit Env(Attachment lifetime = Attachment::Scoped)
 	{
 		if (!vm)
 			return;
@@ -23,6 +34,11 @@ public:
 			attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
 			if (!attached)
 				return;
+			if (lifetime == Attachment::Thread) {
+				static thread_local ThreadAttachment owner;
+				owner.vm = vm;
+				attached = false;
+			}
 		} else if (status != JNI_OK) {
 			return;
 		}
@@ -41,6 +57,7 @@ public:
 	Env &operator=(const Env &) = delete;
 	explicit operator bool() const { return frame; }
 	JNIEnv *operator->() const { return env; }
+	JNIEnv *get() const { return env; }
 	jobject context() const { return static_cast<jobject>(obs_android_get_app_context()); }
 
 	bool failed() const
@@ -56,6 +73,8 @@ public:
 	{
 		jobject ctx = context();
 		jclass context_class = env->GetObjectClass(ctx);
+		if (failed() || !context_class)
+			return nullptr;
 		jmethodID get_loader = env->GetMethodID(context_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
 		if (failed() || !get_loader)
 			return nullptr;
@@ -63,6 +82,8 @@ public:
 		if (failed() || !loader)
 			return nullptr;
 		jclass loader_class = env->GetObjectClass(loader);
+		if (failed() || !loader_class)
+			return nullptr;
 		jmethodID load_class =
 			env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
 		if (failed() || !load_class)
@@ -79,6 +100,8 @@ public:
 		if (!text)
 			return {};
 		jclass cls = env->GetObjectClass(text);
+		if (failed() || !cls)
+			return {};
 		jmethodID bytes_method = env->GetMethodID(cls, "getBytes", "(Ljava/lang/String;)[B");
 		if (failed() || !bytes_method)
 			return {};

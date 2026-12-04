@@ -34,7 +34,7 @@
 #include "OBSAndroidKeepAlive.hpp"
 #include "OBSAndroidPermissions.hpp"
 #include "OBSAndroidUsb.hpp" // USB host 总线注册（logcat tag OBS-usb）
-#include "OBSAndroidNdi.hpp" // NDI mDNS/NsdManager 发现桥（logcat tag OBS-ndi）
+#include "OBSAndroidNdi.hpp" // NDI 输出与运行时安装菜单
 #include <QDir>
 #include <QJniEnvironment>
 #include <QListView> // 3-4 命中区：列表行高
@@ -245,8 +245,7 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	 * 没有这一句它就问不到 CAMERA（obs_android_camera_ready() 恒 false）。 */
 	obsAndroidPermissionsRegisterCameraBus();
 
-	/* P-18-a：屏幕采集同意总线同一批接线（obs_android_screen_* 的两格）。它不弹框，只是把
-	 * "问令牌/要令牌"两条腿插进 libobs，等采集源插件来问；Java 那边对应 ObsProjectionHost。 */
+	/* 注册屏幕采集的 Activity 入口，弹窗由采集源按需发起。 */
 	obsAndroidPermissionsRegisterScreenBus();
 
 	/* USB host 总线同一批接线（obs_android_usb_* 的四格，自 android-shell 移植）。不弹框，
