@@ -455,9 +455,11 @@ EXPORT void obs_android_set_replay_storage(bool (*create)(const char *, const ch
 					   bool (*finish)(const char *, bool));
 EXPORT bool obs_android_create_replay_document(const char *directory, const char *name, char **uri);
 EXPORT bool obs_android_finish_replay_document(const char *uri, bool publish);
-/* Android process VM, set by the frontend before loading modules. */
+/* Android process VM & Application Context, set by the frontend before loading modules. */
 EXPORT void obs_android_set_java_vm(void *vm);
 EXPORT void *obs_android_get_java_vm(void);
+EXPORT void obs_android_set_app_context(void *app_context);
+EXPORT void *obs_android_get_app_context(void);
 
 /* GPU screen host: all calls run with the OBS graphics context current. */
 struct obs_android_screen_gpu_host {

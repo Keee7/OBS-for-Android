@@ -883,8 +883,11 @@ uint32_t obs_android_browser_read_audio(void *handle, int16_t *out, uint32_t max
 
 static const struct obs_android_screen_gpu_host *screen_gpu_host;
 static void *android_java_vm;
+static void *android_app_context;
 void obs_android_set_java_vm(void *vm) { android_java_vm = vm; }
 void *obs_android_get_java_vm(void) { return android_java_vm; }
+void obs_android_set_app_context(void *app_context) { android_app_context = app_context; }
+void *obs_android_get_app_context(void) { return android_app_context; }
 
 void obs_android_set_screen_gpu_host(const struct obs_android_screen_gpu_host *host) { screen_gpu_host = host; }
 void *obs_android_screen_gpu_create(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
