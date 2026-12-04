@@ -519,64 +519,6 @@ bool obs_android_camera_capture_allowed(void)
 	return h->capture_allowed(h->param);
 }
 
-bool obs_android_camera_high_speed_ready(void)
-{
-	const struct obs_android_camera_host *h = camera_host;
-	return h && h->start_high_speed && h->stop_high_speed;
-}
-
-int64_t obs_android_camera_start_high_speed(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->start_high_speed || !camera_id || !*camera_id || !native_window)
-		return 0;
-	return h->start_high_speed(h->param, camera_id, native_window, fps_lo, fps_hi);
-}
-
-void obs_android_camera_stop_high_speed(int64_t session_id, const char *reason)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->stop_high_speed || session_id <= 0)
-		return;
-	h->stop_high_speed(h->param, session_id, reason ? reason : "");
-}
-
-bool obs_android_camera_high_speed_failed(int64_t session_id)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (session_id <= 0)
-		return true;
-	if (!h || !h->high_speed_failed)
-		return false;
-	return h->high_speed_failed(h->param, session_id);
-}
-
-void obs_android_camera_set_high_speed_zoom(int64_t session_id, float zoom_ratio)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->set_high_speed_zoom || session_id <= 0 || zoom_ratio <= 0.0f)
-		return;
-	h->set_high_speed_zoom(h->param, session_id, zoom_ratio);
-}
-
-int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->get_high_speed_configs || !camera_id || !*camera_id || !out_quads || max_configs <= 0)
-		return 0;
-	int n = h->get_high_speed_configs(h->param, camera_id, out_quads, max_configs);
-	if (n < 0)
-		return 0;
-	if (n > max_configs)
-		n = max_configs;
-	return n;
-}
-
 /* ------------------------------------------------------------------------- */
 /* 屏幕采集同意状态总线（见 obs-android.h 的说明）                        */
 /* ------------------------------------------------------------------------- */
@@ -596,18 +538,6 @@ bool obs_android_screen_ready(void)
 	return screen_host != NULL;
 }
 
-/* fail-closed：总线没接线时答"没有令牌"。与相机那格 has_capture_permission 同向 ——
- * 这一格的后果是"要不要提示用户去同意"，答错的代价只是报不出人话，而不是把采集判死。
- * （与 capture_allowed 那一格的 fail-open 刻意相反，理由写在 obs-android.h 相机段里。） */
-bool obs_android_screen_has_consent(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (!h || !h->has_consent)
-		return false;
-	return h->has_consent(h->param);
-}
-
 int obs_android_screen_request_consent(void)
 {
 	const struct obs_android_screen_host *h = screen_host;
@@ -617,141 +547,12 @@ int obs_android_screen_request_consent(void)
 	return h->request_consent(h->param);
 }
 
-/* 没接线/没填这一格时静默返回：那种情况下手里本来就没有令牌，"交还"这个动作没有对象，
- * 也就没有可报的失败。收尾路径（源销毁、退出）跑在总线注销之后是正常次序。 */
-void obs_android_screen_release_consent(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (!h || !h->release_consent)
-		return;
-	h->release_consent(h->param);
-}
-
-/* 未注册/未填一律返回 false 并把三个出参清 0 —— 这一格的失败后果是"照一个没问到的尺寸去建
- * AImageReader"，那会建出一块与屏幕不成比例的面，画面拉伸却没有任何报错。清 0 之后即便调用方
- * 忘了判返回值，也只会看到"尺寸不成立"这条更早、更响的失败。 */
-bool obs_android_screen_display_size(uint32_t *width, uint32_t *height, uint32_t *dpi)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (width)
-		*width = 0;
-	if (height)
-		*height = 0;
-	if (dpi)
-		*dpi = 0;
-
-	if (!h || !h->display_size)
-		return false;
-	return h->display_size(h->param, width, height, dpi);
-}
-
-bool obs_android_screen_start_display(void *native_window)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (!h || !h->start_display)
-		return false;
-	return h->start_display(h->param, native_window);
-}
-
-/* 没有返回值：收面这件事只有"做了"和"本来就没在做"两种状态，都不需要告诉调用方。
- * 总线没接线时也直接返回 —— 注销总线（退出时）晚于源的 deactivate 是正常次序，
- * 反过来时这一格就是那条"收尾跑在注销之后"的实际路径。 */
-void obs_android_screen_stop_display(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (!h || !h->stop_display)
-		return;
-	h->stop_display(h->param);
-}
-
-void obs_android_screen_capture_error(char *out, size_t size)
-{
-	if (!out || !size)
-		return;
-	out[0] = 0;
-	const struct obs_android_screen_host *h = screen_host;
-	if (h && h->capture_error)
-		h->capture_error(h->param, out, size);
-	out[size - 1] = 0;
-}
-
-void obs_android_screen_set_frame_rate(uint32_t fps)
-{
-	const struct obs_android_screen_host *h = screen_host;
-	if (h && h->set_frame_rate)
-		h->set_frame_rate(h->param, fps);
-}
-
-bool obs_android_screen_set_show_touches(bool enable)
-{
-	const struct obs_android_screen_host *h = screen_host;
-	if (!h || !h->set_show_touches)
-		return false;
-	return h->set_show_touches(h->param, enable);
-}
-
-bool obs_android_screen_can_control_touches(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-	if (!h || !h->can_control_touches)
-		return false;
-	return h->can_control_touches(h->param);
-}
-
-int obs_android_screen_get_show_touches(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-	if (!h || !h->get_show_touches)
-		return -1;
-	return h->get_show_touches(h->param);
-}
-
 bool obs_android_screen_open_dev_settings(void)
 {
 	const struct obs_android_screen_host *h = screen_host;
 	if (!h || !h->open_dev_settings)
 		return false;
 	return h->open_dev_settings(h->param);
-}
-
-float obs_android_screen_get_refresh_rate(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-	if (!h || !h->get_refresh_rate)
-		return 0.0f;
-	return h->get_refresh_rate(h->param);
-}
-
-/* ---- 系统内录两格（Java 直推 PCM 给回调）。全部 fail-closed，理由写在 obs-android.h 那一段里。 ---- */
-
-bool obs_android_screen_start_audio(obs_android_screen_audio_cb cb, void *cb_param, uint32_t *sample_rate,
-				    uint32_t *channels)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	/* 与 display_size 同一规矩：先把出参清 0 再问。这两个数一旦报进 obs_source_audio 就是
-	 * "变速/变调"级别的错，宁可让调用方看到 0 而判"起不来"。 */
-	if (sample_rate)
-		*sample_rate = 0;
-	if (channels)
-		*channels = 0;
-
-	if (!cb || !h || !h->start_audio)
-		return false;
-	return h->start_audio(h->param, cb, cb_param, sample_rate, channels);
-}
-
-void obs_android_screen_stop_audio(void)
-{
-	const struct obs_android_screen_host *h = screen_host;
-
-	if (!h || !h->stop_audio)
-		return;
-	h->stop_audio(h->param);
 }
 
 /* Browser host is registered before sources are loaded and unregistered after
@@ -881,64 +682,9 @@ uint32_t obs_android_browser_read_audio(void *handle, int16_t *out, uint32_t max
  return h->read_audio(handle, out, max_frames, sample_rate, channels);
 }
 
-static const struct obs_android_screen_gpu_host *screen_gpu_host;
 static void *android_java_vm;
+static void *android_app_context;
 void obs_android_set_java_vm(void *vm) { android_java_vm = vm; }
 void *obs_android_get_java_vm(void) { return android_java_vm; }
-
-void obs_android_set_screen_gpu_host(const struct obs_android_screen_gpu_host *host) { screen_gpu_host = host; }
-void *obs_android_screen_gpu_create(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
-{
- const struct obs_android_screen_gpu_host *h = screen_gpu_host;
- return h && h->create ? h->create(texture, width, height, dpi) : NULL;
-}
-int obs_android_screen_gpu_update(void *handle, float transform[16])
-{
- const struct obs_android_screen_gpu_host *h = screen_gpu_host;
- return h && h->update ? h->update(handle, transform) : -1;
-}
-void obs_android_screen_gpu_destroy(void *handle)
-{
- const struct obs_android_screen_gpu_host *h = screen_gpu_host;
- if (h && h->destroy) h->destroy(handle);
-}
-
-static const struct obs_android_ndi_host *ndi_host;
-void obs_android_set_ndi_host(const struct obs_android_ndi_host *host)
-{
-	ndi_host = host;
-}
-bool obs_android_ndi_ready(void)
-{
-	return ndi_host != NULL;
-}
-bool obs_android_ndi_acquire_discovery(void)
-{
-	const struct obs_android_ndi_host *h = ndi_host;
-	return h && h->acquire_discovery ? h->acquire_discovery(h->param) : false;
-}
-void obs_android_ndi_release_discovery(void)
-{
-	const struct obs_android_ndi_host *h = ndi_host;
-	if (h && h->release_discovery)
-		h->release_discovery(h->param);
-}
-int obs_android_ndi_enum_peers(struct obs_android_ndi_peer *out, int max)
-{
-	const struct obs_android_ndi_host *h = ndi_host;
-	if (!h || !h->get_peers || !out || max <= 0)
-		return 0;
-	return h->get_peers(h->param, out, max);
-}
-bool obs_android_ndi_native_lib_dir(char *out, size_t size)
-{
-	if (!out || !size)
-		return false;
-	out[0] = '\0';
-	const struct obs_android_ndi_host *h = ndi_host;
-	if (!h || !h->get_native_lib_dir)
-		return false;
-	const bool ok = h->get_native_lib_dir(h->param, out, size);
-	out[size - 1] = '\0';
-	return ok && out[0] != '\0';
-}
+void obs_android_set_app_context(void *app_context) { android_app_context = app_context; }
+void *obs_android_get_app_context(void) { return android_app_context; }

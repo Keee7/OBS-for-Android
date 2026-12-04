@@ -3,6 +3,7 @@
 
 #include <obs.h>
 #include <obs-android.h>
+#include <utility/AndroidJniContext.hpp>
 #include <QJniEnvironment>
 #include <QJniObject>
 #include <QByteArray>
@@ -437,6 +438,16 @@ void OBSAndroidRegisterCodecQuery()
 	JavaVM *vm = nullptr;
 	if (env.isValid() && env->GetJavaVM(&vm) == JNI_OK)
 		obs_android_set_java_vm(vm);
+
+	if (!obs_android_get_app_context()) {
+		const QJniObject ctx = obsAndroidContext();
+		if (ctx.isValid()) {
+			QJniObject app = ctx.callObjectMethod("getApplicationContext", "()Landroid/content/Context;");
+			jobject target = app.isValid() ? app.object<jobject>() : ctx.object<jobject>();
+			if (target && env.isValid())
+				obs_android_set_app_context(env->NewGlobalRef(target));
+		}
+	}
 
 	proc_handler_add(obs_get_proc_handler(), "void android_mediacodec_encoder_available(string mime, int profile, bool p010, out bool supported)",
 		queryEncoderAvailability, nullptr);

@@ -13,6 +13,7 @@
  *   - Android WifiManager.MulticastLock held per active send session.
  */
 
+#include "ndi-jni.h"
 #include "ndi-output.h"
 #include "ndi-abi.h"
 #include "ndi-runtime.h"
@@ -145,7 +146,7 @@ static void ndi_session_destroy_sync(struct ndi_send_session *sess)
 	}
 #if defined(__ANDROID__)
 	if (sess->multicast_held) {
-		obs_android_ndi_release_discovery();
+		ndi_jni_release_discovery();
 		sess->multicast_held = false;
 	}
 #endif
@@ -490,10 +491,7 @@ static bool ndi_output_start(void *data)
 	}
 
 #if defined(__ANDROID__)
-	if (obs_android_ndi_ready()) {
-		obs_android_ndi_acquire_discovery();
-		sess->multicast_held = true;
-	}
+	sess->multicast_held = ndi_jni_acquire_discovery();
 #endif
 
 	NDIlib_send_create_t cfg;

@@ -34,7 +34,7 @@
 #include "OBSAndroidKeepAlive.hpp"
 #include "OBSAndroidPermissions.hpp"
 #include "OBSAndroidUsb.hpp" // USB host 总线注册（logcat tag OBS-usb）
-#include "OBSAndroidNdi.hpp" // NDI mDNS/NsdManager 发现桥（logcat tag OBS-ndi）
+#include "OBSAndroidNdi.hpp" // NDI 输出与运行时安装菜单
 #include <QDir>
 #include <QJniEnvironment>
 #include <QListView> // 3-4 命中区：列表行高
@@ -245,15 +245,13 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	 * 没有这一句它就问不到 CAMERA（obs_android_camera_ready() 恒 false）。 */
 	obsAndroidPermissionsRegisterCameraBus();
 
-	/* P-18-a：屏幕采集同意总线同一批接线（obs_android_screen_* 的两格）。它不弹框，只是把
-	 * "问令牌/要令牌"两条腿插进 libobs，等采集源插件来问；Java 那边对应 ObsProjectionHost。 */
+	/* 注册屏幕采集的 Activity 入口，弹窗由采集源按需发起。 */
 	obsAndroidPermissionsRegisterScreenBus();
 
 	/* USB host 总线同一批接线（obs_android_usb_* 的四格，自 android-shell 移植）。不弹框，
 	 * 只是把"枚举/授权/open_fd/close_fd"插进 libobs，等 android-capture 的 UVC 源来问；
 	 * Java 那边对应 ObsUsbHost。USB 授权框是后来属性页按需弹的（异步），不在这里弹。 */
 	obsAndroidUsbRegisterBus();
-	obsAndroidNdiRegisterBus();
 	obsAndroidNdiInitOutputMenu(this, ui->menuTools);
 
 	/* 3-5 第 3 项：运行时权限批量申请（RECORD_AUDIO + POST_NOTIFICATIONS + CAMERA，第三项是 P-17
@@ -289,13 +287,6 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(controls, &OBSBasicControls::StudioModeButtonClicked, this, &OBSBasic::TogglePreviewProgramMode);
 
 	connect(controls, &OBSBasicControls::SettingsButtonClicked, this, &OBSBasic::on_action_Settings_triggered);
-
-#ifdef __ANDROID__
-	connect(controls, &OBSBasicControls::FlipCameraButtonClicked, this, &OBSBasic::FlipAndroidCamera);
-	/* 按钮起始是隐藏的（构造函数里不知道场景长什么样）；这里先刷一次，后面每次换场景/换选中源
-	 * 都由 UpdateContextBar 顶上那一句接手。 */
-	UpdateAndroidFlipCameraButton();
-#endif
 
 	/* Set up transitions combobox connections */
 	connect(this, &OBSBasic::TransitionAdded, this, [this](const QString &name, const QString &uuid) {

@@ -19,9 +19,5 @@ QString obsAndroidPermissionsStatus();
 // 但属性页分不清"这台没相机"和"没给权限"，而退后台时也不会交还设备。注册是幂等的，App 启动时调一次即可。
 void obsAndroidPermissionsRegisterCameraBus();
 
-// P-18-a：把屏幕采集的同意总线注册进 libobs 的 obs_android_screen_* —— 两格：问有没有令牌 /
-// 去要一次令牌。Java 侧由 ObsProjectionHost 管理状态，ObsProjectionConsentActivity 负责收 onActivityResult，
-// 不是这个文件里那个 ObsPermissionHost：MediaProjection 是一次性 token、系统那边没有可查状态。
-// 不调这一句的话采集插件里 obs_android_screen_ready() 恒 false —— 属性页会说"没令牌"，
-// 而用户分不清"没同意"与"壳没接线"。注册幂等，App 启动时调一次即可。
+// 注册屏幕采集的授权弹窗和开发者选项入口。采集插件直接查询并控制投影会话。
 void obsAndroidPermissionsRegisterScreenBus();

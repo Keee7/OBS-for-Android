@@ -4,7 +4,7 @@
  * active MediaProjection token managed by ObsProjectionHost.
  *
  * Java 的读线程从 AudioRecord 读到 PCM 后通过 nativeOnPcm 直接推入 native 回调
- * （OBSAndroidPermissions.cpp 注册），省去环形缓冲与 C 侧 10ms 轮询线程。
+ * （android-screen 插件注册），省去环形缓冲与 C 侧 10ms 轮询线程。
  */
 package com.obsproject.studio;
 
