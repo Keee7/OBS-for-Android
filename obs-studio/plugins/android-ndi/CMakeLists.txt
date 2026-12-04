@@ -9,6 +9,8 @@ target_sources(
     ndi-abi.h
     ndi-finder.c
     ndi-finder.h
+    ndi-jni.cpp
+    ndi-jni.h
     ndi-output.c
     ndi-output.h
     ndi-runtime.c

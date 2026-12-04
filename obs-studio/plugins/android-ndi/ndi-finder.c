@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "ndi-jni.h"
 #include "ndi-finder.h"
 #include "ndi-runtime.h"
 
@@ -112,8 +113,8 @@ static void collect_nsd_peers(struct ndi_discovered_source *nsd_out, int *nsd_co
 	 *      connect-timeout NULL-socket dereference race (especially across
 	 *      Android Doze/sleep wakeups) when p_extra_ips is non-empty.
 	 */
-	struct obs_android_ndi_peer peers[32];
-	const int n = obs_android_ndi_enum_peers(peers, 32);
+	struct ndi_jni_peer peers[32];
+	const int n = ndi_jni_enum_peers(peers, 32);
 	for (int i = 0; i < n; i++) {
 		if (nsd_out && nsd_count && *nsd_count < nsd_max) {
 			struct ndi_discovered_source *dst = &nsd_out[*nsd_count];
@@ -277,18 +278,25 @@ static void *finder_thread_main(void *arg)
 	return NULL;
 }
 
+#if defined(__ANDROID__)
+static bool g_finder_discovery_held;
+#endif
+
 static void start_finder_locked(void)
 {
 	g_finder_stop = false;
 	g_finder_recreate = true;
 #if defined(__ANDROID__)
-	obs_android_ndi_acquire_discovery();
+	g_finder_discovery_held = ndi_jni_acquire_discovery();
 #endif
 	if (pthread_create(&g_finder_thread, NULL, finder_thread_main, NULL) == 0) {
 		g_finder_running = true;
 	} else {
 #if defined(__ANDROID__)
-		obs_android_ndi_release_discovery();
+		if (g_finder_discovery_held) {
+			ndi_jni_release_discovery();
+			g_finder_discovery_held = false;
+		}
 #endif
 	}
 }
@@ -326,7 +334,10 @@ void ndi_finder_release(void)
 	if (should_stop) {
 		pthread_join(thread_to_join, NULL);
 #if defined(__ANDROID__)
-		obs_android_ndi_release_discovery();
+		if (g_finder_discovery_held) {
+			ndi_jni_release_discovery();
+			g_finder_discovery_held = false;
+		}
 #endif
 		pthread_mutex_lock(&g_finder_mtx);
 		g_finder_running = false;

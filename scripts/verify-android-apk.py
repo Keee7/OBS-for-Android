@@ -32,11 +32,13 @@ REQUIRED = {
     'android-screen.so': {'obs_module_load'},
     'android-capture.so': {'obs_module_load'},
     'android-camera.so': {'obs_module_load'},
+    'android-ndi.so': {'obs_module_load'},
     'obs-ffmpeg.so': {'obs_module_load'},
 }
 IMPORTED = {
     'android-capture.so': {'obs_source_output_video', 'obs_source_set_async_unbuffered'},
     'android-camera.so': {'obs_android_get_java_vm', 'obs_android_get_app_context'},
+    'android-ndi.so': {'obs_android_get_java_vm', 'obs_android_get_app_context'},
     'obs-ffmpeg.so': {'obs_android_get_java_vm', 'obs_android_storage_open'},
     'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_app_context',
                            'obs_android_set_storage_open', 'obs_android_set_browser_audio_factory'},
@@ -53,7 +55,7 @@ CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/st
            b'Lcom/obsproject/studio/ObsProjectionConsentActivity;', b'Lcom/obsproject/studio/ObsProjectionAudio;',
            b'Lcom/obsproject/studio/ObsProjectionSession;', b'Lcom/obsproject/studio/ObsScreenGpuHost;',
            b'Lcom/obsproject/studio/ObsCameraHost;',
-           b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
+           b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
 
 
 def run_tool(argv):
