@@ -35,7 +35,7 @@ public final class ObsNdiRuntimeInstaller {
      * call commitRuntimeStaging() or discardRuntimeStaging().
      * Returns "OK:<stagingSoPath>|<bytes>|<minAlign>" or "ERR:<reason>".
      */
-    public static String importRuntimeToStaging(String sourceUriOrPath, String destDirPath) {
+    public static String importRuntimeToStaging(Context ctx, String sourceUriOrPath, String destDirPath) {
         if (sourceUriOrPath == null || sourceUriOrPath.isEmpty() || destDirPath == null || destDirPath.isEmpty())
             return "ERR:Invalid source or destination path";
 
@@ -55,7 +55,7 @@ public final class ObsNdiRuntimeInstaller {
 
         try {
             byte[] magic = new byte[4];
-            try (InputStream raw = openSourceStream(sourceUriOrPath)) {
+            try (InputStream raw = openSourceStream(ctx, sourceUriOrPath)) {
                 if (raw == null)
                     return "ERR:Cannot open selected file";
                 BufferedInputStream bis = new BufferedInputStream(raw, 65536);
@@ -175,9 +175,8 @@ public final class ObsNdiRuntimeInstaller {
         return ok;
     }
 
-    private static InputStream openSourceStream(String sourceUriOrPath) throws IOException {
+    private static InputStream openSourceStream(Context ctx, String sourceUriOrPath) throws IOException {
         if (sourceUriOrPath.startsWith("content://") || sourceUriOrPath.startsWith("file://")) {
-            final Context ctx = ObsNdiHost.appContext();
             if (ctx == null)
                 throw new IOException("Android Context not initialized");
             final Uri resolved = sourceUriOrPath.startsWith("content://")

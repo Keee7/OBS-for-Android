@@ -70,10 +70,6 @@ public final class ObsNdiHost {
         return dir != null ? dir : "";
     }
 
-    static synchronized Context appContext() {
-        return appContext;
-    }
-
     public static synchronized boolean acquireDiscovery() {
         refCount++;
         if (refCount > 1)

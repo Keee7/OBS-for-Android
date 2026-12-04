@@ -35,122 +35,7 @@
 #include <cstring>
 #include <dlfcn.h>
 
-static const char kNdiHostClass[] = "com/obsproject/studio/ObsNdiHost";
 static const char kNdiInstallerClass[] = "com/obsproject/studio/ObsNdiRuntimeInstaller";
-
-static void ndiCopyField(char *dst, size_t dstLen, const QString &src)
-{
-	if (!dst || dstLen == 0)
-		return;
-	const QByteArray utf8 = src.toUtf8();
-	const size_t cap = dstLen - 1;
-	const size_t n = (size_t)utf8.size() < cap ? (size_t)utf8.size() : cap;
-	memcpy(dst, utf8.constData(), n);
-	dst[n] = '\0';
-}
-
-static bool jbNdiAcquireDiscovery(void *param)
-{
-	(void)param;
-	return QJniObject::callStaticMethod<jboolean>(kNdiHostClass, "acquireDiscovery", "()Z") != JNI_FALSE;
-}
-
-static void jbNdiReleaseDiscovery(void *param)
-{
-	(void)param;
-	QJniObject::callStaticMethod<void>(kNdiHostClass, "releaseDiscovery", "()V");
-}
-
-static int jbNdiGetPeers(void *param, struct obs_android_ndi_peer *out, int max)
-{
-	(void)param;
-	const QJniObject snap =
-		QJniObject::callStaticObjectMethod(kNdiHostClass, "snapshotPeers", "()Ljava/lang/String;");
-	if (!snap.isValid())
-		return -1;
-	const QString joined = snap.toString();
-	if (joined.isEmpty())
-		return 0;
-
-	const QStringList entries = joined.split(QLatin1Char(';'), Qt::SkipEmptyParts);
-	int n = 0;
-	for (const QString &e : entries) {
-		if (n >= max)
-			break;
-		const QStringList f = e.split(QLatin1Char('|'));
-		if (f.size() < 2)
-			continue;
-		ndiCopyField(out[n].name, sizeof(out[n].name), f.at(0));
-		ndiCopyField(out[n].address, sizeof(out[n].address), f.at(1));
-		n++;
-	}
-	return n;
-}
-
-static bool jbNdiGetNativeLibDir(void *param, char *out, size_t size)
-{
-	(void)param;
-	if (!out || size == 0)
-		return false;
-	const QJniObject dir =
-		QJniObject::callStaticObjectMethod(kNdiHostClass, "nativeLibDir", "()Ljava/lang/String;");
-	if (!dir.isValid())
-		return false;
-	const QString s = dir.toString();
-	if (s.isEmpty())
-		return false;
-	ndiCopyField(out, size, s);
-	return out[0] != '\0';
-}
-
-static const struct obs_android_ndi_host kNdiHost = {
-	nullptr,
-	jbNdiAcquireDiscovery,
-	jbNdiReleaseDiscovery,
-	jbNdiGetPeers,
-	jbNdiGetNativeLibDir,
-};
-
-bool obsAndroidNdiRegisterBus(QString *detail)
-{
-	static bool s_registered = false;
-	if (s_registered) {
-		if (detail)
-			*detail = QStringLiteral("NDI 发现桥已注册");
-		return true;
-	}
-	s_registered = true;
-
-	const QJniObject ctx = obsAndroidAppContext();
-	if (!ctx.isValid()) {
-		const QString line = QStringLiteral("NDI 宿主桥初始化失败：无法获取 Android Context");
-		if (detail)
-			*detail = line;
-		blog(LOG_WARNING, "OBSAndroidNdi[Android]: %s", line.toUtf8().constData());
-		return false;
-	}
-
-	const jboolean ok = QJniObject::callStaticMethod<jboolean>(kNdiHostClass, "install",
-								   "(Landroid/content/Context;)Z", ctx.object<jobject>());
-	if (!ok) {
-		const QString line = QStringLiteral("NDI 宿主桥初始化失败：ObsNdiHost.install() 返回 false");
-		if (detail)
-			*detail = line;
-		blog(LOG_WARNING, "OBSAndroidNdi[Android]: %s", line.toUtf8().constData());
-		return false;
-	}
-
-	obs_android_set_ndi_host(&kNdiHost);
-	char libdir[256] = {0};
-	obs_android_ndi_native_lib_dir(libdir, sizeof(libdir));
-	const QString line = QStringLiteral("NDI 发现桥已注册，ready=%1，nativeLibDir=%2")
-				     .arg(obs_android_ndi_ready() ? 1 : 0)
-				     .arg(QString::fromUtf8(libdir));
-	if (detail)
-		*detail = line;
-	blog(LOG_INFO, "OBSAndroidNdi: %s", line.toUtf8().constData());
-	return true;
-}
 
 static obs_output_t *g_ndiMainOutput = nullptr;
 static bool g_ndiMainEnabled = false;
@@ -340,9 +225,15 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 			}
 			return;
 		}
-		char natDir[256] = {0};
-		if (obs_android_ndi_native_lib_dir(natDir, sizeof(natDir))) {
-			const QString bundledSo = QString::fromUtf8(natDir) + QStringLiteral("/libndi.so");
+		const QJniObject ctx = obsAndroidAppContext();
+		const QJniObject info = ctx.isValid()
+			? ctx.callObjectMethod("getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;")
+			: QJniObject{};
+		const QString nativeDir = info.isValid()
+			? info.getObjectField<jstring>("nativeLibraryDir").toString()
+			: QString{};
+		if (!nativeDir.isEmpty()) {
+			const QString bundledSo = nativeDir + QStringLiteral("/libndi.so");
 			const QString ver = probeNdiRuntimeVersion(bundledSo);
 			if (!ver.isEmpty()) {
 				rtStatus->setText(QStringLiteral("状态：已就绪（本地验证内置 · %1 · 已启用 MediaCodec NDI|HX 硬件解码）").arg(ver));
@@ -372,8 +263,8 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 		const QJniObject dstObj = QJniObject::fromString(userDir);
 		const QJniObject resObj = QJniObject::callStaticObjectMethod(
 			kNdiInstallerClass, "importRuntimeToStaging",
-			"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-			srcObj.object<jstring>(), dstObj.object<jstring>());
+			"(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+			obsAndroidAppContext().object<jobject>(), srcObj.object<jstring>(), dstObj.object<jstring>());
 		const QString res = resObj.isValid() ? resObj.toString() : QStringLiteral("ERR:JNI call failed");
 		if (!res.startsWith(QLatin1String("OK:"))) {
 			QMessageBox::warning(&dlg, QStringLiteral("导入失败"),

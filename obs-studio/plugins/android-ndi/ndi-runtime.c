@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include "ndi-jni.h"
 #include "ndi-runtime.h"
 
 #include <pthread.h>
@@ -67,7 +68,7 @@ static void ensure_hx_symlink(const char *dir, const char *link_name, const char
 static void prepare_mediacodec_hx_bridge(void)
 {
 	char nat_dir[256] = {0};
-	if (!obs_android_ndi_native_lib_dir(nat_dir, sizeof(nat_dir)) || !nat_dir[0])
+	if (!ndi_jni_native_lib_dir(nat_dir, sizeof(nat_dir)) || !nat_dir[0])
 		return;
 
 	char avutil_so[384], avcodec_so[384];
@@ -246,7 +247,7 @@ const struct ndi_api *ndi_runtime_acquire(void)
 
 #if defined(__ANDROID__)
 	char nat_dir[256] = {0};
-	if (obs_android_ndi_native_lib_dir(nat_dir, sizeof(nat_dir))) {
+	if (ndi_jni_native_lib_dir(nat_dir, sizeof(nat_dir))) {
 		snprintf(buf, sizeof(buf), "%s/libndi.so", nat_dir);
 		if (try_open_candidate(buf)) {
 			g_ndi_refs = 1;
