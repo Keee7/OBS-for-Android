@@ -6,6 +6,8 @@
  * 因此只需单活跃接收端即可，无需多源扇出表或独立 C 轮询线程。
  */
 
+#include "screen-jni.h"
+
 #include "screen-audio.h"
 
 #include <pthread.h>
@@ -137,13 +139,13 @@ bool screen_audio_acquire(obs_source_t *source)
 	bool started = audio_active;
 	if (!audio_active) {
 		uint32_t rate = 0, ch = 0;
-		if (!obs_android_screen_start_audio(screen_audio_on_pcm, NULL, &rate, &ch)) {
+		if (!screen_jni_start_audio(screen_audio_on_pcm, NULL, &rate, &ch)) {
 			blog(LOG_WARNING,
 			     "android-screen: 系统音频内录启动失败（详见宿主接口日志），本次采集将不包含系统声音");
 		} else if (ch != 1 && ch != 2) {
 			blog(LOG_WARNING, "android-screen: 系统内录返回 %u 声道，当前仅支持单声道或立体声，已跳过内录",
 			     (unsigned)ch);
-			obs_android_screen_stop_audio();
+			screen_jni_stop_audio();
 		} else {
 			pthread_mutex_lock(&audio_mx);
 			audio_rate = rate;
@@ -189,7 +191,7 @@ void screen_audio_release(obs_source_t *source)
 	pthread_mutex_unlock(&audio_mx);
 
 	if (was_active) {
-		obs_android_screen_stop_audio();
+		screen_jni_stop_audio();
 		blog(LOG_INFO,
 		     "android-screen: 系统音频内录已停止（共推送 %llu 次 / %llu 帧，约 %.2f 秒，历史峰值=%d/32767）",
 		     (unsigned long long)pushes, (unsigned long long)total,

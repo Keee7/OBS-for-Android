@@ -8,6 +8,8 @@
 //      只检查"面建好却迟迟见不到第一帧"（FIRST_FRAME_NS）。
 //   3) 系统音频内录通过 screen-audio.c 由 Java AudioRecord 线程直推 PCM，不再起 C 轮询线程。
 
+#include "screen-jni.h"
+
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 
@@ -275,7 +277,7 @@ static void close_capture(struct screen_source *c, const char *why)
 	/* 图形锁仅覆盖 GPU 句柄与 state 重置，绝不涵盖音频停止或 AImageReader 回调等待。 */
 	obs_enter_graphics();
 	if (c->gpu_host) {
-		obs_android_screen_gpu_destroy(c->gpu_host);
+		screen_jni_gpu_destroy(c->gpu_host);
 		c->gpu_host = NULL;
 	}
 	c->gpu_image = NULL;
@@ -294,12 +296,12 @@ static void close_capture(struct screen_source *c, const char *why)
 	}
 
 	if (c->display_started) {
-		obs_android_screen_stop_display();
+		screen_jni_stop_display();
 		c->display_started = false;
 	}
 
 	if (c->show_touches_applied) {
-		obs_android_screen_set_show_touches(false);
+		screen_jni_set_show_touches(false);
 		c->show_touches_applied = false;
 	}
 
@@ -318,7 +320,7 @@ static void close_capture(struct screen_source *c, const char *why)
 static bool capture_geometry(struct screen_source *c, struct screen_geometry *g, uint32_t *dpi, int *fill_mode_out)
 {
 	uint32_t src_w = 0, src_h = 0;
-	if (!obs_android_screen_display_size(&src_w, &src_h, dpi))
+	if (!screen_jni_display_size(&src_w, &src_h, dpi))
 		return false;
 	const int res_mode = (int)os_atomic_load_long(&c->res_mode);
 	const uint32_t cw = (uint32_t)os_atomic_load_long(&c->custom_width);
@@ -352,14 +354,14 @@ static bool open_capture(struct screen_source *c)
 	}
 
 	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
-	obs_android_screen_set_frame_rate(fps);
+	screen_jni_set_frame_rate(fps);
 	c->applied_fps = fps;
 	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
 	if (want_touches) {
-		obs_android_screen_set_show_touches(true);
+		screen_jni_set_show_touches(true);
 		c->show_touches_applied = true;
 	} else if (c->show_touches_applied) {
-		obs_android_screen_set_show_touches(false);
+		screen_jni_set_show_touches(false);
 		c->show_touches_applied = false;
 	}
 	const uint64_t crop = pack_crop(g.crop_x, g.crop_y, g.crop_w, g.crop_h);
@@ -413,9 +415,9 @@ static bool open_capture(struct screen_source *c)
 	c->width = g.out_w;
 	c->height = g.out_h;
 
-	if (!obs_android_screen_start_display(c->img.window)) {
+	if (!screen_jni_start_display(c->img.window)) {
 		char reason[768];
-		obs_android_screen_capture_error(reason, sizeof(reason));
+		screen_jni_capture_error(reason, sizeof(reason));
 		char width[16], height[16];
 		snprintf(width, sizeof(width), "%u", g.cap_w);
 		snprintf(height, sizeof(height), "%u", g.cap_h);
@@ -468,12 +470,11 @@ static void try_start(struct screen_source *c)
 		os_atomic_set_long(&c->img.shutting_down, 0);
 	}
 
-	if (!obs_android_screen_ready()) {
-		set_error_key(c, "Err.BusNotReady", NULL, 0);
-		return;
-	}
-
-	if (!obs_android_screen_has_consent()) {
+	if (!screen_jni_has_consent()) {
+		if (!obs_android_screen_ready()) {
+			set_error_key(c, "Err.BusNotReady", NULL, 0);
+			return;
+		}
 		/* Each activation asks once. After a cancellation or revocation,
 		 * the properties button can open the consent dialog again. */
 		if (!c->consent_asked) {
@@ -496,7 +497,7 @@ static void try_start(struct screen_source *c)
 
 static void check_live(struct screen_source *c)
 {
-	if (!obs_android_screen_has_consent()) {
+	if (!screen_jni_has_consent()) {
 		close_capture(c, "令牌已不在（用户停止共享，或系统收回）");
 		c->consent_asked = true;
 		return;
@@ -505,7 +506,7 @@ static void check_live(struct screen_source *c)
 	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
 	if (fps != c->applied_fps) {
 		c->applied_fps = fps;
-		obs_android_screen_set_frame_rate(fps);
+		screen_jni_set_frame_rate(fps);
 		obs_enter_graphics();
 		c->gpu_next_frame_ns = 0;
 		obs_leave_graphics();
@@ -516,7 +517,7 @@ static void check_live(struct screen_source *c)
 	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
 	if (want_touches != c->show_touches_applied) {
 		c->show_touches_applied = want_touches;
-		obs_android_screen_set_show_touches(want_touches);
+		screen_jni_set_show_touches(want_touches);
 	}
 
 	struct screen_geometry g = {0};
@@ -636,7 +637,7 @@ static void screen_destroy(void *data)
 
 	if (os_atomic_dec_long(&live_sources) == 0) {
 		blog(LOG_INFO, "android-screen: 最后一个屏幕采集源已销毁，正在释放投影授权");
-		obs_android_screen_release_consent();
+		screen_jni_release_consent();
 	}
 
 	if (!android_image_source_destroy(&c->img)) {
@@ -725,7 +726,7 @@ static void screen_video_tick(void *data, float seconds)
 		set_error_key(c, "Err.GpuRetry", args, 1);
 		close_capture(c, "GPU 采集失败，等待重试");
 		c->next_try_ns = now + (uint64_t)delay * 1000000000ULL;
-		if (!obs_android_screen_has_consent())
+		if (!screen_jni_has_consent())
 			c->consent_asked = true;
 		pthread_mutex_unlock(&c->lifecycle_mx);
 		return;
@@ -794,7 +795,7 @@ static void screen_render(void *data, gs_effect_t *effect)
 		const uint32_t cap_h = c->cap_height;
 		c->gpu_external = gs_android_external_texture_create(cap_w, cap_h);
 		if (c->gpu_external)
-			c->gpu_host = obs_android_screen_gpu_create(
+			c->gpu_host = screen_jni_gpu_create(
 				gs_android_external_texture_get_id(c->gpu_external), cap_w, cap_h, c->gpu_dpi);
 		if (!c->gpu_host) {
 			os_atomic_set_long(&c->gpu_runtime_failed, 1);
@@ -817,7 +818,7 @@ static void screen_render(void *data, gs_effect_t *effect)
 		int result = 0;
 		if (allow_update) {
 			float matrix[16];
-			result = obs_android_screen_gpu_update(c->gpu_host, matrix);
+			result = screen_jni_gpu_update(c->gpu_host, matrix);
 			if (result > 0) {
 				c->gpu_image = gs_android_external_texture_render(c->gpu_external, matrix);
 				if (c->gpu_image) {
@@ -956,7 +957,7 @@ static bool on_show_touches_modified(obs_properties_t *props, obs_property_t *pr
 {
 	UNUSED_PARAMETER(property);
 	const bool want = obs_data_get_bool(settings, "show_touches");
-	const bool can_control = obs_android_screen_can_control_touches();
+	const bool can_control = screen_jni_can_control_touches();
 	obs_property_set_visible(obs_properties_get(props, "show_touches_info"), want);
 	obs_property_set_visible(obs_properties_get(props, "open_dev_settings"), want && !can_control);
 	return true;
@@ -1028,7 +1029,7 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_t *fps = obs_properties_add_list(props, "fps_mode", obs_module_text("FpsMode"),
 						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	{
-		const double display_hz = (double)obs_android_screen_get_refresh_rate();
+		const double display_hz = (double)screen_jni_get_refresh_rate();
 		struct obs_video_info ovi;
 		const double canvas_fps =
 			(obs_get_video_info(&ovi) && ovi.fps_den > 0) ? ((double)ovi.fps_num / (double)ovi.fps_den) : 0.0;
@@ -1070,8 +1071,8 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_set_long_description(touches, obs_module_text("ShowTouches.Description"));
 	obs_property_set_modified_callback(touches, on_show_touches_modified);
 
-	const bool can_control_touches = obs_android_screen_can_control_touches();
-	const int touch_state = obs_android_screen_get_show_touches();
+	const bool can_control_touches = screen_jni_can_control_touches();
+	const int touch_state = screen_jni_get_show_touches();
 	const char *touch_state_label = obs_module_text(
 		touch_state > 0 ? "ShowTouches.StateOn" : (touch_state == 0 ? "ShowTouches.StateOff" : "ShowTouches.StateUnknown"));
 	struct dstr touch_info = {0};
@@ -1192,4 +1193,9 @@ bool obs_module_load(void)
 	blog(LOG_INFO, "android-screen: 已注册源类型 'android_screen_capture'（flags=0x%x，宿主接口就绪=%d）",
 	     (unsigned)flags, (int)obs_android_screen_ready());
 	return true;
+}
+
+void obs_module_unload(void)
+{
+	screen_jni_shutdown();
 }
