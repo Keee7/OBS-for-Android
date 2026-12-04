@@ -290,13 +290,6 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 
 	connect(controls, &OBSBasicControls::SettingsButtonClicked, this, &OBSBasic::on_action_Settings_triggered);
 
-#ifdef __ANDROID__
-	connect(controls, &OBSBasicControls::FlipCameraButtonClicked, this, &OBSBasic::FlipAndroidCamera);
-	/* 按钮起始是隐藏的（构造函数里不知道场景长什么样）；这里先刷一次，后面每次换场景/换选中源
-	 * 都由 UpdateContextBar 顶上那一句接手。 */
-	UpdateAndroidFlipCameraButton();
-#endif
-
 	/* Set up transitions combobox connections */
 	connect(this, &OBSBasic::TransitionAdded, this, [this](const QString &name, const QString &uuid) {
 		QSignalBlocker sb(ui->transitions);

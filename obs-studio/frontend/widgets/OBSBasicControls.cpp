@@ -121,23 +121,6 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	blog(LOG_INFO, "OBSBasicControls: 菜单入口初始化完成（菜单栏 %d 项 -> 子菜单 %d 项）",
 	     int(barActions.size()), int(androidMenu->actions().size()));
 
-	/* P-17-e 一键前后置。不塞进 ☰：手机上这是最高频的单一动作（自拍↔拍桌面来回翻），走菜单要两下。
-	 * 这里也不缓存"现在是前还是后" —— 那份真相唯一存在的地方是源的 settings.facing（插件在
-	 * open_capture_locked 里按真正打开的镜头回写），前端点了就翻转它。两边各存一份迟早各说各话。
-	 * 起始隐藏：当前场景里有没有这颗源，得由 OBSBasic 查过场景才知道（UpdateContextBar 里刷）。 */
-	auto *flipButton = new QPushButton(this);
-	flipButton->setObjectName("androidFlipCameraButton");
-	flipButton->setText(QTStr("Basic.Main.FlipCamera"));
-	flipButton->setVisible(false);
-	androidFlipCameraButton = flipButton;
-	/* 必须真的挂进 buttonsVLayout：下面校形那段是先 harvest 再按偏好重排，没在竖列里出现过的控件
-	 * 会被 order.removeAll() 判 false 而**不进任何行** —— 那样它只是 controls 的一个散养子 widget，
-	 * 一显形就盖在 (0,0) 上。 */
-	ui->buttonsVLayout->insertWidget(1, flipButton);
-	connect(
-		flipButton, &QPushButton::clicked, this, [this]() { emit this->FlipCameraButtonClicked(); },
-		Qt::DirectConnection);
-
 	/* 3-4 16:10 校形。下排三个 dock 的高度是被"控制按钮"这一竖列顶住的 —— 1600x1000 实测下排
 	 * 325 px（☰/直播/录制/工作室/设置 五行 + 标题栏），而同一排里混音器空着却占 710 px 宽。
 	 * 预览面因此只有 1136x491 = 2.31:1，16:9 的画面在里面左右各黑 150 px。
@@ -166,7 +149,6 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 		 * 要真减行，得让**静息可见**的按钮自己凑成一对：直播+录制 一行、工作室模式 一行 → 3 行。
 		 * 录音中/回放中冒出来的按钮落在后面的行里，一行里只有一个可见就铺满，不影响静息布局。 */
 		const QList<QWidget *> preference = {menuButton,
-						     flipButton,
 						     ui->settingsButton,
 						     ui->streamButton,
 						     ui->recordButton,
