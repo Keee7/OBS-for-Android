@@ -1,48 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// P-17 内置摄像头采集源（Camera2 NDK）。当前进度：a 权限总线、b 枚举相机、c 取帧进预览
-// （AImageReader + capture session → obs_source_output_video）、d 分辨率/FPS 属性（照设备
-// 自己那两张表挑档）、e 主界面一键前后置、f 生命周期与释放（退后台交还 + 失联重开，见
-// camera2_video_tick）六条腿都在。欠的是真机那侧的判据：色彩对不对、NV12 半平面支、
-// 会话参数支、以及"被别的应用抢走相机"这条真实路径（模拟器上撞不出来）。
-//
-// 五条从 NDK 30 的头注释里量出来的事实（不是推定，写下来免得下次再翻一遍头）：
-//   1) 两个 tag 的类型不一样：ACAMERA_LENS_FACING 是 **byte**（头里那行原话
-//      "byte (acamera_metadata_enum_android_lens_facing_t)"，NdkCameraMetadataTags.h:3244），
-//      ACAMERA_SENSOR_ORIENTATION 是 **int32**（同文件 :5477）。所以读的时候要分两个口：
-//      拿 u8 去读 int32 在小端下对"小于 256 的转角"碰巧数值相同 —— 那种能蒙对的代码不留。
-//   2) ACameraManager_getCameraIdList 的头注释明说：返回的清单**可能是 Java 侧
-//      CameraManager#getCameraIdList 的子集**，"as the NDK API does not support some legacy
-//      camera hardware"。⇒ 这里数出来的台数比系统相机 App 能选的少是**设计如此**，
-//      不是采集失败，报文案时别说成"没有相机"。
-//   3) ACameraManager_openCamera 的 @return 文档里有 ACAMERA_ERROR_PERMISSION_DENIED 这一档
-//      ⇒ 没授予 CAMERA 时 open 会明确报权限，不必靠猜。
-//   4) 两个 close 的**同步性不一样**：ACameraDevice_close 原话 "Close the connection and free
-//      this ACameraDevice synchronously … block until all capture requests … is complete"
-//      （NdkCameraDevice.h:196-210），而 ACameraCaptureSession_close 是**异步**的 ——
-//      "once all captures have completed and the session has been torn down, onClosed callback
-//      will be called and the session will be removed from memory"（NdkCameraCaptureSession.h:440-443），
-//      且 onClosed 之后"all access to this ACameraCaptureSession object will cause a crash"（:80）。
-//      ⇒ 拆除顺序必须是 session.close() → device.close()（它把在途采集等干净）→ 再别碰 session；
-//        并且 session 的回调**不能带 source 指针**（见下面 kSessionCallbacks 那段注释）。
-//   5) d 腿量出来的一条：会话参数不是塞 ACameraMetadata，而是塞一个 ACaptureRequest ——
-//      ACameraDevice_createCaptureSessionWithSessionParameters 的第 3 个实参原文是
-//      `const ACaptureRequest* sessionParameters`（NdkCameraDevice.h:791-796）。所以那对帧率
-//      只能走 ACameraDevice_createCaptureRequest + ACaptureRequest_setEntry_i32
-//      （NdkCaptureRequest.h:218）；照记忆递一个 metadata 对象进去是编不过的。
-//
-// 为什么权限要绕一条 libobs 总线、而不是插件自己问：插件 .so 只链 libobs、没有 JavaVM，
-// 而 checkSelfPermission 只长在 Java 的 Context 上。总线定义见 libobs/obs-android.h 的
-// 相机权限段，由前端 OBSAndroidPermissions.cpp 注册。
+// P-17 内置摄像头采集源（直接 JNI ↔ Java ObsCameraHost + AImageReader GPU/CPU 零拷贝管线）。
+// 枚举、统一可执行模式表、常规/受限高速会话及实时变焦由插件经 camera2-jni 直接调用 Java 侧
+// ObsCameraHost，libobs 仅保留权限与前后台状态总线。
 
-#include <camera/NdkCameraManager.h>
-#include <camera/NdkCameraDevice.h>
-#include <camera/NdkCameraCaptureSession.h>
-#include <camera/NdkCaptureRequest.h>
-#include <camera/NdkCameraMetadata.h>
-#include <camera/NdkCameraMetadataTags.h>
-
-/* c 腿取帧用：AImageReader（自带一条专用回调线程）与 AImage（平面指针/行距/裁剪矩形）。
-   NdkImageReader.h 会带进 ANativeWindow 的声明，不需要单独 include android/native_window.h。 */
+/* AImageReader（自带专用回调线程）与 AImage（平面指针/行距/裁剪矩形/AHardwareBuffer）。 */
 #include <media/NdkImageReader.h>
 #include <media/NdkImage.h>
 #include <media/NdkMediaError.h>
@@ -55,8 +16,6 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 用 pthread_mutex_t 就要自己 include：util/threading.h 只在 _WIN32 分支里拉 pthread.h
- * （移植层包在 threading-windows.h 内），POSIX 那一支不拉。 */
 #include <pthread.h>
 
 /* 回调上下文与 AImageReader 生命周期封装（与屏幕源共用）。 */
@@ -68,108 +27,55 @@
 #include <graphics/math-defs.h>
 #include <util/dstr.h>
 #include <util/platform.h>
-#include <util/threading.h> /* os_atomic_*（拆除协议那两个计数靠它）+ pthread_mutex_init_value */
+#include <util/threading.h>
 
 #include <obs-android.h>
+#include "camera2-jni.h"
 
-#define CAMERA_ID_LEN 64
+#define CAMERA_ID_LEN CAMERA2_ID_LEN
 #define MAX_CAMERAS 16
 
-/* AImageReader 的缓冲数。头里两处把这变成一个硬前提：maxImages 至少 2，
- * acquireLatestImage 才谈得上"丢掉旧的只留最新"（NdkImageReader.h:264-268），
- * 而 acquire 数一旦等于 maxImages 又不 AImage_delete，之后一律 AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED。
- * 4 = 2（latest 的余量）+ 2（在途），不是猜的魔法数，d 腿要加第二路输出时再评估。 */
+/* CameraCharacteristics.LENS_FACING_* 标准枚举值。 */
+#define CAM_FACING_FRONT 0
+#define CAM_FACING_BACK 1
+#define CAM_FACING_EXTERNAL 2
+
+/* AImageReader 的缓冲数（>= 2 才能丢弃旧帧只留最新）。 */
 #define MAX_IMAGES 4
 
-/* “自动”那一档向设备要的尺寸上限。超过它的尺寸多数机型也出得来，但那是要在 CPU 侧整帧拷贝
- * + 着色器转换的像素量，4K 一路预览在手机上会把视频线程拖住。d 腿之后这只是**自动档**的边界：
- * 属性里显式挑了一档（那一档必然是设备自己表里的）就照挑的走，不再拿它夹。 */
+/* 自动档默认尺寸上限（显式选档不受限制）。 */
 #define CAP_MAX_WIDTH  1920
 #define CAP_MAX_HEIGHT 1080
 
-/* f 腿那两个时间。
- * FRAME_STALL：一次会话连续这么久没吐出新帧就认定"这条路已经死了"。正常出帧是 33 ms 一帧，
- *   2 秒 = 60 帧的余量，误判不了。而它不是"多加的一道保险"，是**唯一的恢复出口**：
- *   onDisconnected/onError 那两条回调跑在相机框架的线程上、不许碰源（见回调上面那段注释），
- *   所以"设备被收走了"这件事只能由视频线程从这个计数上量出来 —— 失联后的恢复延迟就等于这一个数。
- * RETRY_BACKOFF：重开失败（最常见是别的应用正占着 = ACAMERA_ERROR_CAMERA_IN_USE）之后下一次
- *   尝试的间隔，1 s 起翻倍、封顶 5 s。不给退避的话 tick 会以帧率反复 openCamera：相机是独占设备，
- *   反复请求无法抢占其他应用，还会频繁记录失败。 */
 #define FRAME_STALL_NS (2000ULL * 1000000ULL)
 #define GPU_HIDDEN_DRAIN_NS (500ULL * 1000000ULL)
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 5000ULL
 
-/* 一张表能记多少条。真机量到的量级：YUV_420_888 的输出尺寸十档上下、AE 帧率区间三五条，
- * 所以这两个数是宽裕的。超出的条目**丢掉并 WARNING**，不越界写 —— 设备给一张 200 档的表
- * 也只会让属性页变长，不值得为它动态分配。 */
-#define MAX_SIZES 32
-#define MAX_FPS_RANGES 16
-#define MAX_HS_CONFIGS 32
-
-struct camera2_hs_cfg {
-	int32_t w, h;
-	int32_t fps_lo, fps_hi;
-};
-
-/* 一台相机的能力快照：一次 ACameraManager_getCameraCharacteristics 读全，读完就 free 掉
- * 那份 metadata。建源/开采集/刷属性页三条路都要读，所以只读一次、别一个 tag 一次 get。 */
-struct camera2_caps {
-	int32_t w[MAX_SIZES];  // 受支持的 YUV_420_888 **输出**尺寸，按面积从大到小
-	int32_t h[MAX_SIZES];
-	int num_sizes;
-
-	int32_t fps_lo[MAX_FPS_RANGES];  // ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES 拆成的对
-	int32_t fps_hi[MAX_FPS_RANGES];
-	int num_fps;
-
-	struct camera2_hs_cfg hs[MAX_HS_CONFIGS]; // 高速录像配置（60/120/240 fps，走 Java 高速会话桥接）
-	int num_hs;
-
-	bool fps_is_session_key;  // AE_TARGET_FPS_RANGE 在不在 REQUEST_AVAILABLE_SESSION_KEYS 里
-};
-
 struct camera2_info {
-	char id[CAMERA_ID_LEN];   // 洗过的：进日志、进属性文本、进 settings，见 scrub_id()
-	char raw[CAMERA_ID_LEN];  // 原样：只拿去 ACameraManager_openCamera / getCameraCharacteristics
-	int facing;               // ACAMERA_LENS_FACING_*，取不到 -1
-	int orientation;          // ACAMERA_SENSOR_ORIENTATION，取不到 -1
-	int focal_35mm;           // 35mm 等效焦距（mm），0 = 未知
-	bool logical_multi;       // 是否具备 LOGICAL_MULTI_CAMERA 能力
-	float zoom_min;           // CONTROL_ZOOM_RATIO_RANGE[0]，未知时 1.0f
-	float zoom_max;           // CONTROL_ZOOM_RATIO_RANGE[1]，未知时 1.0f
+	char id[CAMERA_ID_LEN];
+	char raw[CAMERA_ID_LEN];
+	int facing;
+	int orientation;
+	int focal_35mm;
+	bool logical_multi;
+	float zoom_min;
+	float zoom_max;
 };
 
-/* 采集链：全部成员只在 activate 到 deactivate 之间存活（open_capture 建、close_capture 拆）。
- * 谁 owns 谁按头注释写死在下面，别"顺手"多释放一次：
- *   window 归 reader 所有（AImageReader_getWindow 的注释明令不许 ANativeWindow_release）
- *   output/container/target/request 各归本结构，逐个用自己的 free 函数收
- *   device 由 ACameraDevice_close 释放；session 由 ACameraCaptureSession_close 释放（异步）*/
 struct camera2_stream {
 	struct android_image_source img;
-	/* GPU 零拷贝直通路径的 AImageReader（无回调线程，由渲染线程按需 acquireLatestImageAsync）。
-	 * 生命周期由 c->mtx 串行创建/销毁，并由 c->gpu_mx 与 video_render / video_tick 同步。 */
 	AImageReader *gpu_reader;
 	ANativeWindow *gpu_window;
 	bool gpu_mode;
-	int64_t high_speed_id;
+	bool high_speed_mode;
+	int64_t session_id;
 	int32_t gpu_format;
 
-	ACameraDevice *device;
-	ACameraCaptureSession *session;
-	ACaptureSessionOutput *output;
-	ACaptureSessionOutputContainer *container;
-	ACameraOutputTarget *target;
-	ACaptureRequest *request;
-	/* 只给 createCaptureSessionWithSessionParameters 用的那个请求（帧率对当会话参数传进去）。
-	 * 头里没写这个 const ACaptureRequest* 的所有权、也没说会话建好后还读不读它，所以按最坏情形
-	 * 处理：建会话期间一直留着，等 session/device 都拆干净了再 free（见 close_capture_locked 尾部）。
-	 * 没配帧率偏好时它是 NULL。 */
-	ACaptureRequest *session_params;
-
-	int32_t width, height; // 问设备要的尺寸（设备可能圆整，实际以每帧 AImage 为准）
-	int32_t fps_lo, fps_hi; // 这次实际下发给 AE 的帧率对，0/0 = 没下发（用设备默认）
+	int32_t width, height;
+	int32_t fps_lo, fps_hi;
 	int32_t auto_canvas_fps;
+	uint32_t mode_path_mask;
 	char camera_id[CAMERA_ID_LEN];
 	float zoom_min, zoom_max;
 	float zoom_applied;
@@ -177,12 +83,11 @@ struct camera2_stream {
 
 struct camera2_source {
 	obs_source_t *source;
-	ACameraManager *manager;
 
-	char camera_id[CAMERA_ID_LEN];  // "" = 交给 facing_pref 挑第一台
-	int facing_pref;                // -1 不挑 / 0 前 / 1 后
-	volatile long color_space_pref; // enum video_colorspace
-	volatile long color_range_pref; // enum video_range_type
+	char camera_id[CAMERA_ID_LEN];
+	int facing_pref;
+	volatile long color_space_pref;
+	volatile long color_range_pref;
 	volatile long gpu_passthrough_pref;
 	volatile long high_speed_disabled;
 	float zoom_ratio_pref;
@@ -190,17 +95,9 @@ struct camera2_source {
 	uint8_t *chroma;
 	size_t chroma_capacity;
 
-	/* d 腿的四件偏好（0 = 自动）。它们只是**意图**：真正下发前一定拿设备自己那张表验一遍，
-	 * 表外的一律退回自动档并 WARNING —— 从别的机型拷过来的场景 JSON、或者换了一台相机，
-	 * 都会让这里存着一个本机没有的档位，而那不该是"开不起来"。 */
 	int32_t cap_w_pref, cap_h_pref;
 	int32_t fps_lo_pref, fps_hi_pref;
 
-	/* 画面旋转（度，0/90/180/270，默认 0）。设备侧只报 ACAMERA_SENSOR_ORIENTATION
-	 * （"传感器装歪了多少度"），真正该转多少还要叠加**当前显示旋转**与**前置镜像**，
-	 * 而这个插件至今没有一条腿去读 Display.getRotation —— 所以自动算出来的角度在本机
-	 * 未必对，瞎猜会把本来正的画面转歪。这里给用户一个显式旋钮：默认 0 = 与本插件
-	 * 历史行为完全一致（不转），要转的人在属性页里对着预览调到正为止。 */
 	int rotation;
 	volatile long rotation_atomic;
 
@@ -229,23 +126,15 @@ struct camera2_source {
 	uint64_t frames_out;
 	uint64_t frames_dropped;
 
-	/* f 腿的失联看门狗。除 frame_seq 外**只有视频线程读写**（tick / activate / deactivate /
-	 * update 全在 obs-video.c:82 那根线程上，与 struct 顶上 mtx 那段注释量出来的是同一根），
-	 * 所以那几个数既不原子也不上锁。
-	 *   frame_seq     —— 唯一跨线程的那个：相机回调线程在 push_frame 里 +1，视频线程在 tick 里读，
-	 *                    所以走 os_atomic_*。不复用 frames_out 是因为它是普通 uint64_t、
-	 *                    只够写属性页那句文案（读到旧值无妨），而这个数要拿来做"拆了重开"的决定。
-	 *   last_seq / last_alive_ns —— 上一次看到 seq 变化（或刚开好一次会话）的时间，看门狗的基准。
-	 *   next_retry_ns / retry_ms —— 开不起来时的退避到期时间与当前间隔；都为 0 = 没背着。
-	 *   stall_count           —— 连着判了几次失联，只用来给日志限量。 */
 	volatile long frame_seq;
 	long last_seq;
 	uint64_t last_alive_ns;
 	uint64_t next_retry_ns;
 	uint64_t retry_ms;
 	uint32_t stall_count;
+	bool session_configured;
+	bool session_received_frame;
 
-	/* 属性页要把"为什么没画面"讲成人话。只写一次一条：多个失败点串起来反而看不出主因。 */
 	char last_error[512];
 };
 
@@ -262,37 +151,15 @@ static void format_locale_args(char *out, size_t out_sz, const char *key, const 
 static const char *facing_name(int facing)
 {
 	switch (facing) {
-	case ACAMERA_LENS_FACING_FRONT:
+	case CAM_FACING_FRONT:
 		return obs_module_text("Facing.Front");
-	case ACAMERA_LENS_FACING_BACK:
+	case CAM_FACING_BACK:
 		return obs_module_text("Facing.Back");
-	case ACAMERA_LENS_FACING_EXTERNAL:
+	case CAM_FACING_EXTERNAL:
 		return obs_module_text("Facing.External");
 	default:
 		return obs_module_text("Facing.Unknown");
 	}
-}
-
-/* 取不到就返回 -1，不猜默认值 —— 属性页里"朝向未知"是有效信息，猜成"后置"会把一台读不到
- * 特性的相机伪装成正常相机。两个口按头注释的类型分开，理由见文件头第 1 条。 */
-static int get_byte_tag(const ACameraMetadata *md, uint32_t tag)
-{
-	ACameraMetadata_const_entry entry;
-	if (ACameraMetadata_getConstEntry(md, tag, &entry) != ACAMERA_OK)
-		return -1;
-	if (entry.count < 1 || !entry.data.u8)
-		return -1;
-	return (int) entry.data.u8[0];
-}
-
-static int get_int32_tag(const ACameraMetadata *md, uint32_t tag)
-{
-	ACameraMetadata_const_entry entry;
-	if (ACameraMetadata_getConstEntry(md, tag, &entry) != ACAMERA_OK)
-		return -1;
-	if (entry.count < 1 || !entry.data.i32)
-		return -1;
-	return (int) entry.data.i32[0];
 }
 
 /* 相机 id 来自 Framework，是不受控输入：进日志/属性文本前先挡掉控制字符，
@@ -327,97 +194,33 @@ static float clamp_zoom_ratio(float zoom, float zmin, float zmax)
 	return zoom;
 }
 
-static void read_camera_optical_info(ACameraMetadata *md, struct camera2_info *c)
+/* 通过 direct JNI 调用 ObsCameraHost 枚举设备并读取静态光学特性。返回台数，<0 表示枚举失败。 */
+static int enum_cameras(struct camera2_info *out, int max)
 {
-	c->focal_35mm = 0;
-	c->logical_multi = false;
-	c->zoom_min = 1.0f;
-	c->zoom_max = 1.0f;
-	if (!md)
-		return;
-
-	ACameraMetadata_const_entry ef, es;
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &ef) == ACAMERA_OK &&
-	    ef.type == ACAMERA_TYPE_FLOAT && ef.data.f && ef.count >= 1 && ef.data.f[0] > 0.0f &&
-	    ACameraMetadata_getConstEntry(md, ACAMERA_SENSOR_INFO_PHYSICAL_SIZE, &es) == ACAMERA_OK &&
-	    es.type == ACAMERA_TYPE_FLOAT && es.data.f && es.count >= 2 && es.data.f[0] > 0.0f && es.data.f[1] > 0.0f) {
-		const double diag = hypot((double)es.data.f[0], (double)es.data.f[1]);
-		if (diag > 0.1)
-			c->focal_35mm = (int)lround((double)ef.data.f[0] * 43.2666 / diag);
-	}
-
-	ACameraMetadata_const_entry ec;
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, &ec) == ACAMERA_OK &&
-	    ec.type == ACAMERA_TYPE_BYTE && ec.data.u8) {
-		for (uint32_t i = 0; i < ec.count; i++) {
-			if (ec.data.u8[i] == ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
-				c->logical_multi = true;
-				break;
-			}
-		}
-	}
-
-	ACameraMetadata_const_entry ez;
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_CONTROL_ZOOM_RATIO_RANGE, &ez) == ACAMERA_OK &&
-	    ez.type == ACAMERA_TYPE_FLOAT && ez.data.f && ez.count >= 2 && ez.data.f[0] > 0.0f &&
-	    ez.data.f[1] >= ez.data.f[0]) {
-		c->zoom_min = ez.data.f[0];
-		c->zoom_max = ez.data.f[1];
-	}
-}
-
-/* 枚举 + 逐台读静态特性。返回台数，<0 = 清单都没拿到。 */
-static int enum_cameras(ACameraManager *manager, struct camera2_info *out, int max)
-{
-	if (!manager || !out || max <= 0)
+	if (!out || max <= 0)
 		return -1;
-
-	ACameraIdList *ids = NULL;
-	const camera_status_t st = ACameraManager_getCameraIdList(manager, &ids);
-	if (st != ACAMERA_OK || !ids) {
-		blog(LOG_WARNING, "android-camera: 获取相机列表失败（camera_status=%d）", (int) st);
+	const int cap = max < MAX_CAMERAS ? max : MAX_CAMERAS;
+	struct camera2_device_info raw[MAX_CAMERAS];
+	const int n = camera2_jni_list_cameras(raw, cap);
+	if (n < 0) {
+		blog(LOG_WARNING, "android-camera: 获取相机列表失败（ObsCameraHost JNI 不可用）");
 		return -1;
 	}
-
-	int n = 0;
-	for (int i = 0; i < ids->numCameras && n < max; i++) {
-		const char *raw_id = ids->cameraIds[i];
-		char safe_id[CAMERA_ID_LEN];
-		scrub_id(safe_id, sizeof(safe_id), raw_id ? raw_id : "");
-
-		ACameraMetadata *md = NULL;
-		if (ACameraManager_getCameraCharacteristics(manager, raw_id, &md) != ACAMERA_OK || !md) {
-			blog(LOG_WARNING, "android-camera: 无法读取相机 '%s' 的静态特性，仍保留在列表中（朝向=未知）",
-			     safe_id);
-		}
-
-		struct camera2_info *c = &out[n];
-		memcpy(c->id, safe_id, sizeof(c->id));
-		if (raw_id) {
-			memcpy(c->raw, raw_id, sizeof(c->raw));
-			c->raw[sizeof(c->raw) - 1] = 0;
-			if (strlen(raw_id) >= sizeof(c->raw))
-				blog(LOG_WARNING,
-				     "android-camera: 相机 ID 长度超过上限 %d，已被截断，无法打开该设备",
-				     CAMERA_ID_LEN);
-		} else {
-			c->raw[0] = 0;
-		}
-		c->facing = md ? get_byte_tag(md, ACAMERA_LENS_FACING) : -1;
-		c->orientation = md ? get_int32_tag(md, ACAMERA_SENSOR_ORIENTATION) : -1;
-		read_camera_optical_info(md, c);
-
+	for (int i = 0; i < n; i++) {
+		struct camera2_info *c = &out[i];
+		scrub_id(c->id, sizeof(c->id), raw[i].id);
+		snprintf(c->raw, sizeof(c->raw), "%s", raw[i].id);
+		c->facing = raw[i].facing;
+		c->orientation = raw[i].orientation;
+		c->focal_35mm = raw[i].focal_35mm;
+		c->logical_multi = raw[i].logical_multi;
+		c->zoom_min = raw[i].zoom_min;
+		c->zoom_max = raw[i].zoom_max;
 		blog(LOG_INFO,
 		     "android-camera: 相机[%d] id='%s'，%s（LENS_FACING=%d），等效=%dmm，多摄=%d，变焦=%.2fx-%.2fx，传感器方向=%d°",
-		     n, c->id, facing_name(c->facing), c->facing, c->focal_35mm, c->logical_multi ? 1 : 0, c->zoom_min,
-		     c->zoom_max, c->orientation);
-
-		if (md)
-			ACameraMetadata_free(md);
-		n++;
+		     i, c->id, facing_name(c->facing), c->facing, c->focal_35mm, c->logical_multi ? 1 : 0,
+		     c->zoom_min, c->zoom_max, c->orientation);
 	}
-
-	ACameraManager_deleteCameraIdList(ids);
 	return n;
 }
 
@@ -440,355 +243,65 @@ static void set_error_key(struct camera2_source *c, const char *key, const char 
 	format_locale_args(c->last_error, sizeof(c->last_error), key, args, nargs);
 }
 
-static const char *camera_status_text(camera_status_t st)
+static uint32_t compute_allowed_path_mask(bool gpu_allowed, bool allow_high_speed)
 {
-	switch ((int) st) {
-	case ACAMERA_OK:
-		return obs_module_text("Status.Ok");
-	case ACAMERA_ERROR_INVALID_PARAMETER:
-		return obs_module_text("Status.InvalidParam");
-	case ACAMERA_ERROR_CAMERA_DISCONNECTED:
-		return obs_module_text("Status.Disconnected");
-	case ACAMERA_ERROR_METADATA_NOT_FOUND:
-		return obs_module_text("Status.MetadataNotFound");
-	case ACAMERA_ERROR_SESSION_CLOSED:
-		return obs_module_text("Status.SessionClosed");
-	case ACAMERA_ERROR_INVALID_OPERATION:
-		return obs_module_text("Status.InvalidOp");
-	case ACAMERA_ERROR_STREAM_CONFIGURE_FAIL:
-		return obs_module_text("Status.StreamConfig");
-	case ACAMERA_ERROR_CAMERA_IN_USE:
-		return obs_module_text("Status.InUse");
-	case ACAMERA_ERROR_MAX_CAMERA_IN_USE:
-		return obs_module_text("Status.MaxCameras");
-	case ACAMERA_ERROR_CAMERA_DISABLED:
-		return obs_module_text("Status.Disabled");
-	case ACAMERA_ERROR_PERMISSION_DENIED:
-		return obs_module_text("Status.PermissionDenied");
-	case ACAMERA_ERROR_UNSUPPORTED_OPERATION:
-		return obs_module_text("Status.UnsupportedOp");
-	case ACAMERA_ERROR_NOT_ENOUGH_MEMORY:
-		return obs_module_text("Status.NotEnoughMemory");
-	case ACAMERA_ERROR_CAMERA_DEVICE:
-		return obs_module_text("Status.CameraError");
-	case ACAMERA_ERROR_CAMERA_SERVICE:
-		return obs_module_text("Status.ServiceError");
-	case ACAMERA_ERROR_UNKNOWN:
-	default:
-		return obs_module_text("Status.UnknownError");
+	uint32_t mask = CAM_PATH_CPU_YUV;
+	if (gpu_allowed) {
+		mask |= CAM_PATH_GPU_PRIVATE | CAM_PATH_GPU_YUV;
+		if (allow_high_speed)
+			mask |= CAM_PATH_HIGH_SPEED;
 	}
+	return mask;
 }
 
-/* 一次读全一台相机的能力（尺寸表 + AE 帧率表 + 帧率算不算会话参数）。三条头注释级别的
- * 事实决定了这段的形状：
- *   ① 尺寸表的元组顺序是 (format, width, height, isInput)：声明行
- *      NdkCameraMetadataTags.h:4380 就写着 int32[n*4]，注释原话 "The configurations are
- *      listed as (format, width, height, input?) tuples"。隔壁
- *      ACAMERA_SCALER_AVAILABLE_RECOMMENDED_STREAM_CONFIGURATIONS 是 int32[n*5] 且顺序
- *      **不一样**（示例伪代码是 width,height,format,isInput,usecase，:4554-4558）
- *      —— 照那边的偏移读这张表，会得到一组张冠李戴的尺寸。
- *   ② AImageReader 的尺寸要是不在这张表里，设备会自己圆整到 1080p 以下
- *      （NdkCameraDevice.h:500-502）。所以"写死 1280x720"在部分机型上根本出不来 720p，
- *      症状还是"选了大的却出个小的"这种比报错难查的。⇒ 这张表既是候选清单也是**校验表**：
- *      d 腿的属性只从表里列档，开采集前再拿表验一遍，表外的一律退回自动。
- *   ③ 帧率表是 int32[2*n]（NdkCameraMetadataTags.h:1403）。头里承诺 LIMITED 以上、非 NIR
- *      滤色阵列的机型一定给 (min,max) 和 (max,max) 两条，且 min<=15、max=最大 YUV 档的
- *      帧率上限（同文件 :1389-1401）—— 那是**设备**的义务，我们照样只照读到的列，
- *      不硬编 30/60。 */
-static void caps_add_size(struct camera2_caps *caps, int32_t w, int32_t h)
+static uint32_t pick_preferred_path(uint32_t avail_mask)
 {
-	for (int i = 0; i < caps->num_sizes; i++)
-		if (caps->w[i] == w && caps->h[i] == h)
-			return; // 同一档会被多个 format 重复列出来，去重后属性页才不是一长串重复
-	if (caps->num_sizes >= MAX_SIZES)
-		return;
-	caps->w[caps->num_sizes] = w;
-	caps->h[caps->num_sizes] = h;
-	caps->num_sizes++;
+	if (avail_mask & CAM_PATH_GPU_PRIVATE)
+		return CAM_PATH_GPU_PRIVATE;
+	if (avail_mask & CAM_PATH_GPU_YUV)
+		return CAM_PATH_GPU_YUV;
+	if (avail_mask & CAM_PATH_HIGH_SPEED)
+		return CAM_PATH_HIGH_SPEED;
+	if (avail_mask & CAM_PATH_CPU_YUV)
+		return CAM_PATH_CPU_YUV;
+	return 0;
 }
 
-static void caps_add_fps(struct camera2_caps *caps, int32_t lo, int32_t hi)
+static bool read_camera_modes(const struct camera2_info *cam, struct camera2_mode_table *tbl)
 {
-	if (lo <= 0 || hi <= 0 || lo > hi)
-		return; // 怪值不进清单：宁可少一档，也不给一档"挑上就必然配不出会话"的
-	for (int i = 0; i < caps->num_fps; i++)
-		if (caps->fps_lo[i] == lo && caps->fps_hi[i] == hi)
-			return;
-	if (caps->num_fps >= MAX_FPS_RANGES)
-		return;
-	caps->fps_lo[caps->num_fps] = lo;
-	caps->fps_hi[caps->num_fps] = hi;
-	caps->num_fps++;
-}
-
-static void caps_add_hs(struct camera2_caps *caps, int32_t w, int32_t h, int32_t lo, int32_t hi)
-{
-	if (w <= 0 || h <= 0 || lo <= 0 || hi < 60 || lo > hi)
-		return;
-	for (int i = 0; i < caps->num_hs; i++)
-		if (caps->hs[i].w == w && caps->hs[i].h == h && caps->hs[i].fps_lo == lo && caps->hs[i].fps_hi == hi)
-			return;
-	if (caps->num_hs >= MAX_HS_CONFIGS)
-		return;
-	caps->hs[caps->num_hs].w = w;
-	caps->hs[caps->num_hs].h = h;
-	caps->hs[caps->num_hs].fps_lo = lo;
-	caps->hs[caps->num_hs].fps_hi = hi;
-	caps->num_hs++;
-}
-
-static bool read_camera_caps(ACameraManager *manager, const struct camera2_info *cam, struct camera2_caps *caps)
-{
-	memset(caps, 0, sizeof(*caps));
-	if (!manager || !cam || !cam->raw[0])
+	memset(tbl, 0, sizeof(*tbl));
+	if (!cam || !cam->raw[0])
 		return false;
 
-	ACameraMetadata *md = NULL;
-	if (ACameraManager_getCameraCharacteristics(manager, cam->raw, &md) != ACAMERA_OK || !md) {
-		blog(LOG_WARNING, "android-camera: 无法读取相机 '%s' 的静态特性，无法获取分辨率和帧率列表", cam->id);
+	if (!camera2_jni_get_modes(cam->raw, tbl)) {
+		blog(LOG_WARNING, "android-camera: 无法读取相机 '%s' 的统一模式表", cam->id);
 		return false;
 	}
 
-	ACameraMetadata_const_entry e;
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &e) == ACAMERA_OK) {
-		if (e.type == ACAMERA_TYPE_INT32 && e.data.i32 && e.count >= 4 && (e.count % 4) == 0) {
-			int overflowed = 0;
-			for (uint32_t i = 0; i + 3 < e.count; i += 4) {
-				if (e.data.i32[i + 0] != AIMAGE_FORMAT_YUV_420_888)
-					continue;
-				if (e.data.i32[i + 3] != ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT)
-					continue;
-				const int32_t w = e.data.i32[i + 1];
-				const int32_t h = e.data.i32[i + 2];
-				if (w <= 0 || h <= 0)
-					continue; // 头里说 (0,0) 是合法占位项："All non-(0,0) sizes will have non-zero..."
-				if (caps->num_sizes >= MAX_SIZES)
-					overflowed++;
-				else
-					caps_add_size(caps, w, h);
+	int num_sizes = 0, num_priv = 0, num_yuv = 0, num_hs = 0;
+	int32_t max_w = 0, max_h = 0;
+	for (int i = 0; i < tbl->num_modes; i++) {
+		const struct camera2_mode *m = &tbl->modes[i];
+		if (i == 0 || m->w != tbl->modes[i - 1].w || m->h != tbl->modes[i - 1].h) {
+			num_sizes++;
+			if ((int64_t)m->w * m->h > (int64_t)max_w * max_h) {
+				max_w = m->w;
+				max_h = m->h;
 			}
-			if (overflowed)
-				blog(LOG_WARNING, "android-camera: 相机 '%s' 有 %d 种分辨率超出上限 MAX_SIZES=%d，已截断",
-				     cam->id, overflowed, MAX_SIZES);
-		} else {
-			blog(LOG_WARNING, "android-camera: 相机 '%s' 的流配置元数据格式异常（type=%d，count=%u）",
-			     cam->id, (int) e.type, (unsigned) e.count);
 		}
-	} else {
-		blog(LOG_WARNING, "android-camera: 相机 '%s' 缺少 SCALER_AVAILABLE_STREAM_CONFIGURATIONS", cam->id);
-	}
-
-	/* 面积从大到小排：自动档要的就是"最大的那一档"，属性页把高像素放前面也符合直觉。
-	 * 表最多 32 条，插入排序足够，不为此引一个 qsort 的比较函数。 */
-	for (int i = 1; i < caps->num_sizes; i++) {
-		const int32_t w = caps->w[i], h = caps->h[i];
-		const int64_t area = (int64_t) w * (int64_t) h;
-		int j = i - 1;
-		while (j >= 0 && (int64_t) caps->w[j] * (int64_t) caps->h[j] < area) {
-			caps->w[j + 1] = caps->w[j];
-			caps->h[j + 1] = caps->h[j];
-			j--;
-		}
-		caps->w[j + 1] = w;
-		caps->h[j + 1] = h;
-	}
-
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, &e) == ACAMERA_OK) {
-		if (e.type == ACAMERA_TYPE_INT32 && e.data.i32 && e.count >= 2 && (e.count % 2) == 0) {
-			for (uint32_t i = 0; i + 1 < e.count; i += 2)
-				caps_add_fps(caps, e.data.i32[i], e.data.i32[i + 1]);
-		} else {
-			blog(LOG_WARNING, "android-camera: 相机 '%s' 的 AE 帧率表格式异常（type=%d，count=%u）", cam->id,
-			     (int) e.type, (unsigned) e.count);
-		}
-	}
-
-	/* 区间按 (hi, lo) 从小到大排：属性页里这就是一列"从慢到快"，而不是各机型自己给的那个乱序。 */
-	for (int i = 1; i < caps->num_fps; i++) {
-		const int32_t lo = caps->fps_lo[i], hi = caps->fps_hi[i];
-		int j = i - 1;
-		while (j >= 0 && (caps->fps_hi[j] > hi || (caps->fps_hi[j] == hi && caps->fps_lo[j] > lo))) {
-			caps->fps_hi[j + 1] = caps->fps_hi[j];
-			caps->fps_lo[j + 1] = caps->fps_lo[j];
-			j--;
-		}
-		caps->fps_hi[j + 1] = hi;
-		caps->fps_lo[j + 1] = lo;
-	}
-
-	/* 帧率能不能当**会话参数**下发，只看设备自己给的这张清单（int32[n]，:4079）：
-	 * 清单里没有还硬塞，createCaptureSessionWithSessionParameters 就是白失败一次。 */
-	if (ACameraMetadata_getConstEntry(md, ACAMERA_REQUEST_AVAILABLE_SESSION_KEYS, &e) == ACAMERA_OK &&
-	    e.type == ACAMERA_TYPE_INT32 && e.data.i32) {
-		for (uint32_t i = 0; i < e.count; i++)
-			if (e.data.i32[i] == (int32_t) ACAMERA_CONTROL_AE_TARGET_FPS_RANGE)
-				caps->fps_is_session_key = true;
-	}
-
-	ACameraMetadata_free(md);
-
-	/* 高速录像配置表经 Java Camera2 StreamConfigurationMap 查询（NDK 未暴露高速会话 tag）。 */
-	if (obs_android_camera_high_speed_ready()) {
-		int32_t quads[MAX_HS_CONFIGS * 4];
-		const int n_hs = obs_android_camera_get_high_speed_configs(cam->raw, quads, MAX_HS_CONFIGS);
-		for (int i = 0; i < n_hs; i++)
-			caps_add_hs(caps, quads[i * 4 + 0], quads[i * 4 + 1], quads[i * 4 + 2], quads[i * 4 + 3]);
-		for (int i = 1; i < caps->num_hs; i++) {
-			const struct camera2_hs_cfg cur = caps->hs[i];
-			int j = i - 1;
-			while (j >= 0 && (caps->hs[j].fps_hi > cur.fps_hi ||
-					  (caps->hs[j].fps_hi == cur.fps_hi && caps->hs[j].fps_lo > cur.fps_lo))) {
-				caps->hs[j + 1] = caps->hs[j];
-				j--;
-			}
-			caps->hs[j + 1] = cur;
-		}
+		if (m->path_mask & CAM_PATH_GPU_PRIVATE)
+			num_priv++;
+		if (m->path_mask & (CAM_PATH_GPU_YUV | CAM_PATH_CPU_YUV))
+			num_yuv++;
+		if (m->path_mask & CAM_PATH_HIGH_SPEED)
+			num_hs++;
 	}
 
 	blog(LOG_INFO,
-	     "android-camera: 相机 '%s' 支持 %d 种 YUV_420_888 分辨率（最大 %dx%d）、%d 组 AE 帧率范围、%d 组高速档位，"
-	     "AE_TARGET_FPS_RANGE %s会话参数",
-	     cam->id, caps->num_sizes, caps->num_sizes ? (int) caps->w[0] : 0, caps->num_sizes ? (int) caps->h[0] : 0,
-	     caps->num_fps, caps->num_hs, caps->fps_is_session_key ? "支持" : "不支持");
-	return true;
-}
-
-/* 自动档的尺寸：<= CAP_MAX_* 里面积最大的一档；一档都没有就退回表里最大的那条并 WARNING。
- * 表已按面积排好，所以第一个满足上限的就是答案。 */
-static bool caps_pick_auto_size(const struct camera2_caps *caps, int32_t *out_w, int32_t *out_h)
-{
-	for (int i = 0; i < caps->num_sizes; i++) {
-		if (caps->w[i] <= CAP_MAX_WIDTH && caps->h[i] <= CAP_MAX_HEIGHT) {
-			*out_w = caps->w[i];
-			*out_h = caps->h[i];
-			return true;
-		}
-	}
-	if (caps->num_sizes > 0) {
-		*out_w = caps->w[0];
-		*out_h = caps->h[0];
-		return true;
-	}
-	return false;
-}
-
-static int32_t fps_abs_diff(int32_t a, int32_t b)
-{
-	return a >= b ? (a - b) : (b - a);
-}
-
-/* 自动档的帧率：优先选择上限最接近目标画布帧率（target_fps）的一档。
- * 比较顺序：
- *   1. |fps_hi - target_fps| 越小越好；
- *   2. 距离相同时优先 fps_hi >= target_fps（宁可略高于画布帧率也不欠帧）；
- *   3. fps_hi 相同时优先 fps_lo 更高（例如 (30,30) 优于 (10,30)，固定帧率优于宽 AE 区间）。 */
-static bool caps_pick_auto_fps(const struct camera2_caps *caps, int32_t target_fps, int32_t *out_lo, int32_t *out_hi)
-{
-	if (target_fps <= 0)
-		target_fps = 30;
-	int best = -1;
-	int32_t best_diff = 0;
-	for (int i = 0; i < caps->num_fps; i++) {
-		const int32_t hi = caps->fps_hi[i];
-		const int32_t lo = caps->fps_lo[i];
-		const int32_t diff = fps_abs_diff(hi, target_fps);
-		bool better = false;
-		if (best < 0) {
-			better = true;
-		} else if (diff != best_diff) {
-			better = diff < best_diff;
-		} else {
-			const bool cur_ge = hi >= target_fps;
-			const bool best_ge = caps->fps_hi[best] >= target_fps;
-			if (cur_ge != best_ge)
-				better = cur_ge;
-			else if (hi != caps->fps_hi[best])
-				better = hi < caps->fps_hi[best];
-			else
-				better = lo > caps->fps_lo[best];
-		}
-		if (better) {
-			best = i;
-			best_diff = diff;
-		}
-	}
-	if (best < 0)
-		return false;
-	*out_lo = caps->fps_lo[best];
-	*out_hi = caps->fps_hi[best];
-	return true;
-}
-
-static int32_t caps_max_normal_fps(const struct camera2_caps *caps)
-{
-	int32_t max_hi = 0;
-	for (int i = 0; i < caps->num_fps; i++) {
-		if (caps->fps_hi[i] > max_hi)
-			max_hi = caps->fps_hi[i];
-	}
-	return max_hi;
-}
-
-static bool caps_has_size(const struct camera2_caps *caps, int32_t w, int32_t h)
-{
-	for (int i = 0; i < caps->num_sizes; i++)
-		if (caps->w[i] == w && caps->h[i] == h)
-			return true;
-	return false;
-}
-
-static bool caps_has_fps(const struct camera2_caps *caps, int32_t lo, int32_t hi)
-{
-	for (int i = 0; i < caps->num_fps; i++)
-		if (caps->fps_lo[i] == lo && caps->fps_hi[i] == hi)
-			return true;
-	return false;
-}
-
-static bool caps_has_high_speed(const struct camera2_caps *caps, int32_t w, int32_t h, int32_t lo, int32_t hi)
-{
-	for (int i = 0; i < caps->num_hs; i++)
-		if (caps->hs[i].w == w && caps->hs[i].h == h && caps->hs[i].fps_lo == lo && caps->hs[i].fps_hi == hi)
-			return true;
-	return false;
-}
-
-/* 自动高速档位（仅在普通模式最高帧率低于画布帧率时调用）：
- *   1. 优先能覆盖画布帧率（fps_hi >= target_fps）的档位，其中取最接近 target_fps（fps_hi 最小）的一档；
- *   2. 若高速档位也全都低于 target_fps，则在高于 min_fps（普通模式上限）的档位里取最接近 target_fps（fps_hi 最大）的一档；
- *   3. 同上限时优先 fps_lo 更高（固定帧率优于可变区间）。 */
-static bool caps_pick_auto_high_speed(const struct camera2_caps *caps, int32_t w, int32_t h, int32_t target_fps,
-				      int32_t min_fps, int32_t *out_lo, int32_t *out_hi)
-{
-	int best = -1;
-	for (int i = 0; i < caps->num_hs; i++) {
-		if (caps->hs[i].w != w || caps->hs[i].h != h)
-			continue;
-		const int32_t hi = caps->hs[i].fps_hi;
-		const int32_t lo = caps->hs[i].fps_lo;
-		if (hi <= min_fps)
-			continue;
-		bool better = false;
-		if (best < 0) {
-			better = true;
-		} else {
-			const int32_t best_hi = caps->hs[best].fps_hi;
-			const bool cur_ge = hi >= target_fps;
-			const bool best_ge = best_hi >= target_fps;
-			if (cur_ge != best_ge)
-				better = cur_ge;
-			else if (hi != best_hi)
-				better = cur_ge ? (hi < best_hi) : (hi > best_hi);
-			else
-				better = lo > caps->hs[best].fps_lo;
-		}
-		if (better)
-			best = i;
-	}
-	if (best < 0)
-		return false;
-	*out_lo = caps->hs[best].fps_lo;
-	*out_hi = caps->hs[best].fps_hi;
+	     "android-camera: 相机 '%s' 支持 %d 种分辨率（最大 %dx%d）、%d 条可执行模式"
+	     "（PRIVATE=%d，YUV=%d，高速=%d），AE_TARGET_FPS_RANGE %s会话参数",
+	     cam->id, num_sizes, (int)max_w, (int)max_h, tbl->num_modes, num_priv, num_yuv, num_hs,
+	     tbl->fps_is_session_key ? "支持" : "不支持");
 	return true;
 }
 
@@ -801,62 +314,155 @@ static int32_t obs_canvas_target_fps(void)
 	return fps > 0 ? (int32_t)fps : 30;
 }
 
-struct camera2_capture_plan {
+struct camera2_resolved_mode {
 	int32_t auto_w, auto_h;
 	int32_t width, height;
-	int32_t normal_lo, normal_hi;
-	int32_t high_lo, high_hi;
+	int32_t fps_lo, fps_hi;
+	uint32_t active_path;
+	uint32_t avail_mask;
+	uint32_t mode_mask;
 	bool size_fallback;
-	bool normal_fps_fallback;
+	bool fps_fallback;
 };
 
-static struct camera2_capture_plan resolve_capture_plan(const struct camera2_caps *caps, int32_t want_w,
-						       int32_t want_h, int32_t want_lo, int32_t want_hi,
-						       int32_t canvas_fps, bool allow_high_speed)
+static bool mode_beats(const struct camera2_mode *a, uint32_t avail_a, const struct camera2_mode *b, uint32_t avail_b,
+		       int32_t canvas_fps, bool compare_size)
 {
-	struct camera2_capture_plan plan = {0};
-	if (!caps_pick_auto_size(caps, &plan.auto_w, &plan.auto_h))
-		return plan;
+	const bool a_meets = a->fps_hi >= canvas_fps;
+	const bool b_meets = b->fps_hi >= canvas_fps;
+	if (a_meets != b_meets)
+		return a_meets;
 
-	const bool explicit_size = want_w > 0 && want_h > 0;
-	const bool use_requested_size = explicit_size && caps_has_size(caps, want_w, want_h);
-	plan.width = use_requested_size ? want_w : plan.auto_w;
-	plan.height = use_requested_size ? want_h : plan.auto_h;
-	plan.size_fallback = explicit_size && !use_requested_size;
+	if (compare_size) {
+		const bool a_cap = a->w <= CAP_MAX_WIDTH && a->h <= CAP_MAX_HEIGHT;
+		const bool b_cap = b->w <= CAP_MAX_WIDTH && b->h <= CAP_MAX_HEIGHT;
+		if (a_cap != b_cap)
+			return a_cap;
 
-	const bool explicit_fps = want_lo > 0 && want_hi > 0;
-	if (explicit_fps && caps_has_fps(caps, want_lo, want_hi)) {
-		plan.normal_lo = want_lo;
-		plan.normal_hi = want_hi;
-		return plan;
+		const int64_t area_a = (int64_t)a->w * (int64_t)a->h;
+		const int64_t area_b = (int64_t)b->w * (int64_t)b->h;
+		if (area_a != area_b)
+			return area_a > area_b;
+		if (a->w != b->w)
+			return a->w > b->w;
 	}
 
-	caps_pick_auto_fps(caps, canvas_fps, &plan.normal_lo, &plan.normal_hi);
-	plan.normal_fps_fallback = explicit_fps;
-	if (allow_high_speed) {
-		if (explicit_fps && caps_has_high_speed(caps, plan.width, plan.height, want_lo, want_hi)) {
-			plan.high_lo = want_lo;
-			plan.high_hi = want_hi;
-		} else if (!explicit_fps) {
-			const int32_t max_normal_hi = caps_max_normal_fps(caps);
-			if (canvas_fps > max_normal_hi)
-				caps_pick_auto_high_speed(caps, plan.width, plan.height, canvas_fps, max_normal_hi,
-							  &plan.high_lo, &plan.high_hi);
+	const bool a_reg = (avail_a & (CAM_PATH_GPU_PRIVATE | CAM_PATH_GPU_YUV | CAM_PATH_CPU_YUV)) != 0;
+	const bool b_reg = (avail_b & (CAM_PATH_GPU_PRIVATE | CAM_PATH_GPU_YUV | CAM_PATH_CPU_YUV)) != 0;
+	const bool a_fixed = a->fps_hi > 0 && a->fps_lo == a->fps_hi;
+	const bool b_fixed = b->fps_hi > 0 && b->fps_lo == b->fps_hi;
+
+	if (a_meets) {
+		/* 同满足画布帧率时：优先普通会话（功耗更低/特性更全） -> 最贴近画布帧率 -> 固定帧率 -> 更高下限 */
+		if (a_reg != b_reg)
+			return a_reg;
+		if (a->fps_hi != b->fps_hi)
+			return a->fps_hi < b->fps_hi;
+		if (a_fixed != b_fixed)
+			return a_fixed;
+		if (a->fps_lo != b->fps_lo)
+			return a->fps_lo > b->fps_lo;
+	} else {
+		/* 未达到画布帧率时：优先更高上限帧率 -> 固定帧率 -> 更高下限 -> 普通会话 */
+		if (a->fps_hi != b->fps_hi)
+			return a->fps_hi > b->fps_hi;
+		if (a_fixed != b_fixed)
+			return a_fixed;
+		if (a->fps_lo != b->fps_lo)
+			return a->fps_lo > b->fps_lo;
+		if (a_reg != b_reg)
+			return a_reg;
+	}
+
+	return pick_preferred_path(avail_a) < pick_preferred_path(avail_b);
+}
+
+static int pick_best_mode_index(const struct camera2_mode_table *tbl, uint32_t allowed_mask, int32_t canvas_fps,
+				int32_t filter_w, int32_t filter_h)
+{
+	int best = -1;
+	uint32_t best_avail = 0;
+	const bool compare_size = (filter_w <= 0 || filter_h <= 0);
+	for (int i = 0; i < tbl->num_modes; i++) {
+		const struct camera2_mode *m = &tbl->modes[i];
+		if (filter_w > 0 && filter_h > 0 && (m->w != filter_w || m->h != filter_h))
+			continue;
+		const uint32_t avail = m->path_mask & allowed_mask;
+		if (!avail)
+			continue;
+		if (best < 0 || mode_beats(m, avail, &tbl->modes[best], best_avail, canvas_fps, compare_size)) {
+			best = i;
+			best_avail = avail;
 		}
 	}
-	return plan;
+	return best;
+}
+
+static struct camera2_resolved_mode resolve_capture_mode(const struct camera2_mode_table *tbl, uint32_t allowed_mask,
+							 int32_t want_w, int32_t want_h, int32_t want_lo,
+							 int32_t want_hi, int32_t canvas_fps)
+{
+	struct camera2_resolved_mode out = {0};
+	const int auto_idx = pick_best_mode_index(tbl, allowed_mask, canvas_fps, 0, 0);
+	if (auto_idx < 0)
+		return out;
+
+	out.auto_w = tbl->modes[auto_idx].w;
+	out.auto_h = tbl->modes[auto_idx].h;
+
+	const bool explicit_size = want_w > 0 && want_h > 0;
+	bool has_req_size = false;
+	if (explicit_size) {
+		for (int i = 0; i < tbl->num_modes; i++) {
+			const struct camera2_mode *m = &tbl->modes[i];
+			if (m->w == want_w && m->h == want_h && (m->path_mask & allowed_mask) != 0) {
+				has_req_size = true;
+				break;
+			}
+		}
+	}
+	const int32_t eff_w = has_req_size ? want_w : out.auto_w;
+	const int32_t eff_h = has_req_size ? want_h : out.auto_h;
+	out.size_fallback = explicit_size && !has_req_size;
+
+	int chosen_idx = -1;
+	const bool explicit_fps = want_lo > 0 && want_hi > 0;
+	if (explicit_fps) {
+		for (int i = 0; i < tbl->num_modes; i++) {
+			const struct camera2_mode *m = &tbl->modes[i];
+			if (m->w == eff_w && m->h == eff_h && m->fps_lo == want_lo && m->fps_hi == want_hi &&
+			    (m->path_mask & allowed_mask) != 0) {
+				chosen_idx = i;
+				break;
+			}
+		}
+	}
+	if (chosen_idx < 0) {
+		out.fps_fallback = explicit_fps;
+		chosen_idx = pick_best_mode_index(tbl, allowed_mask, canvas_fps, eff_w, eff_h);
+	}
+	if (chosen_idx < 0)
+		chosen_idx = auto_idx;
+
+	const struct camera2_mode *chosen = &tbl->modes[chosen_idx];
+	out.width = chosen->w;
+	out.height = chosen->h;
+	out.fps_lo = chosen->fps_lo;
+	out.fps_hi = chosen->fps_hi;
+	out.avail_mask = chosen->path_mask & allowed_mask;
+	out.mode_mask = chosen->path_mask;
+	out.active_path = pick_preferred_path(out.avail_mask);
+	return out;
 }
 
 /* 定下这次要开哪台。设置里存的是**洗过的** id（属性下拉的值），所以要拿它去对清单里的 id，
  * 再用配上的那条 raw 去开设备 —— 不这么绕一刀的话，要么开着个不存在的 id，要么把
  * 不受控字符串直接递进 NDK。 */
-static bool choose_camera(ACameraManager *manager, const char *camera_id, int facing_pref, struct camera2_info *out,
+static bool choose_camera(const char *camera_id, int facing_pref, struct camera2_info *out,
 			  struct camera2_source *capture)
 {
-	if (!manager)
-		return false;
 	struct camera2_info cams[MAX_CAMERAS];
-	const int n = enum_cameras(manager, cams, MAX_CAMERAS);
+	const int n = enum_cameras(cams, MAX_CAMERAS);
 	if (n <= 0) {
 		if (capture)
 			set_error_key(capture, "Err.NoCameras", NULL, 0);
@@ -1167,53 +773,8 @@ static void camera2_on_acquire_error(void *owner, media_status_t st)
 		blog(LOG_WARNING, "android-camera: acquireLatestImage 失败 media_status=%d", (int) st);
 }
 
-/* 设备与会话的回调：c 腿一律**不碰 source 指针**，context 传 NULL，只留一条日志。
- * 原因不是洁癖 —— 这些回调跑在相机框架的线程上，而 deactivate/destroy 可能在同一瞬间
- * 走完 close 并 bfree(data)。把 c 带进回调就等于自己造一个 use-after-free。
- * f 腿落地的答案是"**回调仍然只报日志，恢复由视频线程那侧量出来**"（见 camera2_video_tick 里
- * 那段失联看门狗）：头里没有一个 unregister 接口，能依靠的只有"ACameraDevice_close 返回后不该再有
- * 回调"这一条，而那要是不成立就是崩在一个已复用的堆块上 —— 拿日志换稳定性是划算的。
- * 代价说清楚：撞上失联后最多 FRAME_STALL_NS（这里定的 2 秒）才恢复，不是即时。 */
-static void on_device_disconnected(void *context, ACameraDevice *device)
-{
-	UNUSED_PARAMETER(context);
-	UNUSED_PARAMETER(device);
-	blog(LOG_WARNING,
-	     "android-camera: 相机设备已断开（可能被其他应用占用或受系统策略限制），看门狗将在 %u ms 内尝试重连",
-	     (unsigned)(FRAME_STALL_NS / 1000000ULL));
-}
-
-/* error 的取值：NdkCameraDevice.h:119-125 只给了五个 @see，指向 Java 的
- * CameraDevice.StateCallback.ERROR_CAMERA_IN_USE / MAX_CAMERAS_IN_USE / CAMERA_DISABLED /
- * CAMERA_DEVICE / CAMERA_SERVICE（NDK 侧没有对应枚举，数值沿用 Java 那边：1/2/3/4/5）。
- * 所以这串数字是"照 Java 文档解释"，不是从这份 NDK 头里读出来的 —— 真机上第一次撞上时要以日志为准复核。 */
-static void on_device_error(void *context, ACameraDevice *device, int error)
-{
-	UNUSED_PARAMETER(context);
-	UNUSED_PARAMETER(device);
-	blog(LOG_WARNING,
-	     "android-camera: 相机设备发生错误 error=%d（1=被占用，2=超出并发上限，3=被系统禁用，4=设备错误，5=相机服务错误）",
-	     error);
-}
-
-static void on_session_closed(void *context, ACameraCaptureSession *session)
-{
-	UNUSED_PARAMETER(context);
-	UNUSED_PARAMETER(session);
-	blog(LOG_INFO, "android-camera: 采集会话已关闭");
-}
-
-static void on_session_ready(void *context, ACameraCaptureSession *session)
-{
-	UNUSED_PARAMETER(context);
-	UNUSED_PARAMETER(session);
-}
-
-static void on_session_active(void *context, ACameraCaptureSession *session)
-{
-	UNUSED_PARAMETER(context);
-	UNUSED_PARAMETER(session);
-}
+/* ObsCameraHost 通过 nativeOnSessionState 异步上报会话配置和失败，
+ * 采集恢复由视频线程上的 camera2_video_tick 统一驱动（包括失联超时看门狗）。 */
 
 /* ============================ GPU 零拷贝直通判定与渲染 ============================ */
 
@@ -1296,13 +857,22 @@ static bool should_use_gpu_passthrough(const struct camera2_source *c)
 				       os_atomic_load_long(&c->color_space_pref), os_atomic_load_long(&c->color_range_pref));
 }
 
+static bool stream_wants_gpu_passthrough(const struct camera2_source *c)
+{
+	if (!should_use_gpu_passthrough(c))
+		return false;
+	uint32_t gpu_mask = CAM_PATH_GPU_PRIVATE | CAM_PATH_GPU_YUV;
+	if (!os_atomic_load_long(&c->high_speed_disabled))
+		gpu_mask |= CAM_PATH_HIGH_SPEED;
+	return (c->s.mode_path_mask & gpu_mask) != 0;
+}
+
 /* 这次采集到底开没开。只问那几个句柄、不另立一个"我开着呢"的布尔位：多一个标志就是多一处
  * 会和 close_capture_locked 说不同话的地方（而 open_capture_locked 的失败分支自己走
  * close_capture_locked 收尾，"半开"这种状态留不到外面来）。 */
 static bool capture_is_open(const struct camera2_source *c)
 {
-	return c->s.img.reader || c->s.gpu_reader || c->s.high_speed_id > 0 || c->s.device || c->s.session ||
-	       c->s.request;
+	return c->s.img.reader || c->s.gpu_reader || c->s.session_id > 0;
 }
 
 /* 看门狗重新计时。开好一次会话就挂一次 —— 首帧本来就比后续慢（AE 起来、缓冲填满），
@@ -1311,40 +881,26 @@ static void arm_watchdog(struct camera2_source *c)
 {
 	c->last_seq = os_atomic_load_long(&c->frame_seq);
 	c->last_alive_ns = os_gettime_ns();
+	c->session_configured = false;
+	c->session_received_frame = false;
 }
 
 static void close_capture_locked(struct camera2_source *c, const char *why)
 {
 	struct camera2_stream *s = &c->s;
 
-	if (!s->img.reader && !s->gpu_reader && s->high_speed_id <= 0 && !s->device && !s->session && !s->request)
+	if (!s->img.reader && !s->gpu_reader && s->session_id <= 0)
 		return;
 
 	os_atomic_set_long(&c->gpu_active, 0);
 	os_atomic_set_long(&s->img.shutting_down, 1);
 
-	if (s->high_speed_id > 0) {
-		obs_android_camera_stop_high_speed(s->high_speed_id, why);
-		s->high_speed_id = 0;
+	if (s->session_id > 0) {
+		camera2_jni_stop_session(s->session_id, why);
+		s->session_id = 0;
+		s->high_speed_mode = false;
 	}
-
-	if (s->session) {
-		const camera_status_t st = ACameraCaptureSession_stopRepeating(s->session);
-		if (st != ACAMERA_OK)
-			blog(LOG_WARNING, "android-camera: stopRepeating 返回 %d（%s）", (int) st, camera_status_text(st));
-		/* 异步：这里返回后框架还在收尾，之后**不许再碰 session 指针**（onClosed 之后
-		 * 访问它会直接崩，NdkCameraCaptureSession.h:80）。 */
-		ACameraCaptureSession_close(s->session);
-		s->session = NULL;
-	}
-
-	if (s->device) {
-		const camera_status_t st = ACameraDevice_close(s->device);
-		if (st != ACAMERA_OK)
-			blog(LOG_WARNING, "android-camera: ACameraDevice_close 返回 %d（%s）", (int) st,
-			     camera_status_text(st));
-		s->device = NULL;
-	}
+	s->mode_path_mask = 0;
 
 	android_image_source_close(&s->img, "android-camera", 2000);
 
@@ -1365,35 +921,6 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 		c->gpu_external_stale = true;
 	pthread_mutex_unlock(&c->gpu_mx);
 
-	if (s->request) {
-		ACaptureRequest_free(s->request);
-		s->request = NULL;
-	}
-	if (s->session_params) {
-		/* 放在 session/device 之后：头里没说建好会话之后还读不读这个 const ACaptureRequest*，
-		 * 那就按"可能还在读"留到最后一步再 free。 */
-		ACaptureRequest_free(s->session_params);
-		s->session_params = NULL;
-	}
-	if (s->target) {
-		ACameraOutputTarget_free(s->target);
-		s->target = NULL;
-	}
-	if (s->output) {
-		ACaptureSessionOutput_free(s->output);
-		s->output = NULL;
-	}
-	if (s->container) {
-		ACaptureSessionOutputContainer_free(s->container);
-		s->container = NULL;
-	}
-
-	/* f 腿：走到这里是一次**有人要求的**关闭（deactivate / update / 面已离开 / destroy /
-	 * 打开失败回退），而退避是给"开不起来"准备的。不在这儿清干净的话，
-	 * 上一轮抢不过别的应用攒下的 5 秒会原样带到"回前台要重开"那一次上。 */
-	c->next_retry_ns = 0;
-	c->retry_ms = 0;
-
 	blog(LOG_INFO, "android-camera: 采集已停止（原因=%s，已输出 %llu 帧，丢弃 %llu 帧）", why,
 	     (unsigned long long) c->frames_out, (unsigned long long) c->frames_dropped);
 }
@@ -1403,11 +930,11 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	struct camera2_stream *s = &c->s;
 	struct camera2_info cam;
 
-	if (!c->manager) {
+	if (!camera2_jni_ready()) {
 		set_error_key(c, "Err.NoManager", NULL, 0);
 		return false;
 	}
-	if (!choose_camera(c->manager, c->camera_id, c->facing_pref, &cam, c))
+	if (!choose_camera(c->camera_id, c->facing_pref, &cam, c))
 		return false;
 	if (!cam.raw[0]) {
 		const char *args[] = {cam.id};
@@ -1428,130 +955,57 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		return false;
 	}
 
-	struct camera2_caps caps;
-	if (!read_camera_caps(c->manager, &cam, &caps)) {
+	struct camera2_mode_table tbl;
+	if (!read_camera_modes(&cam, &tbl)) {
 		const char *args[] = {cam.id};
 		set_error_key(c, "Err.NoCaps", args, 1);
 		return false;
 	}
 
 	c->last_canvas_fps = obs_canvas_target_fps();
-	const bool want_gpu = allow_gpu && should_use_gpu_passthrough(c);
-	const bool allow_high_speed = want_gpu && obs_android_camera_high_speed_ready() &&
-				      !os_atomic_load_long(&c->high_speed_disabled);
-	const struct camera2_capture_plan plan = resolve_capture_plan(&caps, c->cap_w_pref, c->cap_h_pref, c->fps_lo_pref,
-								     c->fps_hi_pref, c->last_canvas_fps, allow_high_speed);
+	const bool gpu_allowed = allow_gpu && should_use_gpu_passthrough(c);
+	const bool allow_high_speed = gpu_allowed && !os_atomic_load_long(&c->high_speed_disabled);
+	const uint32_t allowed_mask = compute_allowed_path_mask(gpu_allowed, allow_high_speed);
+	const struct camera2_resolved_mode plan = resolve_capture_mode(
+		&tbl, allowed_mask, c->cap_w_pref, c->cap_h_pref, c->fps_lo_pref, c->fps_hi_pref, c->last_canvas_fps);
 	const int32_t w = plan.width, h = plan.height;
-	if (w <= 0 || h <= 0) {
+	if (w <= 0 || h <= 0 || plan.active_path == 0) {
 		const char *args[] = {cam.id};
 		set_error_key(c, "Err.NoSizes", args, 1);
 		return false;
 	}
 	if (plan.size_fallback)
-		blog(LOG_WARNING, "android-camera: 相机 '%s' 不支持 %dx%d，已回退为 %dx%d", cam.id,
+		blog(LOG_WARNING, "android-camera: 相机 '%s' 在当前路径下不支持 %dx%d，已回退为 %dx%d", cam.id,
 		     (int)c->cap_w_pref, (int)c->cap_h_pref, (int)w, (int)h);
 
 	const float eff_zoom = clamp_zoom_ratio(c->zoom_ratio_pref, cam.zoom_min, cam.zoom_max);
 	const bool can_zoom = cam.zoom_max > cam.zoom_min + 0.01f;
 	const int32_t auto_canvas_fps = (c->fps_lo_pref == 0 && c->fps_hi_pref == 0) ? c->last_canvas_fps : 0;
 
-	const int32_t hs_lo = plan.high_lo, hs_hi = plan.high_hi;
-	if (hs_hi > 0) {
-		AImageReader *reader = NULL;
-		ANativeWindow *win = NULL;
-		const media_status_t hrst = AImageReader_newWithUsage(
-			w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES, &reader);
-		if (hrst == AMEDIA_OK && reader && AImageReader_getWindow(reader, &win) == AMEDIA_OK && win) {
-			pthread_mutex_lock(&c->gpu_mx);
-			s->gpu_reader = reader;
-			s->gpu_window = win;
-			s->gpu_mode = true;
-			s->gpu_format = AIMAGE_FORMAT_PRIVATE;
-			c->gpu_width = (uint32_t)w;
-			c->gpu_height = (uint32_t)h;
-			c->gpu_image = NULL;
-			c->gpu_last_render_ns = os_gettime_ns();
-			pthread_mutex_unlock(&c->gpu_mx);
-
-			const int64_t hs_id = obs_android_camera_start_high_speed(cam.raw, win, hs_lo, hs_hi);
-			if (hs_id > 0) {
-				s->high_speed_id = hs_id;
-				snprintf(s->camera_id, sizeof(s->camera_id), "%s", cam.raw);
-				s->auto_canvas_fps = auto_canvas_fps;
-				s->width = w;
-				s->height = h;
-				s->fps_lo = hs_lo;
-				s->fps_hi = hs_hi;
-				s->zoom_min = cam.zoom_min;
-				s->zoom_max = cam.zoom_max;
-				s->zoom_applied = eff_zoom;
-				if (can_zoom && fabsf(eff_zoom - 1.0f) > 0.001f)
-					obs_android_camera_set_high_speed_zoom(hs_id, eff_zoom);
-				c->frames_out = 0;
-				c->frames_dropped = 0;
-				os_atomic_set_long(&c->gpu_fallback_pending, 0);
-				os_atomic_set_long(&c->cpu_width, 0);
-				os_atomic_set_long(&c->cpu_height, 0);
-				obs_source_output_video(c->source, NULL);
-				os_atomic_set_long(&c->gpu_active, 1);
-				arm_watchdog(c);
-
-				obs_data_t *live = obs_source_get_settings(c->source);
-				if (live) {
-					if (obs_data_get_int(live, "facing") != (long long)cam.facing)
-						obs_data_set_int(live, "facing", cam.facing);
-					obs_data_release(live);
-				}
-
-				blog(LOG_INFO,
-				     "android-camera: 源 '%s' 开始采集 —— 路径=GPU直通(高速会话#%lld) 相机='%s' %s 转角=%d° "
-				     "尺寸=%dx%d 帧率=%d-%d（Java异步高速桥接） 格式=PRIVATE 缓冲 maxImages=%d 画面旋转=%d°",
-				     obs_source_get_name(c->source), (long long)hs_id, cam.id, facing_name(cam.facing),
-				     cam.orientation, (int)w, (int)h, (int)s->fps_lo, (int)s->fps_hi, MAX_IMAGES,
-				     c->rotation);
-
-				os_atomic_set_long(&c->rotation_atomic, c->rotation);
-				obs_source_set_async_rotation(c->source, c->rotation);
-				return true;
-			}
-			blog(LOG_WARNING,
-			     "android-camera: 高速会话（%dx%d @ %d-%d fps）启动失败，回退普通采集会话", (int)w,
-			     (int)h, (int)hs_lo, (int)hs_hi);
-			os_atomic_set_long(&c->high_speed_disabled, 1);
-			close_capture_locked(c, "高速会话失败回退");
-		} else {
-			if (reader)
-				AImageReader_delete(reader);
-			blog(LOG_WARNING,
-			     "android-camera: 高速会话 AImageReader(%dx%d) 创建失败（%d），回退普通采集会话", (int)w,
-			     (int)h, (int)hrst);
-		}
-	}
-
-	const int32_t flo = plan.normal_lo, fhi = plan.normal_hi;
+	const bool use_high_speed = plan.active_path == CAM_PATH_HIGH_SPEED;
+	const bool want_gpu_reader = plan.active_path != CAM_PATH_CPU_YUV;
+	const int32_t flo = plan.fps_lo, fhi = plan.fps_hi;
 	const bool have_fps = fhi > 0;
-	if (plan.normal_fps_fallback)
-		blog(LOG_WARNING, "android-camera: 相机 '%s' 无法使用 %d-%d fps，回退为普通会话自动帧率", cam.id,
-		     (int)c->fps_lo_pref, (int)c->fps_hi_pref);
+	if (plan.fps_fallback)
+		blog(LOG_WARNING, "android-camera: 相机 '%s' (%dx%d) 无法使用 %d-%d fps，回退为 %d-%d fps", cam.id,
+		     (int)w, (int)h, (int)c->fps_lo_pref, (int)c->fps_hi_pref, (int)flo, (int)fhi);
 	if (!have_fps)
-		blog(LOG_WARNING, "android-camera: 相机 '%s' 未提供 AE 帧率列表，将使用设备默认帧率", cam.id);
-
-	bool ok = true;
-	ACameraDevice_StateCallbacks dev_cb = {NULL, on_device_disconnected, on_device_error, NULL};
-	ACameraCaptureSession_stateCallbacks sess_cb = {
-		NULL, on_session_closed, on_session_ready, on_session_active};
+		blog(LOG_WARNING, "android-camera: 相机 '%s' (%dx%d) 未提供匹配的 AE 帧率范围，将使用设备默认帧率",
+		     cam.id, (int)w, (int)h);
 
 	ANativeWindow *target_window = NULL;
 
-	if (want_gpu) {
+	if (want_gpu_reader) {
 		AImageReader *reader = NULL;
 		ANativeWindow *win = NULL;
-		int32_t fmt = AIMAGE_FORMAT_PRIVATE;
+		int32_t fmt = (plan.active_path == CAM_PATH_GPU_YUV) ? AIMAGE_FORMAT_YUV_420_888
+								     : AIMAGE_FORMAT_PRIVATE;
 		media_status_t rst = AImageReader_newWithUsage(
-			w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES, &reader);
-		if (rst != AMEDIA_OK || !reader) {
+			w, h, fmt, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES, &reader);
+		if (!use_high_speed && fmt == AIMAGE_FORMAT_PRIVATE && (rst != AMEDIA_OK || !reader) &&
+		    (plan.avail_mask & CAM_PATH_GPU_YUV)) {
 			blog(LOG_WARNING,
-			     "android-camera: GPU 直通 AImageReader(PRIVATE %dx%d) 创建失败（%d），尝试 YUV_420_888(GPU)",
+			     "android-camera: GPU 直通 AImageReader(PRIVATE %dx%d) 创建失败（%d），改用 YUV_420_888(GPU)",
 			     (int)w, (int)h, (int)rst);
 			reader = NULL;
 			fmt = AIMAGE_FORMAT_YUV_420_888;
@@ -1560,16 +1014,16 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		}
 		if (rst == AMEDIA_OK && reader) {
 			if (AImageReader_getWindow(reader, &win) != AMEDIA_OK || !win) {
-				blog(LOG_WARNING,
-				     "android-camera: GPU 直通 AImageReader_getWindow 失败，回退 CPU 路径");
+				blog(LOG_WARNING, "android-camera: GPU 直通 AImageReader_getWindow 失败，%s",
+				     use_high_speed ? "回退普通采集会话" : "回退 CPU 路径");
 				AImageReader_delete(reader);
 				reader = NULL;
 				win = NULL;
 			}
 		} else {
-			blog(LOG_WARNING,
-			     "android-camera: GPU 直通 AImageReader_newWithUsage(%dx%d) 失败（%d），回退 CPU 路径",
-			     (int)w, (int)h, (int)rst);
+			blog(LOG_WARNING, "android-camera: GPU 直通 AImageReader_newWithUsage(%s %dx%d) 失败（%d），%s",
+			     gpu_format_name(fmt), (int)w, (int)h, (int)rst,
+			     use_high_speed ? "回退普通采集会话" : "回退 CPU 路径");
 			reader = NULL;
 		}
 
@@ -1585,6 +1039,12 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			c->gpu_last_render_ns = os_gettime_ns();
 			pthread_mutex_unlock(&c->gpu_mx);
 			target_window = win;
+		} else if (use_high_speed) {
+			os_atomic_set_long(&c->high_speed_disabled, 1);
+			return open_capture_locked(c, allow_gpu);
+		} else if (!(plan.avail_mask & CAM_PATH_CPU_YUV)) {
+			os_atomic_set_long(&c->gpu_disabled, 1);
+			return open_capture_locked(c, false);
 		} else {
 			os_atomic_set_long(&c->gpu_disabled, 1);
 		}
@@ -1609,128 +1069,39 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			} else {
 				set_error_key(c, "Err.NoWindow", NULL, 0);
 			}
-			ok = false;
 			goto fail;
 		}
 		target_window = s->img.window;
 	}
 
-	const camera_status_t ost = ACameraManager_openCamera(c->manager, cam.raw, &dev_cb, &s->device);
-	if (ost != ACAMERA_OK || !s->device) {
-		char sb[16];
-		snprintf(sb, sizeof(sb), "%d", (int) ost);
-		const char *args[] = {cam.id, camera_status_text(ost), sb};
-		set_error_key(c, "Err.OpenCamera", args, 3);
-		blog(LOG_ERROR, "android-camera: %s", c->last_error);
-		ok = false;
-		goto fail;
-	}
-
-	if (ACaptureSessionOutputContainer_create(&s->container) != ACAMERA_OK) {
-		set_error_key(c, "Err.OutputContainer", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-	if (ACaptureSessionOutput_create(target_window, &s->output) != ACAMERA_OK) {
-		set_error_key(c, "Err.SessionOutput", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-	if (ACaptureSessionOutputContainer_add(s->container, s->output) != ACAMERA_OK) {
-		set_error_key(c, "Err.AddOutput", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-
-	if (have_fps && caps.fps_is_session_key) {
-		const int32_t init_pair[2] = {flo, fhi};
-		if (ACameraDevice_createCaptureRequest(s->device, TEMPLATE_RECORD, &s->session_params) == ACAMERA_OK &&
-		    s->session_params) {
-			if (ACaptureRequest_setEntry_i32(s->session_params, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, init_pair) !=
-			    ACAMERA_OK) {
-				blog(LOG_WARNING, "android-camera: 设置会话参数帧率 %d-%d fps 失败，将回退到普通请求配置",
-					 (int) flo, (int) fhi);
-				ACaptureRequest_free(s->session_params);
-				s->session_params = NULL;
-			}
-		} else {
-			s->session_params = NULL;
-			blog(LOG_WARNING, "android-camera: 创建会话参数请求失败，将回退到普通请求配置帧率");
-		}
-	}
-
-	camera_status_t sst;
-	if (s->session_params)
-		sst = ACameraDevice_createCaptureSessionWithSessionParameters(s->device, s->container, s->session_params,
-											&sess_cb, &s->session);
-	else
-		sst = ACameraDevice_createCaptureSession(s->device, s->container, &sess_cb, &s->session);
-	if (sst != ACAMERA_OK || !s->session) {
-		if (s->gpu_mode &&
-		    (sst == ACAMERA_ERROR_STREAM_CONFIGURE_FAIL || sst == ACAMERA_ERROR_UNSUPPORTED_OPERATION ||
-		     sst == ACAMERA_ERROR_INVALID_PARAMETER)) {
+	const int64_t sid = camera2_jni_start_session(cam.raw, target_window, flo, fhi, use_high_speed,
+						      tbl.fps_is_session_key, can_zoom ? eff_zoom : 1.0f);
+	if (sid <= 0) {
+		if (use_high_speed) {
 			blog(LOG_WARNING,
-			     "android-camera: GPU 直通会话配置失败（fmt=%s %dx%d，状态=%d %s），自动回退 CPU 路径",
-			     gpu_format_name(s->gpu_format), (int)w, (int)h, (int)sst, camera_status_text(sst));
+			     "android-camera: 高速会话（%dx%d @ %d-%d fps）启动失败，回退普通采集会话", (int)w,
+			     (int)h, (int)flo, (int)fhi);
+			os_atomic_set_long(&c->high_speed_disabled, 1);
+			close_capture_locked(c, "高速会话失败回退");
+			return open_capture_locked(c, allow_gpu);
+		}
+		if (s->gpu_mode) {
+			blog(LOG_WARNING,
+			     "android-camera: GPU 直通会话启动失败（fmt=%s %dx%d），自动回退 CPU 路径",
+			     gpu_format_name(s->gpu_format), (int)w, (int)h);
 			os_atomic_set_long(&c->gpu_disabled, 1);
 			close_capture_locked(c, "GPU流配置失败回退CPU");
 			return open_capture_locked(c, false);
 		}
-		char sb[16], wb[16], hb[16], flb[16], fhb[16];
-		snprintf(sb, sizeof(sb), "%d", (int) sst);
-		snprintf(wb, sizeof(wb), "%d", (int) w);
-		snprintf(hb, sizeof(hb), "%d", (int) h);
-		snprintf(flb, sizeof(flb), "%d", (int) flo);
-		snprintf(fhb, sizeof(fhb), "%d", (int) fhi);
-		const char *args[] = {camera_status_text(sst), sb, wb, hb, flb, fhb};
-		set_error_key(c, "Err.CreateSession", args, 6);
-		ok = false;
+		const char *args[] = {cam.id, obs_module_text("Status.UnknownError"), "-1"};
+		set_error_key(c, "Err.OpenCamera", args, 3);
+		blog(LOG_ERROR, "android-camera: %s", c->last_error);
 		goto fail;
 	}
 
-	if (ACameraDevice_createCaptureRequest(s->device, TEMPLATE_RECORD, &s->request) != ACAMERA_OK || !s->request) {
-		set_error_key(c, "Err.CreateRequest", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-	if (ACameraOutputTarget_create(target_window, &s->target) != ACAMERA_OK || !s->target) {
-		set_error_key(c, "Err.OutputTarget", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-	if (ACaptureRequest_addTarget(s->request, s->target) != ACAMERA_OK) {
-		set_error_key(c, "Err.AddTarget", NULL, 0);
-		ok = false;
-		goto fail;
-	}
-
-	if (have_fps) {
-		const int32_t pair[2] = {flo, fhi};
-		const camera_status_t fst =
-			ACaptureRequest_setEntry_i32(s->request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, pair);
-		if (fst != ACAMERA_OK)
-			blog(LOG_WARNING, "android-camera: 设置重复请求帧率 %d-%d fps 失败：%s（将使用设备默认帧率）",
-				 (int) flo, (int) fhi, camera_status_text(fst));
-	}
-	if (can_zoom) {
-		const camera_status_t zst =
-			ACaptureRequest_setEntry_float(s->request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &eff_zoom);
-		if (zst != ACAMERA_OK)
-			blog(LOG_WARNING, "android-camera: 设置初始变焦 %.2fx 失败：%s", eff_zoom,
-			     camera_status_text(zst));
-	}
-
-	ACaptureRequest *reqs[1] = {s->request};
-	const camera_status_t rst = ACameraCaptureSession_setRepeatingRequest(s->session, NULL, 1, reqs, NULL);
-	if (rst != ACAMERA_OK) {
-		char sb[16];
-		snprintf(sb, sizeof(sb), "%d", (int) rst);
-		const char *args[] = {camera_status_text(rst), sb};
-		set_error_key(c, "Err.RepeatingRequest", args, 2);
-		ok = false;
-		goto fail;
-	}
-
+	s->session_id = sid;
+	s->high_speed_mode = use_high_speed;
+	s->mode_path_mask = plan.mode_mask;
 	s->width = w;
 	s->height = h;
 	s->fps_lo = have_fps ? flo : 0;
@@ -1754,13 +1125,6 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	}
 	arm_watchdog(c); // 首帧慢是常态（AE 起来、缓冲填满），基准必须跟着这次重开走
 
-	/* 把"这次真的在用哪颗镜头"回写进源的 facing。理由：camera_id 允许留空走自动档，所以"当前是前置
-	 * 还是后置"只有这里知道，而主界面那颗一键前后置（P-17-e）必须先知道现状才翻得对 —— 与其让前端
-	 * 另存一份朝向、两边各说各话，不如把这份真相写回设置这一个地方。
-	 * 只在真的不一样时才写：自动档解析出来的结果通常就等于 facing_pref，没必要每次开相机都脏一次存档。
-	 * 收敛性：下一次 update 读到的 facing 就是这颗，camera_id 仍为空 ⇒ 按朝向挑，挑到同一颗。
-	 * 直接改 obs_source_get_settings 拿到的那个对象（不是副本）有上游先例：win-dshow.cpp:1074 的
-	 * DShowInput::SetActive 就是这么把 active 写回自己源的设置的。 */
 	obs_data_t *live = obs_source_get_settings(c->source);
 	if (live) {
 		if (obs_data_get_int(live, "facing") != (long long)cam.facing)
@@ -1768,19 +1132,21 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		obs_data_release(live);
 	}
 
-	/* "走没走会话参数"要能在日志里看出来：同一档帧率走两条路，撞上的症状（配不出会话、
-	 * 起来头几帧掉帧）归因不一样，而属性页上这两条路看起来是完全一样的。 */
 	char fps_text[64];
 	if (!have_fps)
 		snprintf(fps_text, sizeof(fps_text), "不下发（设备默认）");
+	else if (use_high_speed)
+		snprintf(fps_text, sizeof(fps_text), "%d-%d（受限高速会话）", (int) flo, (int) fhi);
 	else
 		snprintf(fps_text, sizeof(fps_text), "%d-%d（%s）", (int) flo, (int) fhi,
-			 s->session_params ? "会话参数 + 重复请求" : "只重复请求");
+			 tbl.fps_is_session_key ? "会话参数 + 重复请求" : "只重复请求");
 
-	blog(LOG_INFO, "android-camera: 源 '%s' 开始采集 —— 路径=%s 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
-			       "格式=%s 缓冲 maxImages=%d 画面旋转=%d°",
-	     obs_source_get_name(c->source), s->gpu_mode ? "GPU直通" : "CPU转换", cam.id, facing_name(cam.facing),
-	     cam.orientation, (int) w, (int) h, fps_text,
+	blog(LOG_INFO,
+	     "android-camera: 源 '%s' 开始采集 —— 会话=#%lld 路径=%s 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
+	     "格式=%s 缓冲 maxImages=%d 画面旋转=%d°",
+	     obs_source_get_name(c->source), (long long)sid,
+	     use_high_speed ? "GPU直通(高速)" : (s->gpu_mode ? "GPU直通" : "CPU转换"), cam.id,
+	     facing_name(cam.facing), cam.orientation, (int) w, (int) h, fps_text,
 	     s->gpu_mode ? gpu_format_name(s->gpu_format) : "YUV_420_888", MAX_IMAGES, c->rotation);
 
 	/* 旋转项每帧读的一次落地：libobs 在渲染异步帧时按 source->async_rotation 转画面，
@@ -1813,10 +1179,41 @@ static bool open_capture(struct camera2_source *c)
 	return ok;
 }
 
+static void reset_capture_retry(struct camera2_source *c)
+{
+	c->retry_ms = 0;
+	c->next_retry_ns = 0;
+}
+
+static void schedule_capture_retry(struct camera2_source *c, uint64_t now)
+{
+	if (c->retry_ms == 0)
+		c->retry_ms = RETRY_BACKOFF_MIN_MS;
+	else if (c->retry_ms >= RETRY_BACKOFF_MAX_MS / 2)
+		c->retry_ms = RETRY_BACKOFF_MAX_MS;
+	else
+		c->retry_ms *= 2;
+	c->next_retry_ns = now + c->retry_ms * 1000000ULL;
+}
+
 static void close_capture(struct camera2_source *c, const char *why)
 {
 	pthread_mutex_lock(&c->mtx);
 	close_capture_locked(c, why);
+	reset_capture_retry(c);
+	pthread_mutex_unlock(&c->mtx);
+}
+
+static void recover_capture(struct camera2_source *c, uint64_t now, bool output_failed, const char *why)
+{
+	pthread_mutex_lock(&c->mtx);
+	if (output_failed && c->s.high_speed_mode) {
+		os_atomic_set_long(&c->high_speed_disabled, 1);
+	} else if (output_failed && c->s.gpu_mode) {
+		os_atomic_set_long(&c->gpu_disabled, 1);
+	}
+	close_capture_locked(c, why);
+	schedule_capture_retry(c, now);
 	pthread_mutex_unlock(&c->mtx);
 }
 
@@ -2111,14 +1508,32 @@ static void camera2_video_tick(void *data, float seconds)
 		return;
 	}
 
-	/* 1.5) GPU 运行时回退、高速会话异步失败回退、画布帧率变化动态重协商、去隔行/异步滤镜兼容与隐藏源排空。 */
+	/* 只有观察到新帧才清除退避。启动请求排队和提交重复请求都不代表已有画面。 */
+	const long seq = os_atomic_load_long(&c->frame_seq);
+	if (capture_is_open(c) && seq != c->last_seq) {
+		c->last_seq = seq;
+		c->last_alive_ns = now;
+		c->session_received_frame = true;
+		c->stall_count = 0;
+		reset_capture_retry(c);
+	}
+
 	if (capture_is_open(c)) {
-		if (c->s.high_speed_id > 0 && obs_android_camera_high_speed_failed(c->s.high_speed_id)) {
-			blog(LOG_WARNING, "android-camera: 源 '%s' 高速会话#%lld 异步失败，自动回退普通采集会话",
-			     obs_source_get_name(c->source), (long long)c->s.high_speed_id);
-			os_atomic_set_long(&c->high_speed_disabled, 1);
-			close_capture(c, "高速会话异步失败回退");
-		} else if (c->fps_lo_pref == 0 && c->fps_hi_pref == 0 && c->last_canvas_fps > 0) {
+		char err_buf[256];
+		const enum camera2_session_state state =
+			camera2_jni_get_session_state(c->s.session_id, err_buf, sizeof(err_buf));
+		if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED) {
+			recover_capture(c, now, state == CAM_SESSION_OUTPUT_FAILED, "Java 会话异步失败");
+			if (err_buf[0])
+				obs_android_copy_utf8(c->last_error, sizeof(c->last_error), err_buf);
+			return;
+		}
+		if (state == CAM_SESSION_CAPTURING && !c->session_configured) {
+			c->session_configured = true;
+			/* 等待设备关闭或会话配置的时间不计入首帧超时。 */
+			c->last_alive_ns = now;
+		}
+		if (c->fps_lo_pref == 0 && c->fps_hi_pref == 0 && c->last_canvas_fps > 0) {
 			const int32_t cur_canvas_fps = obs_canvas_target_fps();
 			if (cur_canvas_fps != c->last_canvas_fps) {
 				blog(LOG_INFO,
@@ -2142,7 +1557,7 @@ static void camera2_video_tick(void *data, float seconds)
 			blog(LOG_INFO, "android-camera: 源 '%s' 检测到异步视频滤镜，自动切换为 CPU 转换路径",
 			     obs_source_get_name(c->source));
 			close_capture(c, "异步滤镜回退CPU");
-		} else if (!os_atomic_load_long(&c->gpu_active) && should_use_gpu_passthrough(c)) {
+		} else if (!os_atomic_load_long(&c->gpu_active) && stream_wants_gpu_passthrough(c)) {
 			blog(LOG_INFO, "android-camera: 源 '%s' 已满足 GPU 直通条件，自动切回 GPU 直通路径",
 			     obs_source_get_name(c->source));
 			close_capture(c, "恢复GPU直通");
@@ -2178,59 +1593,33 @@ static void camera2_video_tick(void *data, float seconds)
 		}
 	}
 
-	/* 2) 认活：这一拍比上一拍多出了帧，就把基准、退避、失联计数一起清零。 */
-	const long seq = os_atomic_load_long(&c->frame_seq);
-	if (seq != c->last_seq) {
-		c->last_seq = seq;
-		c->last_alive_ns = now;
-		c->stall_count = 0;
-		c->retry_ms = 0;
-		c->next_retry_ns = 0;
-	}
-
-	/* 3) 失联：开着却连续 FRAME_STALL_NS 不出帧就拆掉，重开交给下面第 4 支（这一拍就走到它）。
-	 *    这是 onDisconnected/onError 唯一的出口 —— 那两个回调不许碰源，只能由这里量。
-	 *    限量：连着失联只报前三次，之后一句收尾，免得真坏了就把日志刷满。 */
-	if (capture_is_open(c) && now - c->last_alive_ns > FRAME_STALL_NS) {
+	/* 配置阶段超时先重试原路径；重复请求已提交但无首帧才视为输出失败。 */
+	if (capture_is_open(c) && now > c->last_alive_ns && now - c->last_alive_ns > FRAME_STALL_NS) {
+		const bool first_frame_timeout = c->session_configured && !c->session_received_frame;
 		const unsigned silent_ms = (unsigned)((now - c->last_alive_ns) / 1000000ULL);
-		if (c->s.high_speed_id > 0 && c->frames_out == 0) {
-			blog(LOG_WARNING,
-			     "android-camera: 源 '%s' 高速会话#%lld 启动 %u ms 无首帧，取消高速会话并回退普通采集",
-			     obs_source_get_name(c->source), (long long)c->s.high_speed_id, silent_ms);
-			os_atomic_set_long(&c->high_speed_disabled, 1);
-			close_capture(c, "高速会话超时回退");
-		} else {
-			if (c->stall_count < 3)
-				blog(LOG_WARNING, "android-camera: 源 '%s' 已 %u ms 未收到新帧（第 %u 次），正在重启采集",
-				     obs_source_get_name(c->source), silent_ms, c->stall_count + 1);
-			else if (c->stall_count == 3)
-				blog(LOG_WARNING, "android-camera: 源 '%s' 持续超时无新帧，后续将抑制重复告警",
-				     obs_source_get_name(c->source));
-			c->stall_count++;
-			close_capture(c, "失联");
-			char ms_buf[16];
-			snprintf(ms_buf, sizeof(ms_buf), "%u", silent_ms);
-			const char *args[] = {ms_buf};
-			set_error_key(c, "Err.Stalled", args, 1);
+		if (c->stall_count < 3) {
+			blog(LOG_WARNING, "android-camera: 源 '%s' %u ms 无新帧（%s），等待后重试",
+			     obs_source_get_name(c->source), silent_ms,
+			     first_frame_timeout ? "首帧超时" : "配置超时或断流");
+		} else if (c->stall_count == 3) {
+			blog(LOG_WARNING, "android-camera: 源 '%s' 持续无新帧，后续将抑制重复告警",
+			     obs_source_get_name(c->source));
 		}
-		/* 不回 return：接着让第 4 支试一次重开。arm_watchdog 在开成功时才挂，
-		 * 所以这里不会当场又判一次失联（那时 capture_is_open 已经是 false）。 */
+		c->stall_count++;
+		recover_capture(c, now, first_frame_timeout, first_frame_timeout ? "首帧超时" : "配置超时或失联");
+		char ms_buf[16];
+		snprintf(ms_buf, sizeof(ms_buf), "%u", silent_ms);
+		const char *args[] = {ms_buf};
+		set_error_key(c, "Err.Stalled", args, 1);
+		return;
 	}
 
-	/* 4) 重开：该采、没开、源在预览里、且退避到期。 */
-	if (allowed && !capture_is_open(c) && obs_source_active(c->source) && now >= c->next_retry_ns) {
-		if (open_capture(c)) {
-			c->retry_ms = 0;
-			c->next_retry_ns = 0;
-		} else {
-			c->retry_ms = c->retry_ms ? (c->retry_ms * 2ULL > RETRY_BACKOFF_MAX_MS ? RETRY_BACKOFF_MAX_MS
-											       : c->retry_ms * 2ULL)
-						  : RETRY_BACKOFF_MIN_MS;
-			c->next_retry_ns = now + c->retry_ms * 1000000ULL;
-			blog(LOG_INFO, "android-camera: 源 '%s' 启动采集失败（%s），%llu ms 后重试",
-			     obs_source_get_name(c->source), c->last_error[0] ? c->last_error : "(未知原因)",
-			     (unsigned long long) c->retry_ms);
-		}
+	if (allowed && !capture_is_open(c) && obs_source_active(c->source) && now >= c->next_retry_ns &&
+	    !open_capture(c)) {
+		schedule_capture_retry(c, now);
+		blog(LOG_INFO, "android-camera: 源 '%s' 启动采集失败（%s），%llu ms 后重试",
+		     obs_source_get_name(c->source), c->last_error[0] ? c->last_error : "无详细错误",
+		     (unsigned long long)c->retry_ms);
 	}
 }
 
@@ -2262,7 +1651,7 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 	scrub_id(data->camera_id, sizeof(data->camera_id), obs_data_get_string(settings, "camera_id"));
 
 	const long long f = obs_data_get_int(settings, "facing");
-	data->facing_pref = (f == ACAMERA_LENS_FACING_FRONT || f == ACAMERA_LENS_FACING_BACK) ? (int) f : -1;
+	data->facing_pref = (f == CAM_FACING_FRONT || f == CAM_FACING_BACK) ? (int) f : -1;
 
 	os_atomic_set_long(&data->gpu_passthrough_pref, obs_data_get_bool(settings, "gpu_passthrough") ? 1 : 0);
 
@@ -2315,15 +1704,9 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 
 	android_image_source_init(&data->s.img, source, data, camera2_on_frame, camera2_on_acquire_error);
 
-	data->manager = ACameraManager_create();
-	if (!data->manager) {
-		blog(LOG_ERROR, "android-camera: ACameraManager_create() 失败（设备可能不支持 Camera2 API）");
-		return data;
-	}
-
 	/* 建源就数一遍：b 腿的全部产品行为就是"数得出、报得清"，属性页也拿这份清单。 */
 	struct camera2_info cams[MAX_CAMERAS];
-	const int n = enum_cameras(data->manager, cams, MAX_CAMERAS);
+	const int n = enum_cameras(cams, MAX_CAMERAS);
 	blog(LOG_INFO, "android-camera: 源 '%s' 已创建，检测到 %d 台相机", obs_source_get_name(source), n);
 
 	log_camera_bus_state("建源");
@@ -2335,8 +1718,7 @@ static void camera2_destroy(void *data)
 	struct camera2_source *c = data;
 	if (!c)
 		return;
-	/* 顺序是有讲究的：设备是从 manager 上开的，所以先把采集拆干净（session → device → reader），
-	 * 再释放 GPU 外部纹理（必须在 graphics 上下文中），最后关 manager。
+	/* 先把采集拆干净（Java 会话 → reader），再释放 GPU 外部纹理（必须在 graphics 上下文中）。
 	 * deactivate 正常走完时这里是空转（close_capture 见什么都没建就直接返回）。 */
 	close_capture(c, "destroy");
 
@@ -2354,14 +1736,12 @@ static void camera2_destroy(void *data)
 	obs_leave_graphics();
 
 	if (!android_image_source_destroy(&c->s.img)) {
-		/* 那条 reader 回调线程仍握着 owner=c ⇒ data、锁、manager 一样都不能放。
+		/* 那条 reader 回调线程仍握着 owner=c ⇒ data 和锁一样都不能放。
 		 * 这是故意泄漏：比随机崩在一个已被复用的堆块上便宜得多。 */
-		blog(LOG_ERROR, "android-camera: 源 '%s' 的回调线程仍在场 —— 这次不释放 data/锁/manager（故意泄漏）",
+		blog(LOG_ERROR, "android-camera: 源 '%s' 的回调线程仍在场 —— 这次不释放 data/锁（故意泄漏）",
 		     obs_source_get_name(c->source));
 		return;
 	}
-	if (c->manager)
-		ACameraManager_delete(c->manager);
 	pthread_mutex_destroy(&c->gpu_mx);
 	pthread_mutex_destroy(&c->mtx);
 	bfree(c->chroma);
@@ -2394,32 +1774,11 @@ static void apply_live_zoom(struct camera2_source *c)
 	const bool can_zoom = s->zoom_max > s->zoom_min + 0.01f;
 	if (can_zoom) {
 		const float z = clamp_zoom_ratio(c->zoom_ratio_pref, s->zoom_min, s->zoom_max);
-		if (fabsf(z - s->zoom_applied) > 0.001f) {
-			if (s->high_speed_id > 0) {
-				obs_android_camera_set_high_speed_zoom(s->high_speed_id, z);
-				s->zoom_applied = z;
-				blog(LOG_INFO, "android-camera: 源 '%s' 高速会话#%lld 实时变焦 -> %.2fx",
-				     obs_source_get_name(c->source), (long long)s->high_speed_id, z);
-			} else if (s->session && s->request) {
-				const camera_status_t zst =
-					ACaptureRequest_setEntry_float(s->request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &z);
-				if (zst == ACAMERA_OK) {
-					ACaptureRequest *reqs[1] = {s->request};
-					const camera_status_t rst = ACameraCaptureSession_setRepeatingRequest(
-						s->session, NULL, 1, reqs, NULL);
-					if (rst == ACAMERA_OK) {
-						s->zoom_applied = z;
-						blog(LOG_INFO, "android-camera: 源 '%s' 实时变焦 -> %.2fx",
-						     obs_source_get_name(c->source), z);
-					} else {
-						blog(LOG_WARNING, "android-camera: 更新变焦重复请求失败：%s",
-						     camera_status_text(rst));
-					}
-				} else {
-					blog(LOG_WARNING, "android-camera: 设置变焦 %.2fx 失败：%s", z,
-					     camera_status_text(zst));
-				}
-			}
+		if (fabsf(z - s->zoom_applied) > 0.001f && s->session_id > 0) {
+			camera2_jni_set_zoom(s->session_id, z);
+			s->zoom_applied = z;
+			blog(LOG_INFO, "android-camera: 源 '%s' 会话#%lld 实时变焦 -> %.2fx",
+			     obs_source_get_name(c->source), (long long)s->session_id, z);
 		}
 	}
 	pthread_mutex_unlock(&c->mtx);
@@ -2455,8 +1814,9 @@ static void camera2_update(void *data, obs_data_t *settings)
 	if (id_changed || facing_changed || size_changed || fps_changed)
 		os_atomic_set_long(&c->high_speed_disabled, 0);
 
-	const bool want_gpu = should_use_gpu_passthrough(c);
-	const bool mode_changed = capture_is_open(c) && (want_gpu != was_gpu);
+	const bool is_open = capture_is_open(c);
+	const bool want_gpu = is_open ? stream_wants_gpu_passthrough(c) : should_use_gpu_passthrough(c);
+	const bool mode_changed = is_open && (want_gpu != was_gpu);
 
 	if (!id_changed && !facing_changed && !size_changed && !fps_changed && !mode_changed) {
 		if (zoom_changed && capture_is_open(c))
@@ -2507,9 +1867,9 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 	return false;
 }
 
-static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, ACameraManager *manager,
-				      const char *camera_id, int facing_pref, int32_t want_w, int32_t want_h,
-				      bool gpu_enabled, long color_space, long color_range)
+static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, const char *camera_id,
+				      int facing_pref, int32_t want_w, int32_t want_h, bool gpu_enabled,
+				      long color_space, long color_range)
 {
 	obs_property_t *sizes = obs_properties_get(props, "cap_size");
 	obs_property_t *fpsl = obs_properties_get(props, "fps");
@@ -2520,23 +1880,23 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 	obs_property_list_clear(sizes);
 	obs_property_list_clear(fpsl);
 
-	struct camera2_caps caps;
+	struct camera2_mode_table tbl;
 	struct camera2_info sel;
 	bool have_sel = false;
-	bool have_caps = false;
-	if (choose_camera(manager, camera_id, facing_pref, &sel, NULL)) {
+	bool have_modes = false;
+	if (choose_camera(camera_id, facing_pref, &sel, NULL)) {
 		have_sel = true;
-		have_caps = read_camera_caps(manager, &sel, &caps);
+		have_modes = read_camera_modes(&sel, &tbl);
 	}
-	const bool can_high_speed = can_use_gpu_passthrough(c, gpu_enabled, color_space, color_range) &&
-				    obs_android_camera_high_speed_ready();
+	const bool gpu_allowed = can_use_gpu_passthrough(c, gpu_enabled, color_space, color_range);
 	const int32_t canvas_fps = obs_canvas_target_fps();
-	bool high_speed_failed = false;
+	bool high_speed_failed = c && os_atomic_load_long(&c->high_speed_disabled) != 0;
 	int32_t live_w = 0, live_h = 0, live_lo = 0, live_hi = 0;
 	if (have_sel && c && pthread_mutex_trylock(&c->mtx) == 0) {
 		const bool same_camera = strcmp(c->s.camera_id, sel.raw) == 0;
-		high_speed_failed = same_camera && os_atomic_load_long(&c->high_speed_disabled) != 0;
-		if (same_camera && (c->s.session || (c->s.high_speed_id > 0 && os_atomic_load_long(&c->gpu_received_frame))) &&
+		high_speed_failed = same_camera && high_speed_failed;
+		if (same_camera && c->s.session_id > 0 &&
+		    (!c->s.gpu_mode || os_atomic_load_long(&c->gpu_received_frame)) &&
 		    c->s.auto_canvas_fps == canvas_fps && (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) == gpu_enabled &&
 		    os_atomic_load_long(&c->color_space_pref) == color_space &&
 		    os_atomic_load_long(&c->color_range_pref) == color_range) {
@@ -2547,9 +1907,10 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 		}
 		pthread_mutex_unlock(&c->mtx);
 	}
-	const struct camera2_capture_plan plan = have_caps ? resolve_capture_plan(&caps, want_w, want_h, 0, 0,
-									      canvas_fps, can_high_speed && !high_speed_failed)
-							 : (struct camera2_capture_plan){0};
+	const uint32_t ui_mask = compute_allowed_path_mask(gpu_allowed, gpu_allowed && !high_speed_failed);
+	const struct camera2_resolved_mode plan =
+		have_modes ? resolve_capture_mode(&tbl, ui_mask, want_w, want_h, 0, 0, canvas_fps)
+			   : (struct camera2_resolved_mode){0};
 
 	if (zoom) {
 		const bool can_zoom = have_sel && sel.zoom_max > sel.zoom_min + 0.01f;
@@ -2575,30 +1936,75 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 		}
 	}
 
-	if (have_caps && caps.num_sizes > 0) {
+	int listed_sizes = 0;
+	if (have_modes && tbl.num_modes > 0) {
 		obs_property_list_add_string(sizes, auto_size, "");
-		for (int i = 0; i < caps.num_sizes; i++) {
+		for (int i = 0; i < tbl.num_modes;) {
+			const int32_t w = tbl.modes[i].w;
+			const int32_t h = tbl.modes[i].h;
+			int32_t min_lo = 0, max_hi = 0;
+			bool any = false;
+			int j = i;
+			for (; j < tbl.num_modes && tbl.modes[j].w == w && tbl.modes[j].h == h; j++) {
+				if ((tbl.modes[j].path_mask & ui_mask) == 0)
+					continue;
+				any = true;
+				if (tbl.modes[j].fps_hi > 0) {
+					if (min_lo == 0 || tbl.modes[j].fps_lo < min_lo)
+						min_lo = tbl.modes[j].fps_lo;
+					if (tbl.modes[j].fps_hi > max_hi)
+						max_hi = tbl.modes[j].fps_hi;
+				}
+			}
+			i = j;
+			if (!any)
+				continue;
+
 			char label[128];
 			char val[32];
-			char mp[16];
-			snprintf(val, sizeof(val), "%dx%d", (int)caps.w[i], (int)caps.h[i]);
-			snprintf(mp, sizeof(mp), "%.1f", (double)caps.w[i] * (double)caps.h[i] / 1000000.0);
-			const char *args[] = {val, mp};
-			format_locale_args(label, sizeof(label), "Resolution.ItemFormat", args, 2);
+			snprintf(val, sizeof(val), "%dx%d", (int)w, (int)h);
+			if (max_hi > 0) {
+				char fps_summary[32];
+				if (min_lo == max_hi)
+					snprintf(fps_summary, sizeof(fps_summary), "%d", (int)max_hi);
+				else
+					snprintf(fps_summary, sizeof(fps_summary), "%d–%d", (int)min_lo, (int)max_hi);
+				const char *args[] = {val, fps_summary};
+				format_locale_args(label, sizeof(label), "Resolution.ItemFormatFps", args, 2);
+			} else {
+				char mp[16];
+				snprintf(mp, sizeof(mp), "%.1f", (double)w * (double)h / 1000000.0);
+				const char *args[] = {val, mp};
+				format_locale_args(label, sizeof(label), "Resolution.ItemFormat", args, 2);
+			}
 			obs_property_list_add_string(sizes, label, val);
+			listed_sizes++;
 		}
-	} else {
+	}
+	if (listed_sizes == 0) {
+		obs_property_list_clear(sizes);
 		obs_property_list_add_string(sizes, obs_module_text("Resolution.AutoNoTable"), "");
 	}
 
-	if (have_caps && (caps.num_fps > 0 || caps.num_hs > 0)) {
+	int listed_fps = 0;
+	if (have_modes && plan.width > 0 && plan.height > 0) {
+		for (int i = 0; i < tbl.num_modes; i++) {
+			const struct camera2_mode *m = &tbl.modes[i];
+			if (m->w == plan.width && m->h == plan.height && m->fps_hi > 0 && (m->path_mask & ui_mask) != 0)
+				listed_fps++;
+		}
+	}
+	if (listed_fps > 0) {
 		char auto_fps[128];
 		const bool live_match = live_w > 0 && live_w == plan.width && live_h == plan.height;
-		const int32_t auto_lo = live_match ? live_lo : (plan.high_hi > 0 ? plan.high_lo : plan.normal_lo);
-		const int32_t auto_hi = live_match ? live_hi : (plan.high_hi > 0 ? plan.high_hi : plan.normal_hi);
+		const int32_t auto_lo = live_match ? live_lo : plan.fps_lo;
+		const int32_t auto_hi = live_match ? live_hi : plan.fps_hi;
 		if (auto_lo > 0 && auto_hi > 0) {
 			char fps_range[32];
-			snprintf(fps_range, sizeof(fps_range), "%d-%d", (int)auto_lo, (int)auto_hi);
+			if (auto_lo == auto_hi)
+				snprintf(fps_range, sizeof(fps_range), "%d", (int)auto_hi);
+			else
+				snprintf(fps_range, sizeof(fps_range), "%d–%d", (int)auto_lo, (int)auto_hi);
 			const char *args[] = {fps_range};
 			format_locale_args(auto_fps, sizeof(auto_fps),
 					   live_match ? "FrameRate.AutoResolved" : "FrameRate.AutoPlanned", args, 1);
@@ -2606,33 +2012,23 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 		} else {
 			obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoMax"), "");
 		}
-		for (int i = 0; i < caps.num_fps; i++) {
+		for (int i = 0; i < tbl.num_modes; i++) {
+			const struct camera2_mode *m = &tbl.modes[i];
+			if (m->w != plan.width || m->h != plan.height || m->fps_hi <= 0 ||
+			    (m->path_mask & ui_mask) == 0)
+				continue;
 			char label[128];
+			char disp[32];
 			char val[24];
-			snprintf(val, sizeof(val), "%d-%d", (int)caps.fps_lo[i], (int)caps.fps_hi[i]);
-			const char *args[] = {val};
+			snprintf(val, sizeof(val), "%d-%d", (int)m->fps_lo, (int)m->fps_hi);
+			if (m->fps_lo == m->fps_hi)
+				snprintf(disp, sizeof(disp), "%d", (int)m->fps_hi);
+			else
+				snprintf(disp, sizeof(disp), "%d–%d", (int)m->fps_lo, (int)m->fps_hi);
+			const char *args[] = {disp};
 			format_locale_args(label, sizeof(label),
-					   (caps.fps_lo[i] == caps.fps_hi[i]) ? "FrameRate.Fixed" : "FrameRate.Range",
-					   args, 1);
+					   (m->fps_lo == m->fps_hi) ? "FrameRate.Fixed" : "FrameRate.Range", args, 1);
 			obs_property_list_add_string(fpsl, label, val);
-		}
-		if (can_high_speed) {
-			for (int i = 0; i < caps.num_hs; i++) {
-				if (caps.hs[i].w != plan.width || caps.hs[i].h != plan.height)
-					continue;
-				if (caps_has_fps(&caps, caps.hs[i].fps_lo, caps.hs[i].fps_hi))
-					continue;
-				char label[128];
-				char val[24];
-				snprintf(val, sizeof(val), "%d-%d", (int)caps.hs[i].fps_lo, (int)caps.hs[i].fps_hi);
-				const char *args[] = {val};
-				format_locale_args(label, sizeof(label),
-						   (caps.hs[i].fps_lo == caps.hs[i].fps_hi)
-							   ? "FrameRate.HighSpeedFixed"
-							   : "FrameRate.HighSpeedRange",
-						   args, 1);
-				obs_property_list_add_string(fpsl, label, val);
-			}
 		}
 	} else {
 		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.AutoNoTable"), "");
@@ -2643,23 +2039,18 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 {
 	UNUSED_PARAMETER(property);
 	struct camera2_source *c = priv;
-	ACameraManager *manager = c ? c->manager : ACameraManager_create();
-	const bool own_manager = c ? false : true;
 
 	char cam_id[CAMERA_ID_LEN];
 	scrub_id(cam_id, sizeof(cam_id), obs_data_get_string(settings, "camera_id"));
 	const long long f = obs_data_get_int(settings, "facing");
-	const int facing_pref = (f == ACAMERA_LENS_FACING_FRONT || f == ACAMERA_LENS_FACING_BACK) ? (int)f : -1;
+	const int facing_pref = (f == CAM_FACING_FRONT || f == CAM_FACING_BACK) ? (int)f : -1;
 	int cw = 0, ch = 0;
 	if (sscanf(obs_data_get_string(settings, "cap_size"), "%dx%d", &cw, &ch) != 2 || cw <= 0 || ch <= 0)
 		cw = ch = 0;
 	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
 
-	populate_camera_cap_props(props, c, manager, cam_id, facing_pref, cw, ch, gpu_enabled,
+	populate_camera_cap_props(props, c, cam_id, facing_pref, cw, ch, gpu_enabled,
 				  obs_data_get_int(settings, "colorspace"), obs_data_get_int(settings, "color_range"));
-
-	if (own_manager && manager)
-		ACameraManager_delete(manager);
 	return true;
 }
 
@@ -2677,9 +2068,7 @@ static obs_properties_t *camera2_properties(void *data)
 					   on_request_permission, c);
 	}
 
-	ACameraManager *manager = c ? c->manager : ACameraManager_create();
-	const bool own_manager = c ? false : true;
-	const int n = manager ? enum_cameras(manager, cams, MAX_CAMERAS) : -1;
+	const int n = enum_cameras(cams, MAX_CAMERAS);
 
 	obs_property_t *list = obs_properties_add_list(props, "camera_id", obs_module_text("Camera"),
 						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -2715,11 +2104,11 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_t *facing = obs_properties_add_list(props, "facing", obs_module_text("Facing"),
 							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(facing, obs_module_text("Facing.Any"), -1);
-	obs_property_list_add_int(facing, obs_module_text("Facing.Back"), ACAMERA_LENS_FACING_BACK);
-	obs_property_list_add_int(facing, obs_module_text("Facing.Front"), ACAMERA_LENS_FACING_FRONT);
+	obs_property_list_add_int(facing, obs_module_text("Facing.Back"), CAM_FACING_BACK);
+	obs_property_list_add_int(facing, obs_module_text("Facing.Front"), CAM_FACING_FRONT);
 	obs_property_set_modified_callback2(facing, on_camera_prop_modified, c);
 
-	/* 画面旋转：设备侧 ACAMERA_SENSOR_ORIENTATION 只说"传感器装歪多少度"，真正该转多少
+	/* 画面旋转：设备侧 SENSOR_ORIENTATION 只说"传感器装歪多少度"，真正该转多少
 	 * 还要叠加当前显示旋转与前置镜像，而本插件没有一条腿去读 Display.getRotation ——
 	 * 自动算在本机未必对（猜错就是把正的转歪）。所以给一个显式旋钮，默认"不旋转" =
 	 * 与本插件历史行为一致。上面相机下拉里那个"转角 %d°"就是设备报的传感器角度，供参考。 */
@@ -2747,7 +2136,7 @@ static obs_properties_t *camera2_properties(void *data)
 							       1.0, 0.05);
 	obs_property_set_long_description(zoom, obs_module_text("ZoomRatio.Description"));
 
-	populate_camera_cap_props(props, c, manager, c ? c->camera_id : "", c ? c->facing_pref : -1,
+	populate_camera_cap_props(props, c, c ? c->camera_id : "", c ? c->facing_pref : -1,
 				  c ? c->cap_w_pref : 0, c ? c->cap_h_pref : 0,
 				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true,
 				  c ? os_atomic_load_long(&c->color_space_pref) : VIDEO_CS_DEFAULT,
@@ -2779,7 +2168,7 @@ static obs_properties_t *camera2_properties(void *data)
 		else
 			snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
 				 mode_text);
-		if ((c->s.img.reader || c->s.gpu_reader) && (c->s.session || c->s.high_speed_id > 0)) {
+		if ((c->s.img.reader || c->s.gpu_reader) && c->s.session_id > 0) {
 			char wb[16], hb[16], fob[24], fdb[24];
 			snprintf(wb, sizeof(wb), "%d", (int) c->s.width);
 			snprintf(hb, sizeof(hb), "%d", (int) c->s.height);
@@ -2800,9 +2189,6 @@ static obs_properties_t *camera2_properties(void *data)
 		obs_properties_add_text(props, "cap_state", state.array ? state.array : "", OBS_TEXT_INFO);
 		dstr_free(&state);
 	}
-
-	if (own_manager && manager)
-		ACameraManager_delete(manager);
 
 	return props;
 }
@@ -2846,16 +2232,11 @@ bool obs_module_load(void)
 
 	blog(LOG_INFO, "android-camera: 已注册源类型 'android_camera_input'（flags=0x%x）", (unsigned) flags);
 
-	/* 模块加载时就数一遍并打日志 —— 这是 b 腿的验收判据，且它不依赖前端建源，
-	 * 所以在没有 UI 参与的一轮里也能读到证据。 */
-	ACameraManager *m = ACameraManager_create();
-	if (m) {
+	/* 模块加载时尝试数一遍并打日志（若 AppContext 尚未注册则优雅跳过，建源时会再次枚举）。 */
+	if (camera2_jni_ready()) {
 		struct camera2_info cams[MAX_CAMERAS];
-		const int n = enum_cameras(m, cams, MAX_CAMERAS);
+		const int n = enum_cameras(cams, MAX_CAMERAS);
 		blog(LOG_INFO, "android-camera: 模块加载时检测到 %d 台相机", n);
-		ACameraManager_delete(m);
-	} else {
-		blog(LOG_ERROR, "android-camera: ACameraManager_create() 失败，模块加载时无法枚举相机");
 	}
 	log_camera_bus_state("模块加载");
 

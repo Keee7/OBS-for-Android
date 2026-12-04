@@ -519,64 +519,6 @@ bool obs_android_camera_capture_allowed(void)
 	return h->capture_allowed(h->param);
 }
 
-bool obs_android_camera_high_speed_ready(void)
-{
-	const struct obs_android_camera_host *h = camera_host;
-	return h && h->start_high_speed && h->stop_high_speed;
-}
-
-int64_t obs_android_camera_start_high_speed(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->start_high_speed || !camera_id || !*camera_id || !native_window)
-		return 0;
-	return h->start_high_speed(h->param, camera_id, native_window, fps_lo, fps_hi);
-}
-
-void obs_android_camera_stop_high_speed(int64_t session_id, const char *reason)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->stop_high_speed || session_id <= 0)
-		return;
-	h->stop_high_speed(h->param, session_id, reason ? reason : "");
-}
-
-bool obs_android_camera_high_speed_failed(int64_t session_id)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (session_id <= 0)
-		return true;
-	if (!h || !h->high_speed_failed)
-		return false;
-	return h->high_speed_failed(h->param, session_id);
-}
-
-void obs_android_camera_set_high_speed_zoom(int64_t session_id, float zoom_ratio)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->set_high_speed_zoom || session_id <= 0 || zoom_ratio <= 0.0f)
-		return;
-	h->set_high_speed_zoom(h->param, session_id, zoom_ratio);
-}
-
-int obs_android_camera_get_high_speed_configs(const char *camera_id, int32_t *out_quads, int max_configs)
-{
-	const struct obs_android_camera_host *h = camera_host;
-
-	if (!h || !h->get_high_speed_configs || !camera_id || !*camera_id || !out_quads || max_configs <= 0)
-		return 0;
-	int n = h->get_high_speed_configs(h->param, camera_id, out_quads, max_configs);
-	if (n < 0)
-		return 0;
-	if (n > max_configs)
-		n = max_configs;
-	return n;
-}
-
 /* ------------------------------------------------------------------------- */
 /* 屏幕采集同意状态总线（见 obs-android.h 的说明）                        */
 /* ------------------------------------------------------------------------- */
