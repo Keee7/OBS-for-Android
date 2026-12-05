@@ -1097,10 +1097,6 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	s->zoom_min = cam.zoom_min;
 	s->zoom_max = cam.zoom_max;
 	s->zoom_applied = eff_zoom;
-	c->cap_w_pref = w;
-	c->cap_h_pref = h;
-	c->fps_lo_pref = s->fps_lo;
-	c->fps_hi_pref = s->fps_hi;
 	c->frames_out = 0;
 	c->frames_dropped = 0;
 	os_atomic_set_long(&c->gpu_fallback_pending, 0);
@@ -1119,16 +1115,6 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	if (live) {
 		if (strcmp(obs_data_get_string(live, "camera_id"), cam.id) != 0)
 			obs_data_set_string(live, "camera_id", cam.id);
-		char size_str[32], fps_str[24];
-		snprintf(size_str, sizeof(size_str), "%dx%d", (int)w, (int)h);
-		if (strcmp(obs_data_get_string(live, "cap_size"), size_str) != 0)
-			obs_data_set_string(live, "cap_size", size_str);
-		if (have_fps)
-			snprintf(fps_str, sizeof(fps_str), "%d-%d", (int)s->fps_lo, (int)s->fps_hi);
-		else
-			fps_str[0] = '\0';
-		if (strcmp(obs_data_get_string(live, "fps"), fps_str) != 0)
-			obs_data_set_string(live, "fps", fps_str);
 		obs_data_release(live);
 	}
 
@@ -1849,6 +1835,22 @@ static bool on_request_permission(obs_properties_t *props, obs_property_t *prope
 	return false;
 }
 
+/* OBS selects and saves the first item if the stored value is missing from a list. */
+static void keep_camera_mode_selection(obs_property_t *list, const char *value)
+{
+	const size_t count = obs_property_list_item_count(list);
+	for (size_t i = 0; i < count; i++) {
+		if (strcmp(obs_property_list_item_string(list, i), value) == 0)
+			return;
+	}
+
+	char label[96];
+	const char *args[] = {*value ? value : obs_module_text("Mode.Preferred")};
+	format_locale_args(label, sizeof(label), "Mode.Unavailable", args, 1);
+	const size_t item = obs_property_list_add_string(list, label, value);
+	obs_property_list_item_disable(list, item, true);
+}
+
 static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, obs_data_t *settings,
 				      const char *camera_id, int32_t want_w, int32_t want_h,
 				      int32_t want_lo, int32_t want_hi, bool gpu_enabled, long color_space,
@@ -1889,22 +1891,6 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 		if (can_zoom)
 			obs_property_float_set_limits(zoom, (double)sel.zoom_min, (double)sel.zoom_max, 0.05);
 		obs_property_set_visible(zoom, can_zoom);
-	}
-
-	if (settings && plan.width > 0 && plan.height > 0) {
-		char resolved_size[32];
-		snprintf(resolved_size, sizeof(resolved_size), "%dx%d", (int)plan.width, (int)plan.height);
-		if ((want_w <= 0 || want_h <= 0 || plan.size_fallback) &&
-		    strcmp(obs_data_get_string(settings, "cap_size"), resolved_size) != 0)
-			obs_data_set_string(settings, "cap_size", resolved_size);
-
-		if (plan.fps_hi > 0) {
-			char resolved_fps[24];
-			snprintf(resolved_fps, sizeof(resolved_fps), "%d-%d", (int)plan.fps_lo, (int)plan.fps_hi);
-			if ((want_lo <= 0 || want_hi <= 0 || plan.fps_fallback) &&
-			    strcmp(obs_data_get_string(settings, "fps"), resolved_fps) != 0)
-				obs_data_set_string(settings, "fps", resolved_fps);
-		}
 	}
 
 	int listed_sizes = 0;
@@ -1978,6 +1964,11 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 	}
 	if (listed_fps == 0)
 		obs_property_list_add_string(fpsl, obs_module_text("FrameRate.DeviceDefault"), "");
+
+	if (settings) {
+		keep_camera_mode_selection(sizes, obs_data_get_string(settings, "cap_size"));
+		keep_camera_mode_selection(fpsl, obs_data_get_string(settings, "fps"));
+	}
 }
 
 static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_property_t *property, obs_data_t *settings)

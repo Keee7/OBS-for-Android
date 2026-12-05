@@ -20,13 +20,10 @@ Ideal for mobile gaming streams and app demos, with built-in internal system aud
 
 ## 2. Built-in Camera (Camera2)
 
-![Built-in Camera Camera2 Properties](../../images/fig14-prop-camera.webp)
-
-* **Camera, Optical Lens Labels & Facing Preference**: Leave **Camera** on `Auto` and select **Front** or **Back** under **Facing Preference**. When picking a lens manually, the dropdown displays optical labels (**Ultra-Wide / Wide / Standard / Telephoto**), focal length (`mm`), and logical multi-camera indicators.
+* **Camera and Lens**: Choose a front or rear lens from **Camera** in the source properties. New sources prefer a rear camera. The list shows available lens types, equivalent focal lengths, and logical multi-camera indicators.
 * **Live Zoom Ratio**: Adjust **Zoom Ratio** in real time without interrupting capture; logical multi-camera phones automatically switch between ultra-wide, main, and telephoto lenses.
-* **One-Tap Flip Camera**: Whenever a Built-in Camera source sits in the active top-level scene, Controls reveals a **Flip Camera** shortcut button to toggle front/rear lenses instantly.
-* **GPU Zero-Copy Passthrough & 60+ fps High-Speed Sessions**: **GPU Zero-Copy Passthrough** is enabled by default to deliver camera frames directly to the GPU with minimal CPU load and latency (automatically falling back to CPU conversion when color overrides, deinterlacing, or async filters are active).
-* **Resolution & Canvas-Matched FPS**: `Auto` chooses the largest resolution up to `1920×1080` and matches the closest FPS range to your OBS canvas rate—automatically engaging Android **High-Speed Sessions** for 60+ fps canvases in GPU mode—and displays the resolved size/FPS live in Properties. In low light, drop manually to `1280×720` or fixed `30 fps`.
+* **GPU Passthrough and High-Speed Capture**: **Use GPU Passthrough When Available** is enabled by default. Select a high-speed option under **Frame Rate** when your camera and resolution support it. OBS uses CPU conversion for color overrides, deinterlacing, async filters, or when GPU passthrough is unavailable.
+* **Resolution and Frame Rate**: OBS prefers 1920×1080 at a fixed 30 fps by default. Choose a supported resolution and frame rate in the source properties. If the current capture path needs a compatible fallback, the capture status at the bottom shows the settings in use.
 * **Rotation & Color Matrix**: Correct orientation using **Rotation** (90°/180°/270°), or switch between `Rec. 709` and `Rec. 601` if skin tones look shifted.
 * **Background Policy**: Android requires apps to release camera hardware when backgrounded. OBS pauses the camera session automatically and resumes cleanly when you return to the foreground.
 

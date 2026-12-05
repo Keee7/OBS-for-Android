@@ -391,7 +391,9 @@ public final class ObsCameraHost {
             final Range<Integer>[] aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             final Map<String, ModeEntry> modeMap = new LinkedHashMap<>();
             for (SizeCap cap : sizeCaps.values()) {
-                boolean addedAe = false;
+                final int outputPaths = (cap.hasPrivate ? PATH_GPU_PRIVATE : 0)
+                        | (cap.hasYuv ? (PATH_GPU_YUV | PATH_CPU_YUV) : 0);
+                int pathsWithAe = 0;
                 if (aeRanges != null) {
                     for (Range<Integer> r : aeRanges) {
                         if (r == null || r.getLower() == null || r.getUpper() == null) {
@@ -409,17 +411,12 @@ public final class ObsCameraHost {
                         if (cap.hasYuv && hi <= cap.maxYuvFps) {
                             mask |= PATH_GPU_YUV | PATH_CPU_YUV;
                         }
-                        if (mask != 0) {
-                            mergeMode(modeMap, cap.w, cap.h, lo, hi, mask);
-                            addedAe = true;
-                        }
+                        mergeMode(modeMap, cap.w, cap.h, lo, hi, mask);
+                        pathsWithAe |= mask;
                     }
                 }
-                if (!addedAe) {
-                    final int baseMask = (cap.hasPrivate ? PATH_GPU_PRIVATE : 0)
-                            | (cap.hasYuv ? (PATH_GPU_YUV | PATH_CPU_YUV) : 0);
-                    mergeMode(modeMap, cap.w, cap.h, 0, 0, baseMask);
-                }
+                // A frame-rate range can fit one output format without fitting the other.
+                mergeMode(modeMap, cap.w, cap.h, 0, 0, outputPaths & ~pathsWithAe);
             }
 
             if (map != null) {

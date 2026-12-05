@@ -12,7 +12,7 @@ OBS for Android automatically switches between two UI layouts based on available
 4. **Context Toolbar**: Select a source to reveal quick buttons for **Properties** and **Filters**; interactive sources (like Android Browser) also display **Interact**.
 5. **Audio Mixer**: Live level meters, mute toggles, and Advanced Audio Properties.
 6. **Scene Transitions**: Choose transition style and duration between scenes (defaults to **Fade 300 ms**).
-7. **Controls & `☰` Menu**: Houses the `☰` main menu, **Settings**, **Start Streaming**, **Start Recording**, and **Studio Mode**; when a Built-in Camera is in the top-level scene, a quick **Flip Camera** button appears automatically.
+7. **Controls & `☰` Menu**: Houses the `☰` main menu, **Settings**, **Start Streaming**, **Start Recording**, and **Studio Mode**.
 8. **Status Bar**: Shows active stream/recording timers, CPU usage, and current FPS.
 
 ## 2. Phone Compact Mode
