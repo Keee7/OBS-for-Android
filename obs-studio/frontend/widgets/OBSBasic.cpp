@@ -1554,6 +1554,11 @@ void OBSBasic::OBSInit()
 	// before show() and never flashes the wrong layout on the first frame.
 	layout()->setSizeConstraint(QLayout::SetNoConstraint);
 	setMinimumSize(0, 0);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+	// Use Qt's expanded client area (edge-to-edge + shortEdges cutout mode) so
+	// Android 10-14 matches Android 15+ and reports accurate displayCutout insets.
+	setWindowFlag(Qt::ExpandedClientAreaHint, true);
+#endif
 	InitAndroidResponsiveLayout();
 	if (!hideWindowOnStart) {
 		setUpdatesEnabled(false);
