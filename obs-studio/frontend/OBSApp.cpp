@@ -429,6 +429,10 @@ void OBSApp::InitUserConfigDefaults()
 
 #ifdef __ANDROID__
 	config_set_default_bool(userConfig, "BasicWindow", "KeepScreenOnDuringCapture", true);
+	config_set_default_bool(userConfig, "BasicWindow", "NotificationQuickActions", true);
+	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsEnabled", false);
+	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsHideOnScreenCapture",
+				!obsAndroidFloatingControlsSupportsSingleAppCapture());
 	config_set_default_bool(userConfig, "BasicWindow", "VerticalVolumeControl", false);
 #else
 	config_set_default_bool(userConfig, "BasicWindow", "VerticalVolumeControl", true);

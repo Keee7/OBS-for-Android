@@ -391,10 +391,29 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	keepScreenOnDuringCapture =
 		new QCheckBox(QTStr("Basic.Settings.General.KeepScreenOnDuringCapture"), ui->groupBox_16);
 	keepScreenOnDuringCapture->setObjectName(QStringLiteral("keepScreenOnDuringCapture"));
+	notificationQuickActions =
+		new QCheckBox(QTStr("Basic.Settings.General.NotificationQuickActions"), ui->groupBox_16);
+	notificationQuickActions->setObjectName(QStringLiteral("notificationQuickActions"));
+	floatingControlsEnabled =
+		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsEnabled"), ui->groupBox_16);
+	floatingControlsEnabled->setObjectName(QStringLiteral("floatingControlsEnabled"));
+	floatingControlsHideOnScreenCapture = new QCheckBox(
+		QTStr(obsAndroidFloatingControlsSupportsSingleAppCapture()
+			      ? "Basic.Settings.General.FloatingControlsHideOnScreenCapture.Api34"
+			      : "Basic.Settings.General.FloatingControlsHideOnScreenCapture"),
+		ui->groupBox_16);
+	floatingControlsHideOnScreenCapture->setObjectName(QStringLiteral("floatingControlsHideOnScreenCapture"));
 	if (ui->formLayout_2) {
 		ui->formLayout_2->addRow(QString(), keepScreenOnDuringCapture);
+		ui->formLayout_2->addRow(QString(), notificationQuickActions);
+		ui->formLayout_2->addRow(QString(), floatingControlsEnabled);
+		ui->formLayout_2->addRow(QString(), floatingControlsHideOnScreenCapture);
 	}
+	connect(floatingControlsEnabled, &QCheckBox::toggled, floatingControlsHideOnScreenCapture, &QWidget::setEnabled);
 	HookWidget(keepScreenOnDuringCapture, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(notificationQuickActions, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(floatingControlsEnabled, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(floatingControlsHideOnScreenCapture, CHECK_CHANGED, GENERAL_CHANGED);
 #endif
 	HookWidget(ui->systemTrayEnabled,    CHECK_CHANGED,  GENERAL_CHANGED);
 	HookWidget(ui->systemTrayWhenStarted,CHECK_CHANGED,  GENERAL_CHANGED);
@@ -1401,6 +1420,21 @@ void OBSBasicSettings::LoadGeneralSettings()
 		bool keepScreenOn =
 			config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
 		keepScreenOnDuringCapture->setChecked(keepScreenOn);
+	}
+	if (notificationQuickActions) {
+		bool notifActions =
+			config_get_bool(App()->GetUserConfig(), "BasicWindow", "NotificationQuickActions");
+		notificationQuickActions->setChecked(notifActions);
+	}
+	if (floatingControlsEnabled) {
+		bool floatingOn = config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsEnabled");
+		floatingControlsEnabled->setChecked(floatingOn);
+		if (floatingControlsHideOnScreenCapture) {
+			bool hideOnCapture = config_get_bool(App()->GetUserConfig(), "BasicWindow",
+							     "FloatingControlsHideOnScreenCapture");
+			floatingControlsHideOnScreenCapture->setChecked(hideOnCapture);
+			floatingControlsHideOnScreenCapture->setEnabled(floatingOn);
+		}
 	}
 #endif
 
@@ -3310,12 +3344,32 @@ void OBSBasicSettings::SaveGeneralSettings()
 	}
 
 #ifdef __ANDROID__
+	bool syncAndroidControls = false;
 	if (keepScreenOnDuringCapture && WidgetChanged(keepScreenOnDuringCapture)) {
 		const bool enabled = keepScreenOnDuringCapture->isChecked();
 		config_set_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture", enabled);
 		obsAndroidKeepAliveSetScreenOn(
 			enabled, main->StreamingActive() || main->RecordingActive() || main->ReplayBufferActive());
 	}
+	if (notificationQuickActions && WidgetChanged(notificationQuickActions)) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "NotificationQuickActions",
+				notificationQuickActions->isChecked());
+		syncAndroidControls = true;
+	}
+	if (floatingControlsEnabled && WidgetChanged(floatingControlsEnabled)) {
+		const bool enabled = floatingControlsEnabled->isChecked();
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsEnabled", enabled);
+		if (enabled && !obsAndroidFloatingControlsCanDraw())
+			obsAndroidFloatingControlsRequestPermission();
+		syncAndroidControls = true;
+	}
+	if (floatingControlsHideOnScreenCapture && WidgetChanged(floatingControlsHideOnScreenCapture)) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture",
+				floatingControlsHideOnScreenCapture->isChecked());
+		syncAndroidControls = true;
+	}
+	if (syncAndroidControls)
+		main->SyncAndroidKeepAlive();
 #endif
 
 	if (WidgetChanged(ui->systemTrayEnabled)) {

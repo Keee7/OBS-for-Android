@@ -220,10 +220,90 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::RecordingStarted, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::RecordingStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::RecordingStopped, this, syncKeepAlive, Qt::DirectConnection);
-	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-		if (state == Qt::ApplicationActive)
-			SyncAndroidKeepAlive(true);
+	connect(this, &OBSBasic::RecordingPaused, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingUnpaused, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStarted, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
+	static uint64_t pendingOpenSettingsNs = 0;
+	auto scheduleOpenSettings = [](OBSBasic *target, int delayMs) {
+		if (!target || target->isClosing())
+			return;
+		/* 等待 Android 切前台 + 横屏旋转 + QtActivity Surface 重建完成后再打开模态设置框，
+		 * 避免在无有效 Surface 时进入 QDialog::exec() 与 QtActivityDelegate 互相死锁导致 ANR 闪退。 */
+		QTimer::singleShot(delayMs, target, [target]() {
+			if (target != OBSBasic::Get() || target->isClosing() ||
+			    QGuiApplication::applicationState() != Qt::ApplicationActive)
+				return;
+			target->raise();
+			target->activateWindow();
+			if (!QApplication::activeModalWidget())
+				target->on_action_Settings_triggered();
+		});
+	};
+	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
+		[this, scheduleOpenSettings](Qt::ApplicationState state) {
+			const bool active = (state == Qt::ApplicationActive);
+			obsAndroidKeepAliveSetAppForeground(active);
+			if (active) {
+				SyncAndroidKeepAlive(true);
+				if (pendingOpenSettingsNs != 0) {
+					const uint64_t ageNs = os_gettime_ns() - pendingOpenSettingsNs;
+					pendingOpenSettingsNs = 0;
+					if (ageNs < 5000000000ULL)
+						scheduleOpenSettings(this, 300);
+				}
+			}
+		});
+
+	obsAndroidKeepAliveRegisterActions([scheduleOpenSettings](int action) {
+		QMetaObject::invokeMethod(
+			qGuiApp,
+			[action, scheduleOpenSettings] {
+				auto *main = OBSBasic::Get();
+				if (!main || main->isClosing())
+					return;
+				switch (action) {
+				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_STREAM:
+					if (main->StreamingActive())
+						main->StopStreaming();
+					else
+						main->StartStreaming();
+					break;
+				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_RECORD:
+					if (main->RecordingActive())
+						main->StopRecording();
+					else
+						main->StartRecording();
+					break;
+				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_PAUSE:
+					if (main->RecordingActive() && main->isRecordingPausable) {
+						if (main->recordingPaused)
+							main->UnpauseRecording();
+						else
+							main->PauseRecording();
+					}
+					break;
+				case OBS_ANDROID_NOTIF_ACTION_SAVE_REPLAY:
+					if (main->ReplayBufferActive())
+						main->ReplayBufferSave();
+					break;
+				case OBS_ANDROID_NOTIF_ACTION_OPEN_SETTINGS:
+					if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+						pendingOpenSettingsNs = 0;
+						scheduleOpenSettings(main, 120);
+					} else {
+						pendingOpenSettingsNs = os_gettime_ns();
+					}
+					break;
+				default:
+					break;
+				}
+			},
+			Qt::QueuedConnection);
 	});
+	QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 
 	QJniEnvironment env;
 	jclass projectionClass = env.findClass("com/obsproject/studio/ObsProjectionHost");
@@ -2583,13 +2663,37 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 		return;
 	const bool streaming = StreamingActive();
 	const bool recording = RecordingActive();
+	const bool recPaused = recording && recordingPaused;
+	const bool recPauseable = recording && isRecordingPausable;
 	const bool replay = ReplayBufferActive();
 	const bool keepScreenOn = config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
-	const char *state = streaming && recording ? "streaming+recording" : streaming ? "streaming" :
-								     recording ? "recording" : "idle";
+	const bool notifQuickActions =
+		config_get_bool(App()->GetUserConfig(), "BasicWindow", "NotificationQuickActions");
+	const bool floatingEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsEnabled");
+	const bool floatingHideOnCapture =
+		config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture");
+	const char *state = streaming && recording ? (recPaused ? "streaming+recording-paused" : "streaming+recording")
+			    : streaming            ? "streaming"
+			    : recording            ? (recPaused ? "recording-paused" : "recording")
+			    : replay               ? "replay-buffer"
+						   : "idle";
+	int actionFlags = 0;
+	if (streaming)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_STREAMING;
+	if (recording)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING;
+	if (recPaused)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING_PAUSED;
+	if (recPauseable)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING_PAUSEABLE;
+	if (replay)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_REPLAY_ACTIVE;
+	obsAndroidKeepAliveSetQuickActionsEnabled(notifQuickActions);
 	bool captureActive;
-	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording, state, captureActive);
+	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording || replay, state, captureActive,
+							  actionFlags);
 	obsAndroidKeepAliveSetScreenOn(keepScreenOn, streaming || recording || replay, reapplyScreenFlag);
+	obsAndroidFloatingControlsSync(floatingEnabled, floatingHideOnCapture, actionFlags);
 
 	const bool watch = streaming || recording || replay || captureActive || !synced || !androidProjectionEvents;
 	if (watch && !androidKeepAliveWatchdog->isActive())

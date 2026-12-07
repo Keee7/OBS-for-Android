@@ -63,6 +63,25 @@ public final class ObsForegroundService extends Service {
 
     /** 通知栏文案的"状态"字段，由 native 传进来（streaming/recording/…） */
     private static final String EXTRA_STATE = "obs.state";
+    /** 通知栏快捷操作按钮的状态位（由 native 同步） */
+    private static final String EXTRA_ACTION_FLAGS = "obs.action_flags";
+
+    public static final int ACTION_FLAG_STREAMING = 1 << 0;
+    public static final int ACTION_FLAG_RECORDING = 1 << 1;
+    public static final int ACTION_FLAG_RECORDING_PAUSED = 1 << 2;
+    public static final int ACTION_FLAG_RECORDING_PAUSEABLE = 1 << 3;
+    public static final int ACTION_FLAG_REPLAY_ACTIVE = 1 << 4;
+
+    public static final int ACTION_TOGGLE_STREAM = 1;
+    public static final int ACTION_TOGGLE_RECORD = 2;
+    public static final int ACTION_TOGGLE_PAUSE = 3;
+    public static final int ACTION_SAVE_REPLAY = 4;
+    public static final int ACTION_OPEN_SETTINGS = 5;
+
+    private static final String INTENT_ACTION_TOGGLE_STREAM = "com.obsproject.studio.action.TOGGLE_STREAM";
+    private static final String INTENT_ACTION_TOGGLE_RECORD = "com.obsproject.studio.action.TOGGLE_RECORD";
+    private static final String INTENT_ACTION_TOGGLE_PAUSE = "com.obsproject.studio.action.TOGGLE_PAUSE";
+    private static final String INTENT_ACTION_SAVE_REPLAY = "com.obsproject.studio.action.SAVE_REPLAY";
 
     /** 当前活动实例（onCreate 里赋值，onDestroy 清掉）；静态 describe() 靠它取活状态 */
     private static volatile ObsForegroundService instance;
@@ -73,6 +92,10 @@ public final class ObsForegroundService extends Service {
     private static volatile int createdCount = 0;
     private static volatile int destroyedCount = 0;
     private static volatile String lastState = "<idle>";
+    private static volatile int lastActionFlags = 0;
+    private static volatile boolean nativeActionReady = false;
+    private static volatile boolean quickActionsEnabled = true;
+    private static volatile boolean appInForeground = true;
     private static volatile String lastError = "<none>";
     private static volatile boolean wakeLockHeld = false;
     /** 最近一次真的传给 startForeground() 的类型串；API 33 及以下不按类型推，所以留 <none> */
@@ -121,8 +144,83 @@ public final class ObsForegroundService extends Service {
 
     /* ===================== native 调进来的静态入口 ===================== */
 
+    private static native void nativeOnNotificationAction(int action);
+
+    public static void setNativeActionReady(boolean ready) {
+        nativeActionReady = ready;
+    }
+
+    public static void setQuickActionsEnabled(boolean enabled) {
+        if (quickActionsEnabled == enabled)
+            return;
+        quickActionsEnabled = enabled;
+        final ObsForegroundService svc = instance;
+        if (svc != null && svc.nm != null) {
+            MAIN_HANDLER.post(new Runnable() {
+                @Override
+                public void run() {
+                    final ObsForegroundService cur = instance;
+                    if (cur != null && cur.nm != null) {
+                        cur.nm.notify(NOTIF_ID, cur.buildNotification());
+                    }
+                }
+            });
+        }
+    }
+
+    static boolean dispatchQuickAction(int actionCode) {
+        if (!nativeActionReady) {
+            Log.w(TAG, "忽略快捷操作 code=" + actionCode + "：native 回调未就绪");
+            return false;
+        }
+        try {
+            nativeOnNotificationAction(actionCode);
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeOnNotificationAction 尚未注册: " + e);
+            return false;
+        } catch (Throwable t) {
+            Log.e(TAG, "分发快捷操作失败: " + t, t);
+            return false;
+        }
+    }
+
+    public static void setAppForeground(boolean active) {
+        appInForeground = active;
+    }
+
+    static boolean isAppInForeground() {
+        return appInForeground;
+    }
+
+    static void bringAppToFront(Context ctx) {
+        if (ctx == null || appInForeground)
+            return;
+        final Context app = ctx.getApplicationContext();
+        final Intent open = new Intent(Intent.ACTION_MAIN);
+        open.addCategory(Intent.CATEGORY_LAUNCHER);
+        open.setComponent(new ComponentName(app.getPackageName(),
+                                            "org.qtproject.qt.android.bindings.QtActivity"));
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        try {
+            app.startActivity(open);
+        } catch (Throwable t) {
+            try {
+                int pf = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                    pf |= PendingIntent.FLAG_IMMUTABLE;
+                PendingIntent.getActivity(app, 199, open, pf).send();
+            } catch (Throwable t2) {
+                Log.w(TAG, "拉起 OBS 主界面失败: " + t + " / " + t2);
+            }
+        }
+    }
+
     public static void setAppLocale(String bcp47Locale) {
         appLocale = bcp47Locale == null ? "" : bcp47Locale.trim();
+        ObsFloatingControlsHost.setAppLocale(appLocale);
         final ObsForegroundService svc = instance;
         if (svc != null && svc.nm != null) {
             new Handler(Looper.getMainLooper()).post(new Runnable() {
@@ -145,12 +243,20 @@ public final class ObsForegroundService extends Service {
      * 那一刻应用在前景，正常不会走到；真走到了就是要改触发点位的信号。
      */
     public static synchronized boolean start(Context ctx, String state) {
-        if (!startService(ctx, state)) return false;
+        return start(ctx, state, lastActionFlags);
+    }
+
+    public static synchronized boolean start(Context ctx, String state, int actionFlags) {
+        if (!startService(ctx, state, actionFlags)) return false;
         nativeRequested = true;
         return true;
     }
 
     private static boolean startService(Context ctx, String state) {
+        return startService(ctx, state, lastActionFlags);
+    }
+
+    private static boolean startService(Context ctx, String state, int actionFlags) {
         if (ctx == null) {
             lastError = "start(null context)";
             Log.e(TAG, lastError);
@@ -163,11 +269,14 @@ public final class ObsForegroundService extends Service {
         }
         final Intent it = new Intent(app, ObsForegroundService.class);
         it.putExtra(EXTRA_STATE, state == null ? "running" : state);
+        it.putExtra(EXTRA_ACTION_FLAGS, actionFlags);
         startRequests++;
         lastState = state;
+        lastActionFlags = actionFlags;
         try {
             app.startForegroundService(it);
-            Log.i(TAG, "startForegroundService #" + startRequests + " state=" + lastState);
+            Log.i(TAG, "startForegroundService #" + startRequests + " state=" + lastState + " flags=0x"
+                    + Integer.toHexString(lastActionFlags));
             return true;
         } catch (Throwable t) {
             lastError = "startForegroundService 抛异常: " + t;
@@ -301,14 +410,31 @@ public final class ObsForegroundService extends Service {
 
     @Override
     public int onStartCommand(Intent it, int flags, int startId) {
-        final String state = (it != null) ? it.getStringExtra(EXTRA_STATE) : null;
-        if (state != null)
-            lastState = state;
+        final String action = (it != null) ? it.getAction() : null;
+        final int quickAction = mapQuickAction(action);
+        if (quickAction == 0 && it != null) {
+            final String state = it.getStringExtra(EXTRA_STATE);
+            if (state != null)
+                lastState = state;
+            if (it.hasExtra(EXTRA_ACTION_FLAGS))
+                lastActionFlags = it.getIntExtra(EXTRA_ACTION_FLAGS, lastActionFlags);
+        }
         /* 必须是本方法的第一件事：startForegroundService 之后 5 秒内不见 startForeground，
          * 系统直接 ANR/崩（API 26 引入的硬约束）。 */
         final boolean promoted = promoteToForeground();
         if (!promoted) {
             stopSelf(startId);
+        }
+        if (quickAction != 0) {
+            Log.i(TAG, "收到通知栏快捷操作 action=" + action + " code=" + quickAction);
+            dispatchQuickAction(quickAction);
+            synchronized (ObsForegroundService.class) {
+                if (!promoted || (!nativeRequested && !ObsProjectionHost.projectionActive())) {
+                    stopSelf(startId);
+                    return START_NOT_STICKY;
+                }
+            }
+            return START_STICKY;
         }
         /* 续体只在"档真的落定"之后跑：ensureProjectionForeground 走的就是这一发。
          * 先摘格子再跑 —— START_STICKY 重启会把 onStartCommand 再送一次（intent 可能为 null），
@@ -499,13 +625,42 @@ public final class ObsForegroundService extends Service {
         }
     }
 
+    private static int mapQuickAction(String action) {
+        if (INTENT_ACTION_TOGGLE_STREAM.equals(action))
+            return ACTION_TOGGLE_STREAM;
+        if (INTENT_ACTION_TOGGLE_RECORD.equals(action))
+            return ACTION_TOGGLE_RECORD;
+        if (INTENT_ACTION_TOGGLE_PAUSE.equals(action))
+            return ACTION_TOGGLE_PAUSE;
+        if (INTENT_ACTION_SAVE_REPLAY.equals(action))
+            return ACTION_SAVE_REPLAY;
+        return 0;
+    }
+
+    private PendingIntent buildActionPendingIntent(String action, int requestCode) {
+        final Intent intent = new Intent(this, ObsForegroundService.class);
+        intent.setAction(action);
+        int pf = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            pf |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getService(this, requestCode, intent, pf);
+    }
+
     private String formatState(Context lctx, String state) {
+        if ("streaming+recording-paused".equals(state))
+            return lctx.getString(R.string.obs_keepalive_state_streaming_recording_paused);
         if ("streaming+recording".equals(state))
             return lctx.getString(R.string.obs_keepalive_state_streaming_recording);
         if ("streaming".equals(state))
             return lctx.getString(R.string.obs_keepalive_state_streaming);
+        if ("recording-paused".equals(state))
+            return lctx.getString(R.string.obs_keepalive_state_recording_paused);
         if ("recording".equals(state))
             return lctx.getString(R.string.obs_keepalive_state_recording);
+        if ("replay-buffer".equals(state))
+            return lctx.getString(R.string.obs_keepalive_state_replay_buffer);
+        if ("capturing".equals(state))
+            return lctx.getString(R.string.obs_keepalive_state_capturing);
         if ("screen-capture".equals(state))
             return lctx.getString(R.string.obs_keepalive_state_screen_capture);
         if ("running".equals(state))
@@ -537,10 +692,13 @@ public final class ObsForegroundService extends Service {
          * 换启动 Activity 只需改清单，这里按 component 名解析就跟着变。 */
         PendingIntent pi = null;
         try {
-            Intent open = new Intent();
+            Intent open = new Intent(Intent.ACTION_MAIN);
+            open.addCategory(Intent.CATEGORY_LAUNCHER);
             open.setComponent(new ComponentName(getPackageName(),
                                                 "org.qtproject.qt.android.bindings.QtActivity"));
-            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             int pf = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                 pf |= PendingIntent.FLAG_IMMUTABLE; // API 31+ 不显式给可变性会崩
@@ -565,6 +723,43 @@ public final class ObsForegroundService extends Service {
          .setCategory(Notification.CATEGORY_SERVICE);
         if (pi != null)
             b.setContentIntent(pi);
+
+        /* 通知栏快捷操作（最多 3 个按钮，兼容各 OEM 通知栏折叠展示）：
+         *   1) 开始/停止直播
+         *   2) 开始/停止录制
+         *   3) 回放缓存开启时显示“保存回放”；否则若当前录制支持暂停则显示“暂停/恢复录制” */
+        if (nativeActionReady && quickActionsEnabled) {
+            final int flags = lastActionFlags;
+            final boolean streaming = (flags & ACTION_FLAG_STREAMING) != 0;
+            final boolean recording = (flags & ACTION_FLAG_RECORDING) != 0;
+            final boolean recPaused = (flags & ACTION_FLAG_RECORDING_PAUSED) != 0;
+            final boolean recPauseable = (flags & ACTION_FLAG_RECORDING_PAUSEABLE) != 0;
+            final boolean replayActive = (flags & ACTION_FLAG_REPLAY_ACTIVE) != 0;
+
+            final String streamLabel = lctx.getString(streaming
+                    ? R.string.obs_keepalive_action_stop_stream
+                    : R.string.obs_keepalive_action_start_stream);
+            b.addAction(new Notification.Action.Builder(
+                    null, streamLabel, buildActionPendingIntent(INTENT_ACTION_TOGGLE_STREAM, 101)).build());
+
+            final String recordLabel = lctx.getString(recording
+                    ? R.string.obs_keepalive_action_stop_record
+                    : R.string.obs_keepalive_action_start_record);
+            b.addAction(new Notification.Action.Builder(
+                    null, recordLabel, buildActionPendingIntent(INTENT_ACTION_TOGGLE_RECORD, 102)).build());
+
+            if (replayActive) {
+                final String replayLabel = lctx.getString(R.string.obs_keepalive_action_save_replay);
+                b.addAction(new Notification.Action.Builder(
+                        null, replayLabel, buildActionPendingIntent(INTENT_ACTION_SAVE_REPLAY, 104)).build());
+            } else if (recording && recPauseable) {
+                final String pauseLabel = lctx.getString(recPaused
+                        ? R.string.obs_keepalive_action_resume_record
+                        : R.string.obs_keepalive_action_pause_record);
+                b.addAction(new Notification.Action.Builder(
+                        null, pauseLabel, buildActionPendingIntent(INTENT_ACTION_TOGGLE_PAUSE, 103)).build());
+            }
+        }
         return b.build();
     }
 
