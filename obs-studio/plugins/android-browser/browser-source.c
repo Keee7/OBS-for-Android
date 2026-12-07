@@ -24,7 +24,7 @@ struct browser_source {
 	uint32_t width, height, fps;
 	char *url, *css;
 	bool reroute_audio, desktop_mode, fit_width;
-	bool showing;
+	bool shutdown, restart_when_active, showing;
 	bool dirty, reload;
 	int status; /* 0 starting, 1 receiving frames, 2 retrying */
 	uint64_t next_frame, last_video_frame, retry_at, started_at, host_check_at;
@@ -268,9 +268,13 @@ static void update(void *data, obs_data_t *settings)
 			blog(LOG_WARNING, "android-browser: failed to create audio pump thread");
 		}
 	}
-	if (s->fps != (uint32_t)fps)
+	const uint32_t custom_fps = obs_data_get_bool(settings, "fps_custom") ? (uint32_t)fps : 0;
+	if (s->fps != custom_fps) {
 		s->next_frame = 0;
-	s->fps = (uint32_t)fps;
+	}
+	s->fps = custom_fps;
+	s->shutdown = obs_data_get_bool(settings, "shutdown");
+	s->restart_when_active = obs_data_get_bool(settings, "restart_when_active");
 	const bool audioActive = reroute && s->audio_thread_started;
 	pthread_mutex_unlock(&s->mutex);
 	obs_source_set_audio_active(s->source, audioActive);
@@ -488,7 +492,7 @@ static void render(void *data, gs_effect_t *effect)
 		s->dirty = false;
 	}
 	const uint64_t now = os_gettime_ns();
-	if (!s->host && now >= s->retry_at) {
+	if (!s->host && (!s->shutdown || s->showing) && now >= s->retry_at) {
 		open_capture(s, now);
 	}
 
@@ -535,7 +539,7 @@ static void set_visible(struct browser_source *s, bool visible)
 {
 	pthread_mutex_lock(&s->mutex);
 	s->showing = visible;
-	if (s->host) {
+	if (s->host && (!s->shutdown || visible)) {
 		browser_host_set_visible(s->host, visible);
 	}
 	pthread_mutex_unlock(&s->mutex);
@@ -551,21 +555,36 @@ static void hide(void *data)
 	set_visible(data, false);
 }
 
+static void activate(void *data)
+{
+	struct browser_source *s = data;
+	pthread_mutex_lock(&s->mutex);
+	if (s->restart_when_active && s->host && !s->dirty) {
+		s->reload = true;
+	}
+	pthread_mutex_unlock(&s->mutex);
+}
+
 static void tick(void *data, float seconds)
 {
 	UNUSED_PARAMETER(seconds);
 	struct browser_source *s = data;
 	const uint64_t now = os_gettime_ns();
 	pthread_mutex_lock(&s->mutex);
+	const bool should_close = s->host && s->shutdown && !s->showing;
 	const bool check_host = s->host && !s->dirty && now >= s->host_check_at;
 	pthread_mutex_unlock(&s->mutex);
-	if (!check_host) {
+	if (!should_close && !check_host) {
 		return;
 	}
 
 	obs_enter_graphics();
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty && now >= s->host_check_at) {
+	if (s->host && s->shutdown && !s->showing) {
+		close_graphics(s);
+		s->retry_at = 0;
+		s->status = 0;
+	} else if (s->host && !s->dirty && now >= s->host_check_at) {
 		s->host_check_at = now + 1000000000ULL;
 		if (browser_host_failed(s->host)) {
 			blog(LOG_WARNING, "android-browser: WebView host failed; retrying");
@@ -629,6 +648,9 @@ static void defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "fps", 30);
 	obs_data_set_default_bool(settings, "desktop_mode", false);
 	obs_data_set_default_bool(settings, "fit_width", false);
+	obs_data_set_default_bool(settings, "shutdown", false);
+	obs_data_set_default_bool(settings, "restart_when_active", false);
+	obs_data_set_default_bool(settings, "fps_custom", false);
 	obs_data_set_default_bool(settings, "reroute_audio", false);
 }
 static bool refresh(obs_properties_t *props, obs_property_t *property, void *data)
@@ -653,6 +675,13 @@ static bool is_local_file_modified(obs_properties_t *props, obs_property_t *prop
 	obs_property_set_visible(local_file, enabled);
 	return true;
 }
+static bool fps_custom_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_set_visible(obs_properties_get(props, "fps"), obs_data_get_bool(settings, "fps_custom"));
+	return true;
+}
+
 static obs_properties_t *properties(void *data)
 {
 	obs_properties_t *p = obs_properties_create();
@@ -661,8 +690,10 @@ static obs_properties_t *properties(void *data)
 		pthread_mutex_lock(&s->mutex);
 		int status = s->status;
 		pthread_mutex_unlock(&s->mutex);
-		const char *key = status == 1 ? "StatusReceiving" : status == 2 ? "StatusRetrying" : "StatusStarting";
-		obs_properties_add_text(p, "browser_status", obs_module_text(key), OBS_TEXT_INFO);
+		if (status != 1) {
+			const char *key = status == 2 ? "StatusRetrying" : "StatusStarting";
+			obs_properties_add_text(p, "browser_status", obs_module_text(key), OBS_TEXT_INFO);
+		}
 	}
 	obs_property_t *local = obs_properties_add_bool(p, "is_local_file", obs_module_text("LocalFile"));
 	obs_property_set_modified_callback(local, is_local_file_modified);
@@ -680,6 +711,8 @@ static obs_properties_t *properties(void *data)
 	obs_properties_add_text(p, "url", obs_module_text("URL"), OBS_TEXT_DEFAULT);
 	obs_properties_add_int(p, "width", obs_module_text("Width"), 1, 4096, 1);
 	obs_properties_add_int(p, "height", obs_module_text("Height"), 1, 4096, 1);
+	obs_property_t *fps = obs_properties_add_bool(p, "fps_custom", obs_module_text("CustomFrameRate"));
+	obs_property_set_modified_callback(fps, fps_custom_modified);
 	obs_properties_add_int(p, "fps", obs_module_text("FPS"), 1, 60, 1);
 	obs_property_t *desktop = obs_properties_add_bool(p, "desktop_mode", obs_module_text("DesktopMode"));
 	obs_property_set_long_description(desktop, obs_module_text("DesktopMode.Description"));
@@ -688,6 +721,8 @@ static obs_properties_t *properties(void *data)
 	obs_property_t *audio = obs_properties_add_bool(p, "reroute_audio", obs_module_text("RerouteAudio"));
 	obs_property_set_long_description(audio, obs_module_text("RerouteAudio.Description"));
 	obs_properties_add_text(p, "css", obs_module_text("CSS"), OBS_TEXT_MULTILINE);
+	obs_properties_add_bool(p, "shutdown", obs_module_text("ShutdownSourceNotVisible"));
+	obs_properties_add_bool(p, "restart_when_active", obs_module_text("RefreshBrowserActive"));
 	obs_properties_add_button2(p, "refresh", obs_module_text("Refresh"), refresh, data);
 	return p;
 }
@@ -707,6 +742,7 @@ static struct obs_source_info info = {
 	.get_properties = properties,
 	.show = show,
 	.hide = hide,
+	.activate = activate,
 	.mouse_click = mouse_click,
 	.mouse_move = mouse_move,
 	.mouse_wheel = mouse_wheel,
