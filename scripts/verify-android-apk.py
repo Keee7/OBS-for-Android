@@ -38,7 +38,8 @@ IMPORTED = {
     'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_app_context',
                            'obs_android_set_storage_open'},
     'android-screen.so': {'obs_android_screen_request_consent', 'obs_android_screen_open_dev_settings',
-                          'obs_source_draw_async_frame', 'obs_android_get_java_vm', 'obs_android_get_app_context'},
+                          'obs_source_draw_async_frame', 'obs_android_get_java_vm', 'obs_android_get_app_context',
+                          'AImageReader_acquireNextImageAsync', 'gs_android_external_texture_render_fenced'},
     'android-mediacodec.so': {'gs_android_encoder_surface_create', 'gs_android_encoder_surface_submit'},
     'android-browser.so': {'obs_android_get_java_vm', 'obs_android_get_app_context',
                            'gs_android_external_texture_render_fenced'},
@@ -48,7 +49,7 @@ PERMISSIONS = {'android.permission.INTERNET', 'android.permission.RECORD_AUDIO',
 CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/studio/ObsBrowserHost;',
            b'Lcom/obsproject/studio/ObsStorageHost;', b'Lcom/obsproject/studio/ObsProjectionHost;',
            b'Lcom/obsproject/studio/ObsProjectionConsentActivity;', b'Lcom/obsproject/studio/ObsProjectionAudio;',
-           b'Lcom/obsproject/studio/ObsProjectionSession;', b'Lcom/obsproject/studio/ObsScreenGpuHost;',
+           b'Lcom/obsproject/studio/ObsProjectionSession;',
            b'Lcom/obsproject/studio/ObsCameraHost;',
            b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
 

@@ -5,7 +5,7 @@
 ## 1. 已内置的底层性能优化
 
 * **局部脏区合成**：Android RHI BackingStore 支持局部脏区合并上传，配合快照化的 `VolumeMeter`、`MediaControls` 与 `AbsoluteSlider` 局部重绘，大幅减少了界面空闲与高音量跳动时的无谓重绘开销。
-* **纯 GPU 链路**：屏幕采集（`SurfaceTexture`）、安卓浏览器透明叠加（`AHardwareBuffer`）、媒体源硬解（`MediaCodec Surface`）与编码输出（`EGL Surface`）全程走 GPU 零拷贝通道。
+* **GPU 视频链路**：屏幕采集和安卓浏览器通过 `AHardwareBuffer` 将画面交给 GPU。媒体源硬解和编码输出分别使用 `MediaCodec Surface` 和 `EGL Surface`。
 
 ## 2. 实用调优清单（按收益排序）
 

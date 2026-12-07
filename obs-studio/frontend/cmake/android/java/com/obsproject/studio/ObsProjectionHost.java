@@ -159,7 +159,6 @@ public final class ObsProjectionHost {
      */
     private static volatile ObsProjectionSession<Surface> session;
     private static volatile Surface captureSurface;
-    private static boolean ownsCaptureSurface;
     private static volatile int captureFps = 0;
 
     private static void applySurfaceFrameRate(Surface s, int fps) {
@@ -421,8 +420,7 @@ public final class ObsProjectionHost {
      * On scene activation or rotation, reuse it via resize()/setSurface().
      * Failure details are available through captureError() and describe().
      */
-    public static synchronized boolean startCapture(Context ctx, Surface s, int w, int h, int dpi,
-                                                    boolean takeOwnership) {
+    public static synchronized boolean startCapture(Context ctx, Surface s, int w, int h, int dpi) {
         if (projection == null) {
             lastError = "startCapture：没有令牌，建不了投影面（先走同意框）";
             Log.e(TAG, lastError);
@@ -455,14 +453,7 @@ public final class ObsProjectionHost {
         lastAction = "VirtualDisplay 已创建 " + w + "x" + h + "@" + dpi;
         Log.i(TAG, lastAction);
         captureSurface = s;
-        ownsCaptureSurface = takeOwnership;
         return true;
-    }
-
-    /** Detach only the caller's surface, never a newer or unrelated capture. */
-    public static synchronized void stopCaptureForSurface(Surface surface) {
-        if (surface != null && captureSurface == surface)
-            stopCapture("GPU surface closed");
     }
 
     /** Pause delivery while retaining the one display allocated to this consent. */
@@ -482,10 +473,8 @@ public final class ObsProjectionHost {
 
     private static void releaseCaptureSurface() {
         Surface old = captureSurface;
-        boolean owned = ownsCaptureSurface;
         captureSurface = null;
-        ownsCaptureSurface = false;
-        if (old != null && owned) old.release();
+        if (old != null) old.release();
     }
 
     private static void releaseDisplay() {

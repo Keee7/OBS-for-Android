@@ -5,7 +5,7 @@ Sustained mobile broadcasting pushes SoC thermals and battery hard. Combining OB
 ## 1. Built-In Engine Optimizations
 
 * **Partial Dirty-Region Compositing**: Android RHI `BackingStore` coalesces dirty regions for partial uploads alongside snapshot-optimized `VolumeMeter`, `MediaControls`, and `AbsoluteSlider` widgets, cutting idle and active-mixer CPU usage.
-* **End-to-End GPU Zero-Copy**: Screen Capture (`SurfaceTexture`), Android Browser (`AHardwareBuffer`), MediaCodec Surface decode, and MediaCodec EGL Surface encode stay on GPU memory throughout.
+* **GPU video paths** use `AHardwareBuffer` for Screen Capture and Android Browser frames, a MediaCodec Surface for hardware decoding, and an EGL Surface for hardware encoding.
 
 ## 2. High-Impact Tuning Checklist
 
