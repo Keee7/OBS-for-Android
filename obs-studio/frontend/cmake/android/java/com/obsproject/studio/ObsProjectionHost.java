@@ -159,6 +159,7 @@ public final class ObsProjectionHost {
      */
     private static volatile ObsProjectionSession<Surface> session;
     private static volatile Surface captureSurface;
+    private static boolean ownsCaptureSurface;
     private static volatile int captureFps = 0;
 
     private static void applySurfaceFrameRate(Surface s, int fps) {
@@ -420,7 +421,8 @@ public final class ObsProjectionHost {
      * On scene activation or rotation, reuse it via resize()/setSurface().
      * Failure details are available through captureError() and describe().
      */
-    public static synchronized boolean startCapture(Context ctx, Surface s, int w, int h, int dpi) {
+    public static synchronized boolean startCapture(Context ctx, Surface s, int w, int h, int dpi,
+                                                    boolean takeOwnership) {
         if (projection == null) {
             lastError = "startCapture：没有令牌，建不了投影面（先走同意框）";
             Log.e(TAG, lastError);
@@ -439,7 +441,6 @@ public final class ObsProjectionHost {
             // Android 14+: one createVirtualDisplay per consent, including scene reactivation.
             // Resizing/replacing an ImageReader must reuse that display.
             session.attach(s, w, h, (dpi > 0) ? dpi : 160);
-            captureSurface = s;
             applySurfaceFrameRate(s, captureFps);
         } catch (Throwable t) {
             final String error = "屏幕投影启动失败: " + t + "。请停用并重新启用屏幕源，重新授权共享。";
@@ -453,6 +454,8 @@ public final class ObsProjectionHost {
         lastError = "<none>";
         lastAction = "VirtualDisplay 已创建 " + w + "x" + h + "@" + dpi;
         Log.i(TAG, lastAction);
+        captureSurface = s;
+        ownsCaptureSurface = takeOwnership;
         return true;
     }
 
@@ -473,18 +476,27 @@ public final class ObsProjectionHost {
             Log.e(TAG, lastError, t);
             stopProjection("暂停投影面失败");
         }
-        captureSurface = null;
+        releaseCaptureSurface();
         Log.i(TAG, "投影面已暂停，保留同一授权的显示（" + why + "）");
+    }
+
+    private static void releaseCaptureSurface() {
+        Surface old = captureSurface;
+        boolean owned = ownsCaptureSurface;
+        captureSurface = null;
+        ownsCaptureSurface = false;
+        if (old != null && owned) old.release();
     }
 
     private static void releaseDisplay() {
         ObsProjectionSession<Surface> old = session;
         session = null;
-        captureSurface = null;
         try {
             if (old != null) old.release();
         } catch (Throwable t) {
             Log.e(TAG, "释放投影显示失败", t);
+        } finally {
+            releaseCaptureSurface();
         }
     }
 

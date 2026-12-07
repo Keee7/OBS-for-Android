@@ -24,13 +24,14 @@ struct Projection {
 	GlobalClass cls;
 	jmethodID has_consent, release_consent, size, start, stop, error, fps;
 	jmethodID set_touches, can_control_touches, get_touches, refresh_rate;
+	jmethodID release_surface = nullptr;
 
 	explicit Projection(const Env &env)
 		: cls(env, "com.obsproject.studio.ObsProjectionHost"),
 		  has_consent(method(env, cls.value, "hasProjection", "()Z")),
 		  release_consent(method(env, cls.value, "stopProjection", "(Ljava/lang/String;)Z")),
 		  size(method(env, cls.value, "captureSize", "(Landroid/content/Context;)[I")),
-		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;III)Z")),
+		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;IIIZ)Z")),
 		  stop(method(env, cls.value, "stopCapture", "(Ljava/lang/String;)V")),
 		  error(method(env, cls.value, "captureError", "()Ljava/lang/String;")),
 		  fps(method(env, cls.value, "setCaptureFrameRate", "(I)V")),
@@ -39,6 +40,9 @@ struct Projection {
 		  get_touches(method(env, cls.value, "getTouchCursorState", "(Landroid/content/Context;)I")),
 		  refresh_rate(method(env, cls.value, "getDisplayRefreshRate", "(Landroid/content/Context;)F"))
 	{
+		jclass surface = env->FindClass("android/view/Surface");
+		if (!env.failed())
+			release_surface = method(env, surface, "release", "()V", true);
 	}
 };
 
@@ -192,7 +196,7 @@ bool screen_jni_start_display(void *native_window)
 {
 	Env env;
 	const auto *host = projection(env);
-	if (!host || !host->start || !native_window)
+	if (!host || !host->start || !host->release_surface || !native_window)
 		return false;
 	auto *window = static_cast<ANativeWindow *>(native_window);
 	const jint width = ANativeWindow_getWidth(window);
@@ -200,12 +204,19 @@ bool screen_jni_start_display(void *native_window)
 	jint size[3];
 	const jint dpi = get_size(env, *host, size) && size[2] > 0 ? size[2] : 0;
 	jobject surface = ANativeWindow_toSurface(env.get(), window);
-	if (env.failed() || !surface)
+	bool started = false;
+	if (!env.failed() && surface) {
+		const auto ok = env->CallStaticBooleanMethod(host->cls.value, host->start, env.context(), surface, width,
+							    height, dpi, JNI_TRUE);
+		started = !env.failed() && ok;
+	}
+	if (!surface)
 		return false;
-	const auto ok = env->CallStaticBooleanMethod(host->cls.value, host->start, env.context(), surface, width,
-						     height, dpi);
-	const bool started = !env.failed() && ok;
-	// The projection session holds the Java Surface after a successful call.
+	// Ownership transfers only when the host attaches the surface successfully.
+	if (!started) {
+		env->CallVoidMethod(surface, host->release_surface);
+		env.failed();
+	}
 	const auto ref = env->GetObjectRefType(surface);
 	if (ref == JNIGlobalRefType)
 		env->DeleteGlobalRef(surface);

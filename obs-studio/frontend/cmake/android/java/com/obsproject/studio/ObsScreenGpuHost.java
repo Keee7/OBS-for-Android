@@ -38,7 +38,7 @@ public final class ObsScreenGpuHost {
         ObsScreenGpuHost host = null;
         try {
             host = new ObsScreenGpuHost(id, width, height);
-            if (ObsProjectionHost.startCapture(context, host.surface, width, height, dpi)) return host;
+            if (ObsProjectionHost.startCapture(context, host.surface, width, height, dpi, false)) return host;
         } catch (RuntimeException e) {
             Log.e(TAG, "GPU projection setup failed", e);
         }
