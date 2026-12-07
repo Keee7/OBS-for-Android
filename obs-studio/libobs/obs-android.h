@@ -229,64 +229,6 @@ EXPORT bool obs_android_screen_ready(void);
 EXPORT int obs_android_screen_request_consent(void);
 EXPORT bool obs_android_screen_open_dev_settings(void);
 
-/* Browser host: opaque per-source handles. create/update/destroy are called on the
- * OBS graphics thread; UI work is queued by the host and never waited for. */
-struct obs_android_browser_host {
-	void *(*create)(uint32_t texture, uint32_t width, uint32_t height, const char *url, const char *css,
-			bool transparent, bool reroute_audio, bool desktop_mode, bool fit_width);
-	/* Reader mode, selected by create(texture = 0): instead of binding a
-	 * SurfaceTexture, the host hands over the compositor's own buffers. Returns
-	 * the AHardwareBuffer* of the newest frame, valid until the next call, or NULL
-	 * when nothing new arrived. Called on the graphics thread, GL context current;
-	 * the caller samples it through an EGLImage, so no pixel is ever copied on the
-	 * CPU. */
-	void *(*take_buffer)(void *handle);
-	int (*update)(void *handle, float transform[16]);
-	void (*reload)(void *handle);
-	void (*go_back)(void *handle);
-	void (*set_visible)(void *handle, bool visible);
-	/* action: 0 down, 1 up, 2 move, 3 cancel */
-	void (*touch)(void *handle, int x, int y, int action);
-	/* action: 0 begin, 1 move, 2 end, 3 cancel (2-finger pinch/pan) */
-	void (*touch_multi)(void *handle, int action, int x0, int y0, int x1, int y1);
-	void (*right_click)(void *handle, int x, int y);
-	void (*wheel)(void *handle, int x, int y, int dx, int dy);
-	void (*destroy)(void *handle);
-	/* Drain up to max_frames of interleaved int16 PCM from this browser instance.
-	 * Returns frames written (0 when silent/empty). Out params receive format. */
-	uint32_t (*read_audio)(void *handle, int16_t *out, uint32_t max_frames, uint32_t *sample_rate,
-			       uint32_t *channels);
-};
-EXPORT void obs_android_set_browser_host(const struct obs_android_browser_host *host);
-EXPORT void *obs_android_browser_create(uint32_t texture, uint32_t width, uint32_t height, const char *url,
-					const char *css, bool transparent, bool reroute_audio, bool desktop_mode,
-					bool fit_width);
-/* PCM is interleaved stereo and belongs to the host until the callback returns.
- * Only enqueue or copy it in the callback. Destroying the host waits for in-flight callbacks. */
-typedef void (*obs_android_browser_audio_cb)(void *param, const int16_t *pcm, uint32_t frames, uint32_t rate);
-typedef void *(*obs_android_browser_create_with_audio_fn)(uint32_t texture, uint32_t width, uint32_t height,
-							 const char *url, const char *css, bool transparent,
-							 bool desktop_mode, bool fit_width,
-							 obs_android_browser_audio_cb cb, void *param);
-EXPORT void obs_android_set_browser_audio_factory(obs_android_browser_create_with_audio_fn create);
-EXPORT void *obs_android_browser_create_with_audio(uint32_t texture, uint32_t width, uint32_t height, const char *url,
-						   const char *css, bool transparent, bool desktop_mode,
-						   bool fit_width, obs_android_browser_audio_cb cb, void *param);
-/* Reader mode only; see the host struct. */
-EXPORT void *obs_android_browser_take_buffer(void *handle);
-/* -1: failed; 0: no new frame; 1: matrix updated. */
-EXPORT int obs_android_browser_update(void *handle, float transform[16]);
-EXPORT void obs_android_browser_reload(void *handle);
-EXPORT void obs_android_browser_go_back(void *handle);
-EXPORT void obs_android_browser_set_visible(void *handle, bool visible);
-EXPORT void obs_android_browser_touch(void *handle, int x, int y, int action);
-EXPORT void obs_android_browser_touch_multi(void *handle, int action, int x0, int y0, int x1, int y1);
-EXPORT void obs_android_browser_right_click(void *handle, int x, int y);
-EXPORT void obs_android_browser_wheel(void *handle, int x, int y, int dx, int dy);
-EXPORT void obs_android_browser_destroy(void *handle);
-EXPORT uint32_t obs_android_browser_read_audio(void *handle, int16_t *out, uint32_t max_frames,
-					       uint32_t *sample_rate, uint32_t *channels);
-
 /* File descriptors returned by this host transfer to libobs (fclose owns them). */
 EXPORT void obs_android_set_storage_open(int (*open_document)(const char *, const char *));
 EXPORT int obs_android_storage_open(const char *uri, const char *mode);

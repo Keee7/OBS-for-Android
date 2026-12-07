@@ -48,7 +48,6 @@
 #endif
 
 #ifdef __ANDROID__
-#include "widgets/OBSAndroidBrowser.hpp"
 #include "widgets/OBSAndroidAudio.hpp"
 #include "widgets/OBSAndroidKeepAlive.hpp" // 前台保活服务语言同步
 #include "widgets/OBSAndroidPath.hpp" // openUrl(本地路径) 的 Android 替代
@@ -2185,7 +2184,6 @@ void OBSApp::applicationShutdown() noexcept
 	if (libobs_initialized) {
 		obs_shutdown();
 #ifdef __ANDROID__
-		OBSAndroidBrowserShutdown();
 		OBSAndroidAudioShutdown();
 #endif
 		libobs_initialized = false;
