@@ -32,10 +32,13 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.UserAgentMetadata;
+import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 import org.json.JSONObject;
+import org.json.JSONException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.io.ByteArrayInputStream;
@@ -46,7 +49,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
+import java.net.URI;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Set;
 import java.util.Map;
 
 /** One offscreen browser per OBS source. No MediaProjection or CPU frame copy. */
@@ -184,17 +190,150 @@ public final class ObsBrowserHost {
     private long nativeAudioSink;
     private short[] audioPacket;
     private final boolean audioReroute;
-    private static boolean nativePcmEnabled;
+    private static boolean nativeCallbacksEnabled;
 
-    private static synchronized void setNativePcmEnabled(boolean enabled) {
-        nativePcmEnabled = enabled;
+    private static synchronized void setNativeCallbacksEnabled(boolean enabled) {
+        nativeCallbacksEnabled = enabled;
     }
 
     private static native void nativeOnPcm(long sink, short[] pcm, int frames, int sampleRate);
 
     private static synchronized void sendPcm(long sink, short[] pcm, int frames, int sampleRate) {
-        if (nativePcmEnabled)
+        if (nativeCallbacksEnabled)
             nativeOnPcm(sink, pcm, frames, sampleRate);
+    }
+
+    private static native boolean nativePageQuery(long session, int id, int method, String name);
+
+    private static synchronized boolean requestPageQuery(long session, int id, int method, String name) {
+        return nativeCallbacksEnabled && nativePageQuery(session, id, method, name);
+    }
+
+    private static final String PAGE_API_SCRIPT = """
+            (() => {
+                if (window !== window.top) return;
+                const wire = window.__obsPageQuery;
+                if (!wire) return;
+                const queries = ['getControlLevel', 'getStatus', 'getCurrentScene', 'getScenes',
+                                 'getCurrentTransition', 'getTransitions', 'getCurrentSceneCollection'];
+                const actions = ['saveReplayBuffer', 'startReplayBuffer', 'stopReplayBuffer', 'setCurrentScene',
+                                 'setCurrentTransition', 'startStreaming', 'stopStreaming', 'startRecording',
+                                 'stopRecording', 'pauseRecording', 'unpauseRecording', 'startVirtualcam',
+                                 'stopVirtualcam'];
+                const callbacks = new Map();
+                let sequence = 0;
+                wire.onmessage = event => {
+                    const { id, value } = JSON.parse(event.data);
+                    const callback = callbacks.get(id);
+                    callbacks.delete(id);
+                    if (callback) callback(value);
+                };
+                const api = {};
+                queries.forEach((name, method) => {
+                    api[name] = callback => {
+                        if (typeof callback !== 'function' || callbacks.size >= 16) return;
+                        const id = ++sequence;
+                        callbacks.set(id, callback);
+                        setTimeout(() => callbacks.delete(id), 3000);
+                        wire.postMessage(JSON.stringify({ id, method }));
+                    };
+                });
+                actions.forEach((action, index) => {
+                    api[action] = name => {
+                        if ((action === 'setCurrentScene' || action === 'setCurrentTransition')
+                                && typeof name !== 'string') return;
+                        wire.postMessage(JSON.stringify({ id: ++sequence, method: queries.length + index, name }));
+                    };
+                });
+                window.obsstudio = api;
+            })();
+            """;
+
+    private static String pageOrigin(String url) {
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || uri.getRawUserInfo() != null)
+                return null;
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            host = host.toLowerCase(Locale.ROOT);
+            boolean loopback = host.equals("localhost") || host.equals("127.0.0.1") || host.equals("[::1]");
+            if (!scheme.equals("https") && !(scheme.equals("http") && loopback))
+                return null;
+            int port = uri.getPort();
+            if (port == 0 || port > 65535)
+                return null;
+            return scheme + "://" + host
+                    + (port < 0 || port == (scheme.equals("https") ? 443 : 80) ? "" : ":" + port);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private void installPageApi(WebView view, String target) {
+        String origin = pageOrigin(target);
+        if (session == 0 || origin == null
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+            return;
+
+        Set<String> allowed = Collections.singleton(origin);
+        WebViewCompat.addWebMessageListener(view, "__obsPageQuery", allowed,
+                (sender, message, sourceOrigin, mainFrame, reply) -> {
+                    if (closed || pagePermissionsRevoked || sender != web || !mainFrame
+                            || !origin.equals(pageOrigin(sourceOrigin.toString())))
+                        return;
+                    String data = message.getData();
+                    if (data == null || data.length() > 16384)
+                        return;
+                    try {
+                        JSONObject request = new JSONObject(data);
+                        int clientId = request.getInt("id");
+                        int method = request.getInt("method");
+                        if (pendingPageQueries.size() >= 16) {
+                            postPageResult(reply, clientId, "null");
+                            return;
+                        }
+                        int id = ++pageQueryId;
+                        pendingPageQueries.put(id, new PageReply(reply, clientId));
+                        if (requestPageQuery(session, id, method, request.optString("name", null))) {
+                            ui.postDelayed(() -> pendingPageQueries.remove(id), 3000);
+                        } else {
+                            pendingPageQueries.remove(id);
+                            postPageResult(reply, clientId, "null");
+                        }
+                    } catch (JSONException ignored) {
+                        // Ignore messages outside the OBS query protocol.
+                    }
+                });
+        WebViewCompat.addDocumentStartJavaScript(view, PAGE_API_SCRIPT, allowed);
+    }
+
+    private static final class PageReply {
+        final JavaScriptReplyProxy proxy;
+        final int clientId;
+
+        PageReply(JavaScriptReplyProxy proxy, int clientId) {
+            this.proxy = proxy;
+            this.clientId = clientId;
+        }
+    }
+
+    private static void postPageResult(JavaScriptReplyProxy proxy, int id, String json) {
+        proxy.postMessage("{\"id\":" + id + ",\"value\":" + (json == null ? "null" : json) + "}");
+    }
+
+    private void pageQueryResult(int id, String json) {
+        ui.post(() -> {
+            PageReply reply = pendingPageQueries.remove(id);
+            if (!closed && !pagePermissionsRevoked && reply != null)
+                postPageResult(reply.proxy, reply.clientId, json);
+        });
+    }
+
+    private void revokePagePermissions() {
+        pagePermissionsRevoked = true;
     }
 
     private final class AudioBridge {
@@ -236,6 +375,10 @@ public final class ObsBrowserHost {
             }
         }
     }
+    private final long session;
+    private final Map<Integer, PageReply> pendingPageQueries = new HashMap<>();
+    private int pageQueryId;
+    private volatile boolean pagePermissionsRevoked;
     private final Surface surface;
     private final int width, height;
     private final String url, css;
@@ -259,13 +402,14 @@ public final class ObsBrowserHost {
     private static final Pattern CHROME_VERSION_PATTERN = Pattern.compile("Chrome/\\d+(?:\\.\\d+)*");
 
     private ObsBrowserHost(Context context, Surface surface, int width, int height, String url, String css,
-                           boolean desktopMode, boolean fitWidth, long audioSink) {
+                           boolean desktopMode, boolean fitWidth, long session, boolean audioReroute) {
         this.context = context.getApplicationContext();
         String cleanUrl = url == null ? "" : url.trim();
         this.width = width; this.height = height; this.url = cleanUrl; this.css = css;
         this.surface = surface;
-        this.nativeAudioSink = audioSink;
-        this.audioReroute = audioSink != 0;
+        this.session = session;
+        this.nativeAudioSink = audioReroute ? session : 0;
+        this.audioReroute = audioReroute;
         this.desktopMode = desktopMode;
         this.fitWidth = fitWidth;
         if (cleanUrl.regionMatches(true, 0, "content://", 0, 10)) {
@@ -284,10 +428,10 @@ public final class ObsBrowserHost {
         ui.post(this::startOnUi);
     }
     public static ObsBrowserHost create(Context context, Surface surface, int width, int height,
-                                        String url, String css, boolean desktopMode, boolean fitWidth, long audioSink) {
+                                        String url, String css, boolean desktopMode, boolean fitWidth, long session, boolean audioReroute) {
         if (context == null || surface == null || width <= 0 || height <= 0) return null;
         try {
-            return new ObsBrowserHost(context, surface, width, height, url, css, desktopMode, fitWidth, audioSink);
+            return new ObsBrowserHost(context, surface, width, height, url, css, desktopMode, fitWidth, session, audioReroute);
         } catch (RuntimeException e) {
             Log.e(TAG, "Browser creation failed", e);
             return null;
@@ -574,6 +718,7 @@ public final class ObsBrowserHost {
                 : (url == null || url.isEmpty() ? "about:blank" : url);
         if (!visible)
             web.onPause();
+        installPageApi(web, loadTarget);
         web.loadUrl(loadTarget);
     }
     public boolean hasFailed() {
@@ -766,6 +911,7 @@ public final class ObsBrowserHost {
         });
     }
     private void cleanupUi() {
+        pendingPageQueries.clear();
         if (web != null) { touching = false; multiTouching = false; if (container != null) container.removeView(web); web.destroy(); web = null; }
         if (presentation != null) { try { presentation.dismiss(); } catch (RuntimeException e) { Log.w(TAG, "Presentation dismiss failed", e); } presentation = null; }
         if (display != null) { display.release(); display = null; }

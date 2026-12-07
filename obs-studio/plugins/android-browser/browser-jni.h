@@ -13,9 +13,10 @@ struct browser_host;
 typedef void (*browser_audio_cb)(void *param, const int16_t *pcm, uint32_t frames, uint32_t rate);
 
 struct browser_host *browser_host_create(struct ANativeWindow *window, int width, int height, const char *url,
-					 const char *css, bool desktop_mode, bool fit_width, browser_audio_cb audio,
-					 void *param);
+					 const char *css, bool desktop_mode, bool fit_width, int page_permissions,
+					 browser_audio_cb audio, void *param);
 void browser_jni_shutdown(void);
+void browser_host_revoke_page_permissions(struct browser_host *host);
 void browser_host_destroy(struct browser_host *host);
 bool browser_host_failed(struct browser_host *host);
 void browser_host_reload(struct browser_host *host);

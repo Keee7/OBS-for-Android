@@ -26,6 +26,7 @@ struct browser_source {
 	bool reroute_audio, desktop_mode, fit_width;
 	bool shutdown, restart_when_active, showing;
 	bool dirty, reload;
+	int page_permissions;
 	int status; /* 0 starting, 1 receiving frames, 2 retrying */
 	uint64_t next_frame, last_video_frame, retry_at, started_at, host_check_at;
 	gs_android_external_texture_t *external;
@@ -236,9 +237,14 @@ static void update(void *data, obs_data_t *settings)
 	const bool reroute = obs_data_get_bool(settings, "reroute_audio");
 	const bool desktop_mode = obs_data_get_bool(settings, "desktop_mode");
 	const bool fit_width = obs_data_get_bool(settings, "fit_width");
+	const int64_t requested_permissions = obs_data_get_int(settings, "webpage_control_level");
+	const int permissions = requested_permissions >= 0 && requested_permissions <= 5 ? (int)requested_permissions : 0;
 	pthread_mutex_lock(&s->mutex);
+	if (s->host && (s->page_permissions != permissions || strcmp(s->url, target_url) != 0 ||
+			s->desktop_mode != desktop_mode || s->fit_width != fit_width))
+		browser_host_revoke_page_permissions(s->host);
 	if (!s->url || s->width != w || s->height != h || strcmp(s->url, target_url) || strcmp(s->css, css) ||
-	    s->desktop_mode != desktop_mode || s->fit_width != fit_width) {
+	    s->desktop_mode != desktop_mode || s->fit_width != fit_width || s->page_permissions != permissions) {
 		bfree(s->url);
 		bfree(s->css);
 		s->url = bstrdup(target_url);
@@ -247,6 +253,7 @@ static void update(void *data, obs_data_t *settings)
 		s->height = (uint32_t)h;
 		s->desktop_mode = desktop_mode;
 		s->fit_width = fit_width;
+		s->page_permissions = permissions;
 		s->dirty = true;
 		s->retry_at = 0;
 		s->status = 0;
@@ -404,7 +411,7 @@ static void open_capture(struct browser_source *s, uint64_t now)
 		const bool audio = s->reroute_audio && s->audio_thread_started;
 		set_audio_accepting(s, audio);
 		s->host = browser_host_create(window, s->width, s->height, s->url, s->css, s->desktop_mode,
-					      s->fit_width, audio ? queue_browser_audio : NULL, s);
+					      s->fit_width, s->page_permissions, audio ? queue_browser_audio : NULL, s);
 	}
 	if (!s->host) {
 		blog(LOG_WARNING, "android-browser: could not start the WebView capture session");
@@ -652,6 +659,7 @@ static void defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "restart_when_active", false);
 	obs_data_set_default_bool(settings, "fps_custom", false);
 	obs_data_set_default_bool(settings, "reroute_audio", false);
+	obs_data_set_default_int(settings, "webpage_control_level", 0);
 }
 static bool refresh(obs_properties_t *props, obs_property_t *property, void *data)
 {
@@ -723,6 +731,14 @@ static obs_properties_t *properties(void *data)
 	obs_properties_add_text(p, "css", obs_module_text("CSS"), OBS_TEXT_MULTILINE);
 	obs_properties_add_bool(p, "shutdown", obs_module_text("ShutdownSourceNotVisible"));
 	obs_properties_add_bool(p, "restart_when_active", obs_module_text("RefreshBrowserActive"));
+	obs_property_t *permissions = obs_properties_add_list(p, "webpage_control_level", obs_module_text("PagePermissions"),
+							     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.None"), 0);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.ReadObs"), 1);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.ReadUser"), 2);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.Basic"), 3);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.Advanced"), 4);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.All"), 5);
 	obs_properties_add_button2(p, "refresh", obs_module_text("Refresh"), refresh, data);
 	return p;
 }
