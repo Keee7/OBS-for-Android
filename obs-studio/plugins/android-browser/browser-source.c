@@ -621,8 +621,9 @@ static void defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, "is_local_file", false);
 	obs_data_set_default_string(settings, "local_file", "");
-	obs_data_set_default_string(settings, "url", "https://obsproject.com/");
-	obs_data_set_default_string(settings, "css", "");
+	obs_data_set_default_string(settings, "url", "https://obsproject.com/browser-source");
+	obs_data_set_default_string(settings, "css",
+				    "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }");
 	obs_data_set_default_int(settings, "width", 1280);
 	obs_data_set_default_int(settings, "height", 720);
 	obs_data_set_default_int(settings, "fps", 30);
