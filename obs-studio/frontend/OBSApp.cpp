@@ -431,8 +431,9 @@ void OBSApp::InitUserConfigDefaults()
 	config_set_default_bool(userConfig, "BasicWindow", "KeepScreenOnDuringCapture", true);
 	config_set_default_bool(userConfig, "BasicWindow", "NotificationQuickActions", true);
 	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsEnabled", false);
-	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsHideOnScreenCapture",
-				!obsAndroidFloatingControlsSupportsSingleAppCapture());
+	/* Android 14+ 虽支持单应用录屏，但系统 MediaProjection API 不向应用暴露用户选择了单应用还是全屏，
+	 * 因此在投影范围未知时默认全部隐藏悬浮窗以避免入画（Issue #53）；Android 14+ 单应用采集用户可手动取消勾选。 */
+	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsHideOnScreenCapture", true);
 	config_set_default_bool(userConfig, "BasicWindow", "VerticalVolumeControl", false);
 #else
 	config_set_default_bool(userConfig, "BasicWindow", "VerticalVolumeControl", true);

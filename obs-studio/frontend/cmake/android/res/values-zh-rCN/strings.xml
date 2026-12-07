@@ -22,7 +22,6 @@
     <string name="obs_keepalive_action_pause_record">暂停录制</string>
     <string name="obs_keepalive_action_resume_record">恢复录制</string>
     <string name="obs_keepalive_action_save_replay">保存回放</string>
-    <string name="obs_floating_action_settings">设置</string>
     <string name="obs_floating_short_stream">直播</string>
     <string name="obs_floating_short_stop_stream">停播</string>
     <string name="obs_floating_short_record">录制</string>

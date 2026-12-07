@@ -52,7 +52,7 @@ public final class ObsFloatingControlsHost {
     private static final float LOW_PROFILE_TUCK_ALPHA = 0.38f;
 
     private static volatile boolean desiredEnabled = false;
-    private static volatile boolean desiredHideOnScreenCapture = !supportsSingleAppCapture();
+    private static volatile boolean desiredHideOnScreenCapture = true;
     private static volatile int currentActionFlags = 0;
     private static volatile String appLocale = "";
 
@@ -72,6 +72,7 @@ public final class ObsFloatingControlsHost {
     private static boolean bubbleDragging = false;
     private static boolean lowProfileCaptureMode = false;
     private static int renderedActionFlags = -1;
+    private static boolean renderedNativeActionReady = false;
     private static String renderedLocale = "";
 
     /* 收起态悬浮球就地更新引用 */
@@ -158,6 +159,16 @@ public final class ObsFloatingControlsHost {
         });
     }
 
+    static void onNativeActionReadyChanged() {
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                if (hostView != null && appContext != null)
+                    syncVisibleContentOnMain();
+            }
+        });
+    }
+
     public static void syncState(final Context ctx, final boolean enabled,
                                  final boolean hideOnScreenCapture, final int actionFlags) {
         desiredEnabled = enabled;
@@ -191,8 +202,11 @@ public final class ObsFloatingControlsHost {
             expanded = false;
             return;
         }
-        final boolean outputActive = (currentActionFlags &
-                (ObsForegroundService.ACTION_FLAG_STREAMING | ObsForegroundService.ACTION_FLAG_RECORDING)) != 0;
+        /* 直播、录制、回放缓存均会把采集画面编码进输出，整屏投影期间一律纳入自动隐藏判定 */
+        final boolean outputActive = (currentActionFlags & (
+                ObsForegroundService.ACTION_FLAG_STREAMING
+                | ObsForegroundService.ACTION_FLAG_RECORDING
+                | ObsForegroundService.ACTION_FLAG_REPLAY_ACTIVE)) != 0;
         final boolean screenCaptureOutput = ObsProjectionHost.projectionActive() && outputActive;
         final boolean hideForScreenCapture = desiredHideOnScreenCapture && screenCaptureOutput;
         if (hideForScreenCapture) {
@@ -208,7 +222,9 @@ public final class ObsFloatingControlsHost {
 
         if (hostView == null) {
             showBubbleWindowOnMain();
-        } else if (renderedActionFlags != currentActionFlags || !appLocale.equals(renderedLocale)) {
+        } else if (renderedActionFlags != currentActionFlags
+                || renderedNativeActionReady != ObsForegroundService.isNativeActionReady()
+                || !appLocale.equals(renderedLocale)) {
             syncVisibleContentOnMain();
         }
         if (lowProfileChanged && hostView != null && !expanded && !bubbleDragging) {
@@ -500,6 +516,7 @@ public final class ObsFloatingControlsHost {
                 hostView.setAlpha(1.0f);
             }
             renderedActionFlags = currentActionFlags;
+            renderedNativeActionReady = ObsForegroundService.isNativeActionReady();
             renderedLocale = appLocale;
             wm.addView(hostView, layoutParams);
             if (!edgeTucked)
@@ -527,6 +544,7 @@ public final class ObsFloatingControlsHost {
             }
         }
         renderedActionFlags = currentActionFlags;
+        renderedNativeActionReady = ObsForegroundService.isNativeActionReady();
         renderedLocale = appLocale;
     }
 
@@ -571,6 +589,7 @@ public final class ObsFloatingControlsHost {
             panelHost = pHost;
             panelLayoutParams = wmLp;
             renderedActionFlags = currentActionFlags;
+            renderedNativeActionReady = ObsForegroundService.isNativeActionReady();
             renderedLocale = appLocale;
             wm.addView(pHost, wmLp);
 
@@ -740,7 +759,6 @@ public final class ObsFloatingControlsHost {
         PAUSE,
         RESUME,
         REPLAY,
-        SETTINGS,
         HOME,
         CLOSE
     }
@@ -852,24 +870,6 @@ public final class ObsFloatingControlsHost {
                     canvas.drawLine(ax, ay, ax + s * 0.14f, ay + s * 0.08f, paint);
                     break;
                 }
-                case SETTINGS: {
-                    /* 极简设置：三条滑块线 + 错落圆点（小尺寸下比锯齿齿轮更精致） */
-                    paint.setStyle(Paint.Style.STROKE);
-                    paint.setStrokeWidth(sw);
-                    float x0 = cx - s * 0.36f;
-                    float x1 = cx + s * 0.36f;
-                    float[] ys = {cy - s * 0.26f, cy, cy + s * 0.26f};
-                    float[] kx = {cx + s * 0.12f, cx - s * 0.14f, cx + s * 0.06f};
-                    float kr = s * 0.085f;
-                    for (int i = 0; i < 3; i++) {
-                        canvas.drawLine(x0, ys[i], x1, ys[i], paint);
-                    }
-                    paint.setStyle(Paint.Style.FILL);
-                    for (int i = 0; i < 3; i++) {
-                        canvas.drawCircle(kx[i], ys[i], kr, paint);
-                    }
-                    break;
-                }
                 case HOME: {
                     /* 返回主界面：圆角方框 + 右上拉起箭头 */
                     paint.setStyle(Paint.Style.STROKE);
@@ -902,21 +902,18 @@ public final class ObsFloatingControlsHost {
                 || bubbleDotView == null || bubbleDotBg == null) {
             return;
         }
-        final int flags = currentActionFlags;
-        final boolean streaming = (flags & ObsForegroundService.ACTION_FLAG_STREAMING) != 0;
-        final boolean recording = (flags & ObsForegroundService.ACTION_FLAG_RECORDING) != 0;
-        final boolean recPaused = (flags & ObsForegroundService.ACTION_FLAG_RECORDING_PAUSED) != 0;
-        final boolean replayActive = (flags & ObsForegroundService.ACTION_FLAG_REPLAY_ACTIVE) != 0;
+        final ObsForegroundService.QuickActionState qa =
+                ObsForegroundService.resolveQuickActionState(currentActionFlags);
 
         final int ringColor;
         final int dotColor;
-        if (streaming || (recording && !recPaused)) {
+        if (qa.streaming || (qa.recording && !qa.recPaused)) {
             ringColor = Color.argb(235, 239, 68, 68);
             dotColor = Color.rgb(239, 68, 68);
-        } else if (recording && recPaused) {
+        } else if (qa.recording && qa.recPaused) {
             ringColor = Color.argb(235, 245, 158, 11);
             dotColor = Color.rgb(245, 158, 11);
-        } else if (replayActive) {
+        } else if (qa.replayActive) {
             ringColor = Color.argb(220, 59, 130, 246);
             dotColor = Color.rgb(59, 130, 246);
         } else {
@@ -925,7 +922,7 @@ public final class ObsFloatingControlsHost {
         }
 
         bubbleOrbBg.setStroke(dp(ctx, 1.5f), ringColor);
-        final boolean showPause = recording && recPaused && !streaming;
+        final boolean showPause = qa.recording && qa.recPaused && !qa.streaming;
         bubblePauseView.setVisibility(showPause ? View.VISIBLE : View.GONE);
         bubbleLogoView.setVisibility(showPause ? View.GONE : View.VISIBLE);
 
@@ -1210,12 +1207,8 @@ public final class ObsFloatingControlsHost {
     private static void populateExpandedBar(final Context ctx, final LinearLayout bar) {
         bar.removeAllViews();
         final Context lctx = localizedContext(ctx);
-        final int flags = currentActionFlags;
-        final boolean streaming = (flags & ObsForegroundService.ACTION_FLAG_STREAMING) != 0;
-        final boolean recording = (flags & ObsForegroundService.ACTION_FLAG_RECORDING) != 0;
-        final boolean recPaused = (flags & ObsForegroundService.ACTION_FLAG_RECORDING_PAUSED) != 0;
-        final boolean recPauseable = (flags & ObsForegroundService.ACTION_FLAG_RECORDING_PAUSEABLE) != 0;
-        final boolean replayActive = (flags & ObsForegroundService.ACTION_FLAG_REPLAY_ACTIVE) != 0;
+        final ObsForegroundService.QuickActionState qa =
+                ObsForegroundService.resolveQuickActionState(currentActionFlags);
 
         final int bgIdle = Color.rgb(38, 43, 56);
         final int bgRed = Color.rgb(229, 57, 53);
@@ -1227,87 +1220,73 @@ public final class ObsFloatingControlsHost {
         if (!dockRight)
             bar.addView(createCollapseButton(ctx));
 
-        /* 1) 直播 / 停播 */
-        bar.addView(createActionCell(
-                ctx,
-                Glyph.STREAM,
-                Color.WHITE,
-                streaming ? bgRed : bgIdle,
-                lctx.getString(streaming ? R.string.obs_floating_short_stop_stream
-                        : R.string.obs_floating_short_stream),
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        triggerActionAndCollapse(ObsForegroundService.ACTION_TOGGLE_STREAM);
-                    }
-                }));
-
-        /* 2) 录制 / 停录 */
-        bar.addView(createActionCell(
-                ctx,
-                recording ? Glyph.RECORD_STOP : Glyph.RECORD_START,
-                recording ? Color.WHITE : redTint,
-                recording ? bgRed : bgIdle,
-                lctx.getString(recording ? R.string.obs_floating_short_stop_record
-                        : R.string.obs_floating_short_record),
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        triggerActionAndCollapse(ObsForegroundService.ACTION_TOGGLE_RECORD);
-                    }
-                }));
-
-        /* 3) 暂停 / 继续录制 */
-        if (recording && recPauseable) {
+        /* 与通知栏共用 nativeActionReady 状态：JNI 回调未就绪时隐藏无效的控制按钮，仅保留返回主界面与收起 */
+        if (ObsForegroundService.isNativeActionReady()) {
+            /* 1) 直播 / 停播 */
             bar.addView(createActionCell(
                     ctx,
-                    recPaused ? Glyph.RESUME : Glyph.PAUSE,
+                    Glyph.STREAM,
                     Color.WHITE,
-                    recPaused ? bgAmber : bgIdle,
-                    lctx.getString(recPaused ? R.string.obs_floating_short_resume
-                            : R.string.obs_floating_short_pause),
+                    qa.streaming ? bgRed : bgIdle,
+                    lctx.getString(qa.streaming ? R.string.obs_floating_short_stop_stream
+                            : R.string.obs_floating_short_stream),
                     new Runnable() {
                         @Override
                         public void run() {
-                            triggerActionAndCollapse(ObsForegroundService.ACTION_TOGGLE_PAUSE);
+                            triggerActionAndCollapse(qa.streamAction);
                         }
                     }));
-        }
 
-        /* 4) 保存回放 */
-        if (replayActive) {
+            /* 2) 录制 / 停录 */
             bar.addView(createActionCell(
                     ctx,
-                    Glyph.REPLAY,
-                    Color.WHITE,
-                    bgBlue,
-                    lctx.getString(R.string.obs_floating_short_replay),
+                    qa.recording ? Glyph.RECORD_STOP : Glyph.RECORD_START,
+                    qa.recording ? Color.WHITE : redTint,
+                    qa.recording ? bgRed : bgIdle,
+                    lctx.getString(qa.recording ? R.string.obs_floating_short_stop_record
+                            : R.string.obs_floating_short_record),
                     new Runnable() {
                         @Override
                         public void run() {
-                            triggerActionAndCollapse(ObsForegroundService.ACTION_SAVE_REPLAY);
+                            triggerActionAndCollapse(qa.recordAction);
                         }
                     }));
+
+            /* 3) 暂停 / 继续录制 */
+            if (qa.canPause) {
+                bar.addView(createActionCell(
+                        ctx,
+                        qa.recPaused ? Glyph.RESUME : Glyph.PAUSE,
+                        Color.WHITE,
+                        qa.recPaused ? bgAmber : bgIdle,
+                        lctx.getString(qa.recPaused ? R.string.obs_floating_short_resume
+                                : R.string.obs_floating_short_pause),
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                triggerActionAndCollapse(qa.pauseAction);
+                            }
+                        }));
+            }
+
+            /* 4) 保存回放 */
+            if (qa.canSaveReplay) {
+                bar.addView(createActionCell(
+                        ctx,
+                        Glyph.REPLAY,
+                        Color.WHITE,
+                        bgBlue,
+                        lctx.getString(R.string.obs_floating_short_replay),
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                triggerActionAndCollapse(ObsForegroundService.ACTION_SAVE_REPLAY);
+                            }
+                        }));
+            }
         }
 
-        /* 5) 设置 */
-        bar.addView(createActionCell(
-                ctx,
-                Glyph.SETTINGS,
-                Color.argb(235, 232, 236, 245),
-                bgIdle,
-                lctx.getString(R.string.obs_floating_action_settings),
-                new Runnable() {
-                    @Override
-                    public void run() {
-                        Log.i(TAG, "悬浮窗打开 OBS 设置");
-                        ObsForegroundService.bringAppToFront(ctx);
-                        ObsForegroundService.dispatchQuickAction(ObsForegroundService.ACTION_OPEN_SETTINGS);
-                        collapsePanelOnMain();
-                    }
-                }));
-
-        /* 6) 返回 OBS 主界面 */
+        /* 5) 返回 OBS 主界面 */
         bar.addView(createActionCell(
                 ctx,
                 Glyph.HOME,

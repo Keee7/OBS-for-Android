@@ -225,84 +225,59 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::ReplayBufStarted, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
-	static uint64_t pendingOpenSettingsNs = 0;
-	auto scheduleOpenSettings = [](OBSBasic *target, int delayMs) {
-		if (!target || target->isClosing())
-			return;
-		/* 等待 Android 切前台 + 横屏旋转 + QtActivity Surface 重建完成后再打开模态设置框，
-		 * 避免在无有效 Surface 时进入 QDialog::exec() 与 QtActivityDelegate 互相死锁导致 ANR 闪退。 */
-		QTimer::singleShot(delayMs, target, [target]() {
-			if (target != OBSBasic::Get() || target->isClosing() ||
-			    QGuiApplication::applicationState() != Qt::ApplicationActive)
-				return;
-			target->raise();
-			target->activateWindow();
-			if (!QApplication::activeModalWidget())
-				target->on_action_Settings_triggered();
-		});
-	};
 	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
-	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
-		[this, scheduleOpenSettings](Qt::ApplicationState state) {
-			const bool active = (state == Qt::ApplicationActive);
-			obsAndroidKeepAliveSetAppForeground(active);
-			if (active) {
-				SyncAndroidKeepAlive(true);
-				if (pendingOpenSettingsNs != 0) {
-					const uint64_t ageNs = os_gettime_ns() - pendingOpenSettingsNs;
-					pendingOpenSettingsNs = 0;
-					if (ageNs < 5000000000ULL)
-						scheduleOpenSettings(this, 300);
-				}
-			}
-		});
-
-	obsAndroidKeepAliveRegisterActions([scheduleOpenSettings](int action) {
-		QMetaObject::invokeMethod(
-			qGuiApp,
-			[action, scheduleOpenSettings] {
-				auto *main = OBSBasic::Get();
-				if (!main || main->isClosing())
-					return;
-				switch (action) {
-				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_STREAM:
-					if (main->StreamingActive())
-						main->StopStreaming();
-					else
-						main->StartStreaming();
-					break;
-				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_RECORD:
-					if (main->RecordingActive())
-						main->StopRecording();
-					else
-						main->StartRecording();
-					break;
-				case OBS_ANDROID_NOTIF_ACTION_TOGGLE_PAUSE:
-					if (main->RecordingActive() && main->isRecordingPausable) {
-						if (main->recordingPaused)
-							main->UnpauseRecording();
-						else
-							main->PauseRecording();
-					}
-					break;
-				case OBS_ANDROID_NOTIF_ACTION_SAVE_REPLAY:
-					if (main->ReplayBufferActive())
-						main->ReplayBufferSave();
-					break;
-				case OBS_ANDROID_NOTIF_ACTION_OPEN_SETTINGS:
-					if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
-						pendingOpenSettingsNs = 0;
-						scheduleOpenSettings(main, 120);
-					} else {
-						pendingOpenSettingsNs = os_gettime_ns();
-					}
-					break;
-				default:
-					break;
-				}
-			},
-			Qt::QueuedConnection);
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+		const bool active = (state == Qt::ApplicationActive);
+		obsAndroidKeepAliveSetAppForeground(active);
+		if (active)
+			SyncAndroidKeepAlive(true);
 	});
+
+	if (!obsAndroidKeepAliveRegisterActions([](int action) {
+		    QMetaObject::invokeMethod(
+			    qGuiApp,
+			    [action] {
+				    auto *main = OBSBasic::Get();
+				    if (!main || main->isClosing())
+					    return;
+				    switch (action) {
+				    case OBS_ANDROID_NOTIF_ACTION_START_STREAM:
+					    if (!main->StreamingActive())
+						    main->StartStreaming();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_STOP_STREAM:
+					    if (main->StreamingActive())
+						    main->StopStreaming();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_START_RECORD:
+					    if (!main->RecordingActive())
+						    main->StartRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_STOP_RECORD:
+					    if (main->RecordingActive())
+						    main->StopRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_PAUSE_RECORD:
+					    if (main->RecordingActive() && main->isRecordingPausable &&
+						!main->recordingPaused)
+						    main->PauseRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_RESUME_RECORD:
+					    if (main->RecordingActive() && main->recordingPaused)
+						    main->UnpauseRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_SAVE_REPLAY:
+					    if (main->ReplayBufferActive())
+						    main->ReplayBufferSave();
+					    break;
+				    default:
+					    break;
+				    }
+			    },
+			    Qt::QueuedConnection);
+	    })) {
+		blog(LOG_WARNING, "OBSBasic: Android 快捷操作 JNI 回调注册失败，通知栏与悬浮窗将隐藏控制按钮");
+	}
 	QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 
 	QJniEnvironment env;

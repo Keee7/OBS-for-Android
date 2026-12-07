@@ -146,7 +146,10 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 	}
 
 	if (repeat) {
-		return true;
+		const bool retry = QJniObject::callStaticMethod<jboolean>(kServiceClass, "needsRetry", "()Z") != 0;
+		if (!retry)
+			return true;
+		blog(LOG_WARNING, "OBSAndroidKeepAlive: 前台服务上次 startForeground 失败或已退出，看门狗重新拉起");
 	}
 
 	const QJniObject context = obsAndroidContext();

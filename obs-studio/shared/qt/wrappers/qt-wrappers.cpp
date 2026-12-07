@@ -27,12 +27,27 @@
 #include <QFileDialog>
 #ifdef __ANDROID__
 #include <QUrl>
+#include <QCoreApplication>
 #include <QGuiApplication>
+#include <QJniObject>
 #include <util/base.h>
 
 static bool androidAppIsBackground()
 {
 	return qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive;
+}
+
+static void androidPostBackgroundAlert(const QString &title, const QString &text)
+{
+	const QJniObject ctx = QNativeInterface::QAndroidApplication::context();
+	if (!ctx.isValid())
+		return;
+	const QJniObject jTitle = QJniObject::fromString(title);
+	const QJniObject jText = QJniObject::fromString(text);
+	QJniObject::callStaticMethod<void>(
+		"com/obsproject/studio/ObsForegroundService", "postBackgroundAlert",
+		"(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+		ctx.object<jobject>(), jTitle.object<jstring>(), jText.object<jstring>());
 }
 #endif
 #include <QStandardItemModel>
@@ -48,6 +63,7 @@ static inline void OBSErrorBoxva(QWidget *parent, const char *msg, va_list args)
 #ifdef __ANDROID__
 	if (androidAppIsBackground()) {
 		blog(LOG_ERROR, "[Android-BG-Dialog] Error: %s", full_message);
+		androidPostBackgroundAlert(QStringLiteral("OBS Studio"), QString::fromUtf8(full_message));
 		return;
 	}
 #endif
@@ -106,6 +122,7 @@ void OBSMessageBox::information(QWidget *parent, const QString &title, const QSt
 #ifdef __ANDROID__
 	if (androidAppIsBackground()) {
 		blog(LOG_INFO, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(), text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
 		return;
 	}
 #endif
@@ -120,6 +137,7 @@ void OBSMessageBox::warning(QWidget *parent, const QString &title, const QString
 	if (androidAppIsBackground()) {
 		blog(LOG_WARNING, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(),
 		     text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
 		return;
 	}
 #endif
@@ -137,6 +155,7 @@ void OBSMessageBox::critical(QWidget *parent, const QString &title, const QStrin
 #ifdef __ANDROID__
 	if (androidAppIsBackground()) {
 		blog(LOG_ERROR, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(), text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
 		return;
 	}
 #endif

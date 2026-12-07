@@ -22,7 +22,6 @@
     <string name="obs_keepalive_action_pause_record">Pause</string>
     <string name="obs_keepalive_action_resume_record">Resume</string>
     <string name="obs_keepalive_action_save_replay">Save Replay</string>
-    <string name="obs_floating_action_settings">Settings</string>
     <string name="obs_floating_short_stream">Live</string>
     <string name="obs_floating_short_stop_stream">Stop Live</string>
     <string name="obs_floating_short_record">Rec</string>

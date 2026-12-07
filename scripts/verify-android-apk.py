@@ -53,18 +53,57 @@ IMPORTED = {
                            'gs_android_external_texture_create'},
 }
 PERMISSIONS = {'android.permission.INTERNET', 'android.permission.RECORD_AUDIO', 'android.permission.CAMERA',
+               'android.permission.SYSTEM_ALERT_WINDOW',
                'android.permission.FOREGROUND_SERVICE', 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'}
 CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/studio/ObsBrowserHost;',
            b'Lcom/obsproject/studio/ObsStorageHost;', b'Lcom/obsproject/studio/ObsProjectionHost;',
            b'Lcom/obsproject/studio/ObsProjectionConsentActivity;', b'Lcom/obsproject/studio/ObsProjectionAudio;',
            b'Lcom/obsproject/studio/ObsProjectionSession;', b'Lcom/obsproject/studio/ObsScreenGpuHost;',
            b'Lcom/obsproject/studio/ObsCameraHighSpeedHost;',
+           b'Lcom/obsproject/studio/ObsForegroundService;', b'Lcom/obsproject/studio/ObsFloatingControlsHost;',
            b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
+QUICK_CONTROL_DEX_SYMBOLS = (
+    b'nativeOnNotificationAction', b'setNativeActionReady', b'setQuickActionsEnabled',
+    b'setAppForeground', b'needsRetry', b'postBackgroundAlert',
+    b'canDrawOverlays', b'requestOverlayPermission', b'syncState', b'shutdown',
+)
 
 
 def run_tool(argv):
     completed = subprocess.run([str(x) for x in argv], capture_output=True, encoding='utf-8', errors='replace', check=True)
     return completed.stdout
+
+
+def parse_int_expr(expr: str) -> int:
+    expr = expr.strip()
+    m = re.fullmatch(r'(\d+)\s*<<\s*(\d+)', expr)
+    if m:
+        return int(m.group(1)) << int(m.group(2))
+    return int(expr, 0)
+
+
+def check_quick_action_contract(repo_root: Path):
+    """Verify C++ and Java quick-action codes and status flag bits stay in lockstep."""
+    hpp = repo_root / 'obs-studio/frontend/widgets/OBSAndroidKeepAlive.hpp'
+    java = repo_root / 'obs-studio/frontend/cmake/android/java/com/obsproject/studio/ObsForegroundService.java'
+    if not hpp.is_file() or not java.is_file():
+        return []
+    hpp_text = hpp.read_text(encoding='utf-8')
+    java_text = java.read_text(encoding='utf-8')
+    cpp_flags = {m.group(1): parse_int_expr(m.group(2))
+                 for m in re.finditer(r'\bOBS_ANDROID_NOTIF_FLAG_([A-Z0-9_]+)\s*=\s*([^,;\n]+)', hpp_text)}
+    java_flags = {m.group(1): parse_int_expr(m.group(2))
+                  for m in re.finditer(r'\bACTION_FLAG_([A-Z0-9_]+)\s*=\s*([^;]+);', java_text)}
+    cpp_actions = {m.group(1): parse_int_expr(m.group(2))
+                   for m in re.finditer(r'\bOBS_ANDROID_NOTIF_ACTION_([A-Z0-9_]+)\s*=\s*([^,;\n]+)', hpp_text)}
+    java_actions = {m.group(1): parse_int_expr(m.group(2))
+                    for m in re.finditer(r'\bACTION_(?!FLAG_)([A-Z0-9_]+)\s*=\s*([^;]+);', java_text)}
+    problems = []
+    if not cpp_flags or cpp_flags != java_flags:
+        problems.append(f'quick-action flag bit mismatch between C++ ({cpp_flags}) and Java ({java_flags})')
+    if not cpp_actions or cpp_actions != java_actions:
+        problems.append(f'quick-action code mismatch between C++ ({cpp_actions}) and Java ({java_actions})')
+    return problems
 
 
 def missing_notification_locales(aapt, apk, android_source):
@@ -221,6 +260,10 @@ def main():
             for name in CLASSES:
                 if not any(name in item for item in dex):
                     errors.append('missing Java class ' + name.decode())
+            for sym in QUICK_CONTROL_DEX_SYMBOLS:
+                if not any(sym in item for item in dex):
+                    errors.append('missing quick-control Java/JNI symbol ' + sym.decode())
+            errors.extend(check_quick_action_contract(Path(__file__).resolve().parents[1]))
             if not any(b'onCapturedContentResize' in item for item in dex):
                 errors.append('missing captured-content resize callback')
             libs = [n for n in names if (n.startswith('lib/arm64-v8a/') or n.startswith('assets/obs-plugins/')) and n.endswith('.so')]
