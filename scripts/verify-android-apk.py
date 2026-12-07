@@ -14,13 +14,10 @@ from zipfile import BadZipFile, ZipFile
 
 REQUIRED = {
     'libobs_arm64-v8a.so': set(),
-    'liblibobs.so': {'obs_android_set_browser_host', 'obs_android_browser_create',
-                     'obs_android_browser_read_audio', 'obs_android_browser_create_with_audio',
-                     'obs_android_set_browser_audio_factory',
-                     'obs_android_get_java_vm', 'obs_android_set_java_vm',
+    'liblibobs.so': {'obs_android_get_java_vm', 'obs_android_set_java_vm',
                      'obs_source_draw_async_frame', 'obs_android_screen_request_consent',
                      'obs_android_storage_open', 'obs_android_set_storage_open',
-                     'obs_android_browser_touch', 'gs_android_encoder_surface_create',
+                     'gs_android_encoder_surface_create',
                      'gs_android_encoder_surface_submit', 'gs_android_external_texture_create',
                      'obs_android_get_app_context', 'obs_android_set_app_context'},
     'libobs-opengl.so': {'device_android_encoder_surface_create', 'device_android_encoder_surface_submit',
@@ -39,12 +36,12 @@ IMPORTED = {
     'android-ndi.so': {'obs_android_get_java_vm', 'obs_android_get_app_context'},
     'obs-ffmpeg.so': {'obs_android_get_java_vm', 'obs_android_storage_open'},
     'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_app_context',
-                           'obs_android_set_storage_open', 'obs_android_set_browser_audio_factory'},
+                           'obs_android_set_storage_open'},
     'android-screen.so': {'obs_android_screen_request_consent', 'obs_android_screen_open_dev_settings',
                           'obs_source_draw_async_frame', 'obs_android_get_java_vm', 'obs_android_get_app_context'},
     'android-mediacodec.so': {'gs_android_encoder_surface_create', 'gs_android_encoder_surface_submit'},
-    'android-browser.so': {'obs_android_browser_create_with_audio', 'obs_android_browser_touch',
-                           'gs_android_external_texture_create'},
+    'android-browser.so': {'obs_android_get_java_vm', 'obs_android_get_app_context',
+                           'gs_android_external_texture_render_fenced'},
 }
 PERMISSIONS = {'android.permission.INTERNET', 'android.permission.RECORD_AUDIO', 'android.permission.CAMERA',
                'android.permission.FOREGROUND_SERVICE', 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'}

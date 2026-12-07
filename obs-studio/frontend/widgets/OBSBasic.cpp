@@ -27,7 +27,6 @@
 
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
-#include "OBSAndroidBrowser.hpp"
 #include "OBSAndroidAudio.hpp"
 #include "OBSAndroidPath.hpp"
 #include "OBSAndroidDisplay.hpp" // 3-4 校形探针日志（logcat tag OBS-display）
@@ -1316,8 +1315,6 @@ void OBSBasic::OBSInit()
 
 #ifdef __ANDROID__
 	OBSAndroidRegisterCodecQuery();
-	if (!OBSAndroidBrowserInit())
-		blog(LOG_WARNING, "Android browser host registration failed");
 #endif
 	App()->loadAppModules();
 

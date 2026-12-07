@@ -7,14 +7,8 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
-import android.graphics.SurfaceTexture;
 import android.graphics.drawable.ColorDrawable;
-import android.hardware.HardwareBuffer;
-import android.media.Image;
-import android.media.ImageReader;
 import android.net.Uri;
-import android.opengl.GLES11Ext;
-import android.opengl.GLES20;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.os.Handler;
@@ -38,10 +32,13 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.UserAgentMetadata;
+import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
 import org.json.JSONObject;
+import org.json.JSONException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.io.ByteArrayInputStream;
@@ -52,9 +49,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
+import java.net.URI;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Set;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One offscreen browser per OBS source. No MediaProjection or CPU frame copy. */
 public final class ObsBrowserHost {
@@ -186,43 +185,158 @@ public final class ObsBrowserHost {
             "if(document.documentElement&&window.MutationObserver){new MutationObserver(function(){scan();}).observe(document.documentElement,{childList:true,subtree:true});}},{once:true});}" +
             "})();";
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final AtomicBoolean frame = new AtomicBoolean();
-    private final int[] binding = new int[1]; // update() is synchronized; no per-frame allocation.
     private final Context context;
     private final Object audioLock = new Object();
     private long nativeAudioSink;
     private short[] audioPacket;
-    // The pull API uses this ring when no native sink is attached.
-    private short[] audioRing;
-    private int audioHead, audioTail, audioFilled, audioSampleRate;
     private final boolean audioReroute;
+    private static boolean nativeCallbacksEnabled;
+
+    private static synchronized void setNativeCallbacksEnabled(boolean enabled) {
+        nativeCallbacksEnabled = enabled;
+    }
 
     private static native void nativeOnPcm(long sink, short[] pcm, int frames, int sampleRate);
 
-    public void setNativeAudioSink(long sink) {
-        synchronized (audioLock) {
-            if (closed)
-                return;
-            audioRing = null;
-            audioHead = audioTail = audioFilled = 0;
-            nativeAudioSink = sink;
+    private static synchronized void sendPcm(long sink, short[] pcm, int frames, int sampleRate) {
+        if (nativeCallbacksEnabled)
+            nativeOnPcm(sink, pcm, frames, sampleRate);
+    }
+
+    private static native boolean nativePageQuery(long session, int id, int method, String name);
+
+    private static synchronized boolean requestPageQuery(long session, int id, int method, String name) {
+        return nativeCallbacksEnabled && nativePageQuery(session, id, method, name);
+    }
+
+    private static final String PAGE_API_SCRIPT = """
+            (() => {
+                if (window !== window.top) return;
+                const wire = window.__obsPageQuery;
+                if (!wire) return;
+                const queries = ['getControlLevel', 'getStatus', 'getCurrentScene', 'getScenes',
+                                 'getCurrentTransition', 'getTransitions', 'getCurrentSceneCollection'];
+                const actions = ['saveReplayBuffer', 'startReplayBuffer', 'stopReplayBuffer', 'setCurrentScene',
+                                 'setCurrentTransition', 'startStreaming', 'stopStreaming', 'startRecording',
+                                 'stopRecording', 'pauseRecording', 'unpauseRecording', 'startVirtualcam',
+                                 'stopVirtualcam'];
+                const callbacks = new Map();
+                let sequence = 0;
+                wire.onmessage = event => {
+                    const { id, value } = JSON.parse(event.data);
+                    const callback = callbacks.get(id);
+                    callbacks.delete(id);
+                    if (callback) callback(value);
+                };
+                const api = {};
+                queries.forEach((name, method) => {
+                    api[name] = callback => {
+                        if (typeof callback !== 'function' || callbacks.size >= 16) return;
+                        const id = ++sequence;
+                        callbacks.set(id, callback);
+                        setTimeout(() => callbacks.delete(id), 3000);
+                        wire.postMessage(JSON.stringify({ id, method }));
+                    };
+                });
+                actions.forEach((action, index) => {
+                    api[action] = name => {
+                        if ((action === 'setCurrentScene' || action === 'setCurrentTransition')
+                                && typeof name !== 'string') return;
+                        wire.postMessage(JSON.stringify({ id: ++sequence, method: queries.length + index, name }));
+                    };
+                });
+                window.obsstudio = api;
+            })();
+            """;
+
+    private static String pageOrigin(String url) {
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || uri.getRawUserInfo() != null)
+                return null;
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            host = host.toLowerCase(Locale.ROOT);
+            boolean loopback = host.equals("localhost") || host.equals("127.0.0.1") || host.equals("[::1]");
+            if (!scheme.equals("https") && !(scheme.equals("http") && loopback))
+                return null;
+            int port = uri.getPort();
+            if (port == 0 || port > 65535)
+                return null;
+            return scheme + "://" + host
+                    + (port < 0 || port == (scheme.equals("https") ? 443 : 80) ? "" : ":" + port);
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 
-    private final class AudioBridge {
-        private void pushFrameLocked(short left, short right) {
-            if (audioFilled + AUDIO_CHANNELS > audioRing.length) {
-                int drop = Math.min(AUDIO_CHANNELS, audioFilled);
-                audioTail = (audioTail + drop) % audioRing.length;
-                audioFilled -= drop;
-            }
-            audioRing[audioHead] = left;
-            audioHead = (audioHead + 1) % audioRing.length;
-            audioRing[audioHead] = right;
-            audioHead = (audioHead + 1) % audioRing.length;
-            audioFilled += AUDIO_CHANNELS;
-        }
+    private void installPageApi(WebView view, String target) {
+        String origin = pageOrigin(target);
+        if (session == 0 || origin == null
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+            return;
 
+        Set<String> allowed = Collections.singleton(origin);
+        WebViewCompat.addWebMessageListener(view, "__obsPageQuery", allowed,
+                (sender, message, sourceOrigin, mainFrame, reply) -> {
+                    if (closed || pagePermissionsRevoked || sender != web || !mainFrame
+                            || !origin.equals(pageOrigin(sourceOrigin.toString())))
+                        return;
+                    String data = message.getData();
+                    if (data == null || data.length() > 16384)
+                        return;
+                    try {
+                        JSONObject request = new JSONObject(data);
+                        int clientId = request.getInt("id");
+                        int method = request.getInt("method");
+                        if (pendingPageQueries.size() >= 16) {
+                            postPageResult(reply, clientId, "null");
+                            return;
+                        }
+                        int id = ++pageQueryId;
+                        pendingPageQueries.put(id, new PageReply(reply, clientId));
+                        if (requestPageQuery(session, id, method, request.optString("name", null))) {
+                            ui.postDelayed(() -> pendingPageQueries.remove(id), 3000);
+                        } else {
+                            pendingPageQueries.remove(id);
+                            postPageResult(reply, clientId, "null");
+                        }
+                    } catch (JSONException ignored) {
+                        // Ignore messages outside the OBS query protocol.
+                    }
+                });
+        WebViewCompat.addDocumentStartJavaScript(view, PAGE_API_SCRIPT, allowed);
+    }
+
+    private static final class PageReply {
+        final JavaScriptReplyProxy proxy;
+        final int clientId;
+
+        PageReply(JavaScriptReplyProxy proxy, int clientId) {
+            this.proxy = proxy;
+            this.clientId = clientId;
+        }
+    }
+
+    private static void postPageResult(JavaScriptReplyProxy proxy, int id, String json) {
+        proxy.postMessage("{\"id\":" + id + ",\"value\":" + (json == null ? "null" : json) + "}");
+    }
+
+    private void pageQueryResult(int id, String json) {
+        ui.post(() -> {
+            PageReply reply = pendingPageQueries.remove(id);
+            if (!closed && !pagePermissionsRevoked && reply != null)
+                postPageResult(reply.proxy, reply.clientId, json);
+        });
+    }
+
+    private void revokePagePermissions() {
+        pagePermissionsRevoked = true;
+    }
+
+    private final class AudioBridge {
         private short readPcmSample(byte[] bytes, int frame, int ch, int channels) {
             int idx = (frame * channels + ch) * 2;
             return (short) ((bytes[idx + 1] << 8) | (bytes[idx] & 0xFF));
@@ -248,64 +362,38 @@ public final class ObsBrowserHost {
                 return;
             final int frames = bytes.length / frameBytes;
             synchronized (audioLock) {
-                if (closed)
+                if (nativeAudioSink == 0)
                     return;
-                if (nativeAudioSink != 0) {
-                    if (audioPacket == null)
-                        audioPacket = new short[AUDIO_PACKET_FRAMES * AUDIO_CHANNELS];
-                    for (int f = 0; f < frames; f++) {
-                        audioPacket[f * 2] = readPcmSample(bytes, f, 0, channels);
-                        audioPacket[f * 2 + 1] = channels == 1 ? audioPacket[f * 2]
-                                : readPcmSample(bytes, f, 1, channels);
-                    }
-                    nativeOnPcm(nativeAudioSink, audioPacket, frames, sampleRate);
-                    return;
-                }
-                if (audioRing == null || audioSampleRate != sampleRate) {
-                    // Each drain reports one rate. Drop queued frames from the previous format.
-                    audioRing = new short[(sampleRate / 2) * AUDIO_CHANNELS];
-                    audioHead = audioTail = audioFilled = 0;
-                    audioSampleRate = sampleRate;
-                }
+                if (audioPacket == null)
+                    audioPacket = new short[AUDIO_PACKET_FRAMES * AUDIO_CHANNELS];
                 for (int f = 0; f < frames; f++) {
-                    short left = readPcmSample(bytes, f, 0, channels);
-                    short right = channels == 1 ? left : readPcmSample(bytes, f, 1, channels);
-                    pushFrameLocked(left, right);
+                    audioPacket[f * 2] = readPcmSample(bytes, f, 0, channels);
+                    audioPacket[f * 2 + 1] = channels == 1 ? audioPacket[f * 2]
+                            : readPcmSample(bytes, f, 1, channels);
                 }
+                sendPcm(nativeAudioSink, audioPacket, frames, sampleRate);
             }
         }
     }
-    /* Two ways to receive composited frames, chosen by the caller:
-     *  - non-zero texture id: SurfaceTexture. Zero copy, but SurfaceFlinger
-     *    hands this consumer to the hardware composer, and this device's
-     *    composer writes an opaque target, so every alpha value is lost.
-     *    Still the cheapest path, used whenever transparency is off.
-     *  - texture id 0: ImageReader. Its buffers cannot be scanned out, so the
-     *    compositor falls back to GPU composition, which keeps alpha. The
-     *    images are sampled on the GPU through an EGLImage - still zero copy,
-     *    no CPU readback. */
-    private final boolean readerMode;
-    private SurfaceTexture texture;
-    private Surface surface;
-    private ImageReader reader;
-    private final Image[] held = new Image[2];
-    private int heldNext;
+    private final long session;
+    private final Map<Integer, PageReply> pendingPageQueries = new HashMap<>();
+    private int pageQueryId;
+    private volatile boolean pagePermissionsRevoked;
+    private final Surface surface;
     private final int width, height;
     private final String url, css;
+    private final boolean desktopMode, fitWidth;
     private final Uri localContentUri;
     private final String localVirtualHost;
     private volatile Uri localVirtualUri;
     private volatile String localDisplayName;
     private final boolean allowFileAccess;
-    private final boolean transparent;
-    private final boolean desktopMode;
-    private final boolean fitWidth;
     private volatile boolean closed, failed;
-    // The following fields are touched only on the main thread.
     private VirtualDisplay display;
     private Presentation presentation;
     private FrameLayout container;
     private WebView web;
+    private boolean visible = true;
     private boolean touching;
     private boolean multiTouching;
     private int lastMultiX0, lastMultiY0, lastMultiX1, lastMultiY1;
@@ -313,16 +401,17 @@ public final class ObsBrowserHost {
 
     private static final Pattern CHROME_VERSION_PATTERN = Pattern.compile("Chrome/\\d+(?:\\.\\d+)*");
 
-    private ObsBrowserHost(Context context, int id, int width, int height, String url, String css,
-                           boolean transparent, boolean audioReroute, boolean desktopMode, boolean fitWidth) {
+    private ObsBrowserHost(Context context, Surface surface, int width, int height, String url, String css,
+                           boolean desktopMode, boolean fitWidth, long session, boolean audioReroute) {
         this.context = context.getApplicationContext();
         String cleanUrl = url == null ? "" : url.trim();
         this.width = width; this.height = height; this.url = cleanUrl; this.css = css;
-        this.transparent = transparent;
+        this.surface = surface;
+        this.session = session;
+        this.nativeAudioSink = audioReroute ? session : 0;
         this.audioReroute = audioReroute;
         this.desktopMode = desktopMode;
         this.fitWidth = fitWidth;
-        this.readerMode = id == 0;
         if (cleanUrl.regionMatches(true, 0, "content://", 0, 10)) {
             this.localContentUri = ObsStorageHost.resolveContentUri(this.context, cleanUrl, false);
             this.localVirtualHost = localHostForUri(this.localContentUri.toString());
@@ -336,68 +425,41 @@ public final class ObsBrowserHost {
             this.localVirtualHost = null;
             this.allowFileAccess = false;
         }
-        if (!readerMode) {
-            SurfaceTexture candidate = new SurfaceTexture(id);
-            Surface candidateSurface;
-            try {
-                candidate.setDefaultBufferSize(width, height);
-                candidate.setOnFrameAvailableListener(t -> frame.set(true), ui);
-                candidateSurface = new Surface(candidate);
-            } catch (RuntimeException e) {
-                candidate.release();
-                throw e;
-            }
-            texture = candidate;
-            surface = candidateSurface;
-        }
         ui.post(this::startOnUi);
     }
-    public static ObsBrowserHost create(Context context, int id, int width, int height, String url, String css,
-                                        boolean transparent, boolean audioReroute, boolean desktopMode, boolean fitWidth) {
-        if (context == null || width <= 0 || height <= 0) return null;
+    public static ObsBrowserHost create(Context context, Surface surface, int width, int height,
+                                        String url, String css, boolean desktopMode, boolean fitWidth, long session, boolean audioReroute) {
+        if (context == null || surface == null || width <= 0 || height <= 0) return null;
         try {
-            return new ObsBrowserHost(context, id, width, height, url, css, transparent, audioReroute,
-                    desktopMode, fitWidth);
-        } catch (RuntimeException e) { Log.e(TAG, "Surface creation failed", e); return null; }
+            return new ObsBrowserHost(context, surface, width, height, url, css, desktopMode, fitWidth, session, audioReroute);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "Browser creation failed", e);
+            return null;
+        }
     }
     private void startOnUi() {
         if (closed) return;
         try {
             DisplayManager manager = (DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE);
-            Surface target = surface;
-            if (readerMode) {
-                /* CPU usage is what keeps the hardware composer from scanning
-                 * this buffer out (measured: with it the compositor falls back
-                 * to the GPU and alpha survives), and GPU sampling is what lets
-                 * OBS bind it through an EGLImage. Neither costs a copy: the
-                 * CPU never touches these pixels. */
-                long usage = HardwareBuffer.USAGE_CPU_READ_OFTEN | HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE;
-                reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4, usage);
-                reader.setOnImageAvailableListener(r -> frame.set(true), ui);
-                target = reader.getSurface();
-            }
             final int densityDpi = desktopMode
                     ? DisplayMetrics.DENSITY_MEDIUM
                     : context.getResources().getDisplayMetrics().densityDpi;
-            display = manager.createVirtualDisplay("OBS browser", width, height, densityDpi, target,
+            display = manager.createVirtualDisplay("OBS browser", width, height, densityDpi, surface,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY |
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
             if (display == null) throw new IllegalStateException("createVirtualDisplay returned null");
             presentation = new Presentation(context, display.getDisplay());
             container = new FrameLayout(presentation.getContext());
-            // 非透明模式保持主题背景：强行铺黑会把"自己没画背景"的页面直接压成黑屏。
-            if (transparent)
-                container.setBackgroundColor(Color.TRANSPARENT);
+            container.setBackgroundColor(Color.TRANSPARENT);
             // Content must be installed first: PhoneWindow.generateLayout() runs
             // inside setContentView() and re-applies the theme's window
             // background and FLAG_DIM_BEHIND, which would cover the whole
             // virtual display with an opaque/dim layer.
             presentation.setContentView(container);
-            configureWindow(presentation.getWindow(), transparent);
+            configureWindow(presentation.getWindow());
             presentation.show();
             Log.i(TAG, "browser " + width + "x" + height + " dpi=" + densityDpi + " desktop=" + desktopMode
-                    + " fitWidth=" + fitWidth + " transparent=" + transparent
-                    + " output=" + (readerMode ? "imagereader" : "surfacetexture"));
+                    + " fitWidth=" + fitWidth);
             createWebSafe();
         } catch (RuntimeException e) { Log.e(TAG, "Browser display creation failed", e); failed = true; cleanupUi(); }
     }
@@ -405,15 +467,13 @@ public final class ObsBrowserHost {
      *  decor, so window attributes must be applied afterwards and before
      *  show(). Nothing sits behind this window on an offscreen display, and a
      *  dim layer would fill uncovered pixels with translucent black. */
-    private static void configureWindow(Window window, boolean transparent) {
+    private static void configureWindow(Window window) {
         if (window == null) return;
         // Force the decor first: installing it runs generateLayout(), which
         // re-applies the theme's dim flag and window background.
         window.getDecorView();
         window.setDimAmount(0f);
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        if (!transparent)
-            return;
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.getDecorView().setBackgroundColor(Color.TRANSPARENT);
         // RGBA window surface; the default floating-dialog format can be
@@ -636,14 +696,6 @@ public final class ObsBrowserHost {
             @Override public void onPageFinished(WebView view, String pageUrl) {
                 if (closed || view != web) return;
                 injectAudioHook(view);
-                // Author styles are appended after this one, so a page that
-                // paints its own background keeps it.
-                if (transparent) {
-                    view.evaluateJavascript("(function(){if(document.getElementById('__obs_transparent'))return;" +
-                            "var s=document.createElement('style');s.id='__obs_transparent';" +
-                            "s.textContent='html,body{background-color:transparent}';" +
-                            "document.head.insertBefore(s,document.head.firstChild);})()", null);
-                }
                 if (css != null && !css.isEmpty()) {
                     String quoted = JSONObject.quote(css);
                     view.evaluateJavascript("(function(){var s=document.getElementById('__obs_custom_css');" +
@@ -664,42 +716,15 @@ public final class ObsBrowserHost {
         container.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         String loadTarget = localVirtualUri != null ? localVirtualUri.toString()
                 : (url == null || url.isEmpty() ? "about:blank" : url);
+        if (!visible)
+            web.onPause();
+        installPageApi(web, loadTarget);
         web.loadUrl(loadTarget);
     }
-    /** Called only with OBS's EGL context current. */
-    public synchronized int update(float[] matrix) {
-        if (closed || failed) return -1;
-        if (readerMode) {
-            if (!frame.getAndSet(false)) return 0;
-            /* The composited image is already top-down; OBS's interop shader
-             * does the single flip, so the producer transform is identity. */
-            for (int i = 0; i < 16; i++) matrix[i] = (i % 5 == 0) ? 1f : 0f;
-            return 1;
-        }
-        if (!frame.getAndSet(false)) return 0;
-        // updateTexImage implicitly binds GL_TEXTURE_EXTERNAL_OES on the current
-        // active unit. Restore that binding so OBS's GL state stays consistent.
-        GLES20.glGetIntegerv(0x8D67 /* GL_TEXTURE_BINDING_EXTERNAL_OES */, binding, 0);
-        try { texture.updateTexImage(); texture.getTransformMatrix(matrix); return 1; }
-        catch (RuntimeException e) { Log.e(TAG, "updateTexImage failed", e); return -1; }
-        finally { GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, binding[0]); }
+    public boolean hasFailed() {
+        return failed;
     }
-    /** Reader mode only. One frame of slack is kept on purpose: the buffer that
-     *  was handed out last frame may still be sampled by the GPU command stream
-     *  we submitted, so it is released two acquisitions later. Zero copy — the
-     *  pixels go straight from the compositor's buffer into OBS's texture. */
-    public synchronized HardwareBuffer takePendingBuffer() {
-        if (closed || reader == null) return null;
-        Image image;
-        try { image = reader.acquireLatestImage(); }
-        catch (RuntimeException e) { return null; }
-        if (image == null) return null;
-        Image old = held[heldNext];
-        held[heldNext] = image;
-        heldNext ^= 1;
-        if (old != null) { try { old.close(); } catch (RuntimeException e) { } }
-        return image.getHardwareBuffer();
-    }
+
     public void reload() {
         ui.post(() -> {
             if (!closed && web != null) {
@@ -718,7 +743,19 @@ public final class ObsBrowserHost {
             }
         });
     }
-    public void setVisible(boolean visible) { ui.post(() -> { if (!closed && web != null) { if (visible) web.onResume(); else web.onPause(); } }); }
+    public void setVisible(boolean visible) {
+        ui.post(() -> {
+            if (closed || this.visible == visible)
+                return;
+            this.visible = visible;
+            if (web != null) {
+                if (visible)
+                    web.onResume();
+                else
+                    web.onPause();
+            }
+        });
+    }
     public void touch(int x, int y, int action) {
         ui.post(() -> {
             if (closed || web == null) return;
@@ -857,29 +894,6 @@ public final class ObsBrowserHost {
             ev.recycle();
         }
     }
-    public int drainAudio(short[] out, int maxFrames, int[] outFormat) {
-        synchronized (audioLock) {
-            if (closed || out == null || maxFrames <= 0 || audioRing == null || audioFilled < AUDIO_CHANNELS)
-                return 0;
-            final int availFrames = audioFilled / AUDIO_CHANNELS;
-            final int maxOutFrames = out.length / AUDIO_CHANNELS;
-            final int frames = Math.min(maxFrames, Math.min(availFrames, maxOutFrames));
-            if (frames <= 0)
-                return 0;
-            final int total = frames * AUDIO_CHANNELS;
-            final int first = Math.min(total, audioRing.length - audioTail);
-            System.arraycopy(audioRing, audioTail, out, 0, first);
-            if (total > first)
-                System.arraycopy(audioRing, 0, out, first, total - first);
-            audioTail = (audioTail + total) % audioRing.length;
-            audioFilled -= total;
-            if (outFormat != null && outFormat.length >= 2) {
-                outFormat[0] = audioSampleRate;
-                outFormat[1] = AUDIO_CHANNELS;
-            }
-            return frames;
-        }
-    }
     /** No UI-thread wait: the producer is disconnected asynchronously. */
     public synchronized void close() {
         if (closed) return;
@@ -887,25 +901,17 @@ public final class ObsBrowserHost {
         synchronized (audioLock) {
             nativeAudioSink = 0;
             audioPacket = null;
-            audioHead = 0;
-            audioTail = 0;
-            audioFilled = 0;
-            audioRing = null;
         }
-        if (texture != null) {
-            texture.setOnFrameAvailableListener(null);
-            surface.release();
-            texture.release();
-            surface = null;
-            texture = null;
-        }
-        ui.post(this::cleanupUi);
+        ui.post(() -> {
+            try {
+                cleanupUi();
+            } finally {
+                surface.release();
+            }
+        });
     }
     private void cleanupUi() {
-        for (int i = 0; i < held.length; i++) {
-            if (held[i] != null) { try { held[i].close(); } catch (RuntimeException e) { } held[i] = null; }
-        }
-        if (reader != null) { reader.close(); reader = null; }
+        pendingPageQueries.clear();
         if (web != null) { touching = false; multiTouching = false; if (container != null) container.removeView(web); web.destroy(); web = null; }
         if (presentation != null) { try { presentation.dismiss(); } catch (RuntimeException e) { Log.w(TAG, "Presentation dismiss failed", e); } presentation = null; }
         if (display != null) { display.release(); display = null; }

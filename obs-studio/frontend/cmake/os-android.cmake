@@ -26,7 +26,6 @@ target_sources(
     widgets/OBSAndroidKeepAlive.cpp
     # 一期运行时权限申请（Java 侧 .../ObsPermissionHost.java）。
     widgets/OBSAndroidPermissions.cpp
-    widgets/OBSAndroidBrowser.cpp
     # AAudio uses the host to enumerate input devices.
     widgets/OBSAndroidAudio.cpp
     widgets/OBSAndroidUsb.cpp

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <obs-module.h>
-#include <obs-android.h>
+#include "browser-jni.h"
+#include <media/NdkImageReader.h>
 #include <graphics/graphics.h>
 #include <util/deque.h>
 #include <util/dstr.h>
@@ -12,15 +13,6 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("android-browser", "en-US")
 
-/* Same three modes the screen-capture source exposes, for the same reason: the
- * virtual-display compositor decides whether it hands us premultiplied or
- * straight alpha. Picking the wrong one does not change whether pixels are
- * transparent, but it does turn every soft edge into a black fringe. */
-enum browser_alpha_mode {
-	BROWSER_ALPHA_COMPAT = 0,
-	BROWSER_ALPHA_STRAIGHT = 1,
-	BROWSER_ALPHA_PREMULTIPLIED = 2,
-};
 MODULE_EXPORT const char *obs_module_description(void)
 {
 	return "Android WebView browser source";
@@ -31,16 +23,16 @@ struct browser_source {
 	pthread_mutex_t mutex;
 	uint32_t width, height, fps;
 	char *url, *css;
-	bool transparent, reroute_audio, desktop_mode, fit_width;
-	long alpha_mode;
+	bool reroute_audio, desktop_mode, fit_width;
+	bool shutdown, restart_when_active, showing;
 	bool dirty, reload;
-	/* Transparent sources take the ImageReader path; see render(). */
-	bool reader_mode, has_image;
+	int page_permissions;
 	int status; /* 0 starting, 1 receiving frames, 2 retrying */
-	uint64_t next_frame, retry_at, started_at;
+	uint64_t next_frame, last_video_frame, retry_at, started_at, host_check_at;
 	gs_android_external_texture_t *external;
 	gs_texture_t *image;
-	void *host;
+	AImageReader *reader;
+	struct browser_host *host;
 	/* Neither the JNI producer nor the audio worker takes the graphics mutex. */
 	pthread_mutex_t audio_mutex;
 	struct deque audio_queue;
@@ -144,14 +136,22 @@ static void *audio_pump_thread(void *param)
 static void close_graphics(struct browser_source *s)
 {
 	set_audio_accepting(s, false);
-	if (s->host)
-		obs_android_browser_destroy(s->host);
+	if (s->host) {
+		browser_host_destroy(s->host);
+	}
 	s->host = NULL;
+	s->next_frame = 0;
+	s->last_video_frame = 0;
+	s->host_check_at = 0;
 	s->image = NULL;
-	if (s->external)
+	if (s->external) {
 		gs_android_external_texture_destroy(s->external);
+	}
 	s->external = NULL;
-	s->has_image = false;
+	if (s->reader) {
+		AImageReader_delete(s->reader);
+	}
+	s->reader = NULL;
 }
 static const char *name(void *unused)
 {
@@ -209,18 +209,24 @@ static void update(void *data, obs_data_t *settings)
 	struct browser_source *s = data;
 	int64_t w = obs_data_get_int(settings, "width"), h = obs_data_get_int(settings, "height");
 	int64_t fps = obs_data_get_int(settings, "fps");
-	if (w < 1)
+	if (w < 1) {
 		w = 1;
-	if (w > 4096)
+	}
+	if (w > 4096) {
 		w = 4096;
-	if (h < 1)
+	}
+	if (h < 1) {
 		h = 1;
-	if (h > 4096)
+	}
+	if (h > 4096) {
 		h = 4096;
-	if (fps < 1)
+	}
+	if (fps < 1) {
 		fps = 1;
-	if (fps > 60)
+	}
+	if (fps > 60) {
 		fps = 60;
+	}
 	const bool is_local_file = obs_data_get_bool(settings, "is_local_file");
 	const char *url = obs_data_get_string(settings, "url");
 	const char *local_file = obs_data_get_string(settings, "local_file");
@@ -228,29 +234,26 @@ static void update(void *data, obs_data_t *settings)
 	resolve_target_url(is_local_file, url, local_file, &effective_url);
 	const char *target_url = effective_url.array ? effective_url.array : "";
 	const char *css = obs_data_get_string(settings, "css");
-	const bool transparent = obs_data_get_bool(settings, "transparent");
 	const bool reroute = obs_data_get_bool(settings, "reroute_audio");
 	const bool desktop_mode = obs_data_get_bool(settings, "desktop_mode");
 	const bool fit_width = obs_data_get_bool(settings, "fit_width");
-	long alpha = (long)obs_data_get_int(settings, "alpha_mode");
-	if (alpha < BROWSER_ALPHA_COMPAT || alpha > BROWSER_ALPHA_PREMULTIPLIED)
-		alpha = BROWSER_ALPHA_COMPAT;
-	/* Read from the render thread, written here: atomic, not mutex-guarded, so
-	 * a properties change cannot stall a frame. */
-	os_atomic_set_long(&s->alpha_mode, alpha);
+	const int64_t requested_permissions = obs_data_get_int(settings, "webpage_control_level");
+	const int permissions = requested_permissions >= 0 && requested_permissions <= 5 ? (int)requested_permissions : 0;
 	pthread_mutex_lock(&s->mutex);
+	if (s->host && (s->page_permissions != permissions || strcmp(s->url, target_url) != 0 ||
+			s->desktop_mode != desktop_mode || s->fit_width != fit_width))
+		browser_host_revoke_page_permissions(s->host);
 	if (!s->url || s->width != w || s->height != h || strcmp(s->url, target_url) || strcmp(s->css, css) ||
-	    s->transparent != transparent || s->desktop_mode != desktop_mode || s->fit_width != fit_width) {
+	    s->desktop_mode != desktop_mode || s->fit_width != fit_width || s->page_permissions != permissions) {
 		bfree(s->url);
 		bfree(s->css);
 		s->url = bstrdup(target_url);
 		s->css = bstrdup(css);
 		s->width = (uint32_t)w;
 		s->height = (uint32_t)h;
-		s->transparent = transparent;
 		s->desktop_mode = desktop_mode;
 		s->fit_width = fit_width;
-		s->reader_mode = transparent;
+		s->page_permissions = permissions;
 		s->dirty = true;
 		s->retry_at = 0;
 		s->status = 0;
@@ -272,7 +275,13 @@ static void update(void *data, obs_data_t *settings)
 			blog(LOG_WARNING, "android-browser: failed to create audio pump thread");
 		}
 	}
-	s->fps = (uint32_t)fps;
+	const uint32_t custom_fps = obs_data_get_bool(settings, "fps_custom") ? (uint32_t)fps : 0;
+	if (s->fps != custom_fps) {
+		s->next_frame = 0;
+	}
+	s->fps = custom_fps;
+	s->shutdown = obs_data_get_bool(settings, "shutdown");
+	s->restart_when_active = obs_data_get_bool(settings, "restart_when_active");
 	const bool audioActive = reroute && s->audio_thread_started;
 	pthread_mutex_unlock(&s->mutex);
 	obs_source_set_audio_active(s->source, audioActive);
@@ -281,39 +290,45 @@ static void proc_reload(void *data, calldata_t *cd)
 {
 	UNUSED_PARAMETER(cd);
 	struct browser_source *s = data;
-	if (!s)
+	if (!s) {
 		return;
+	}
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty)
-		obs_android_browser_reload(s->host);
-	else
+	if (s->host && !s->dirty) {
+		browser_host_reload(s->host);
+	} else {
 		s->reload = true;
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
 static void proc_go_back(void *data, calldata_t *cd)
 {
 	UNUSED_PARAMETER(cd);
 	struct browser_source *s = data;
-	if (!s)
+	if (!s) {
 		return;
+	}
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty)
-		obs_android_browser_go_back(s->host);
+	if (s->host && !s->dirty) {
+		browser_host_go_back(s->host);
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
 static void proc_touch_multi(void *data, calldata_t *cd)
 {
 	struct browser_source *s = data;
-	if (!s || !cd)
+	if (!s || !cd) {
 		return;
+	}
 	const int action = (int)calldata_int(cd, "action");
 	const int x0 = (int)calldata_int(cd, "x0");
 	const int y0 = (int)calldata_int(cd, "y0");
 	const int x1 = (int)calldata_int(cd, "x1");
 	const int y1 = (int)calldata_int(cd, "y1");
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty)
-		obs_android_browser_touch_multi(s->host, action, x0, y0, x1, y1);
+	if (s->host && !s->dirty) {
+		browser_host_touch_multi(s->host, action, x0, y0, x1, y1);
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
 static void *create(obs_data_t *settings, obs_source_t *source)
@@ -368,6 +383,112 @@ static void destroy(void *data)
 	bfree(s->css);
 	bfree(s);
 }
+static void retry_capture(struct browser_source *s, uint64_t now)
+{
+	close_graphics(s);
+	s->retry_at = now + 2000000000ULL;
+	s->status = 2;
+}
+
+enum { BROWSER_CAPTURE_QUEUE_SIZE = 4 };
+
+static void open_capture(struct browser_source *s, uint64_t now)
+{
+	// Match the existing alpha-preserving VirtualDisplay target. The CPU
+	// usage affects allocation; OBS samples the pixels through an EGLImage.
+	const uint64_t usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+	ANativeWindow *window = NULL;
+	if (AImageReader_newWithUsage(s->width, s->height, AIMAGE_FORMAT_RGBA_8888, usage, BROWSER_CAPTURE_QUEUE_SIZE,
+				      &s->reader) !=
+		    AMEDIA_OK ||
+	    AImageReader_getWindow(s->reader, &window) != AMEDIA_OK || !window) {
+		blog(LOG_WARNING, "android-browser: could not allocate the RGBA capture surface");
+		retry_capture(s, now);
+		return;
+	}
+	s->external = gs_android_external_texture_create(s->width, s->height);
+	if (s->external) {
+		const bool audio = s->reroute_audio && s->audio_thread_started;
+		set_audio_accepting(s, audio);
+		s->host = browser_host_create(window, s->width, s->height, s->url, s->css, s->desktop_mode,
+					      s->fit_width, s->page_permissions, audio ? queue_browser_audio : NULL, s);
+	}
+	if (!s->host) {
+		blog(LOG_WARNING, "android-browser: could not start the WebView capture session");
+		retry_capture(s, now);
+		return;
+	}
+	s->started_at = now;
+	s->status = 0;
+	s->reload = false;
+	if (!s->showing) {
+		browser_host_set_visible(s->host, false);
+	}
+}
+
+static bool update_frame(struct browser_source *s)
+{
+	AImage *frame = NULL;
+	int acquire_fence = -1;
+	// acquireLatestImageAsync can reuse the newer image's fence when closing
+	// an older image. Drain a bounded batch and keep each image with its own fence.
+	for (int i = 0; i < BROWSER_CAPTURE_QUEUE_SIZE; i++) {
+		AImage *next = NULL;
+		int next_fence = -1;
+		const media_status_t status = AImageReader_acquireNextImageAsync(s->reader, &next, &next_fence);
+		if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE)
+			break;
+		if (status != AMEDIA_OK) {
+			if (frame)
+				AImage_deleteAsync(frame, acquire_fence);
+			return false;
+		}
+		if (frame)
+			AImage_deleteAsync(frame, acquire_fence);
+		frame = next;
+		acquire_fence = next_fence;
+	}
+	if (!frame)
+		return true;
+
+	AHardwareBuffer *buffer = NULL;
+	if (AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK ||
+	    !gs_android_external_texture_set_buffer(s->external, buffer)) {
+		AImage_deleteAsync(frame, acquire_fence);
+		return false;
+	}
+	// Compensate for the interop shader's vertical flip.
+	static const float transform[16] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1};
+	int release_fence = -1;
+	s->image = gs_android_external_texture_render_fenced(s->external, transform, acquire_fence, &release_fence);
+	AImage_deleteAsync(frame, release_fence);
+	if (!s->image) {
+		return false;
+	}
+	s->status = 1;
+	return true;
+}
+
+static void draw_frame(struct browser_source *s)
+{
+	const bool prev_linear = gs_get_linear_srgb();
+	const bool scrgb = gs_get_color_space() == GS_CS_709_SCRGB;
+	// Android's compositor writes premultiplied RGBA.
+	gs_set_linear_srgb(gs_get_color_space() != GS_CS_SRGB);
+	gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	if (scrgb) {
+		gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
+				    obs_get_video_sdr_white_level() / 80.0f);
+	}
+	gs_blend_state_push();
+	gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+	while (gs_effect_loop(draw, scrgb ? "DrawMultiply" : "Draw")) {
+		obs_source_draw(s->image, 0, 0, s->width, s->height, false);
+	}
+	gs_blend_state_pop();
+	gs_set_linear_srgb(prev_linear);
+}
+
 static void render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
@@ -377,116 +498,31 @@ static void render(void *data, gs_effect_t *effect)
 		close_graphics(s);
 		s->dirty = false;
 	}
-	uint64_t now = os_gettime_ns();
-	if (!s->host && now >= s->retry_at) {
-		close_graphics(s);
-		s->external = gs_android_external_texture_create(s->width, s->height);
-		if (s->external) {
-			/* A transparent source must not use a SurfaceTexture: this
-			 * device's hardware composer writes an opaque target, so alpha
-			 * never reaches the texture (verified with a raw frame probe).
-			 * ImageReader buffers cannot be scanned out, which keeps
-			 * SurfaceFlinger on the GPU composition path, and the frames are
-			 * then sampled through an EGLImage - no CPU copy either way. */
-			const uint32_t texture =
-				s->reader_mode ? 0 : gs_android_external_texture_get_id(s->external);
-			const bool audio = s->reroute_audio && s->audio_thread_started;
-			set_audio_accepting(s, audio);
-			s->host = obs_android_browser_create_with_audio(texture, s->width, s->height, s->url, s->css,
-									s->transparent, s->desktop_mode, s->fit_width,
-									audio ? queue_browser_audio : NULL, s);
-		}
-		if (s->host) {
-			s->started_at = now;
-			s->status = 0;
-		}
-		if (!s->host) {
-			close_graphics(s);
-			s->retry_at = now + 2000000000ULL;
-			s->status = 2;
+	const uint64_t now = os_gettime_ns();
+	if (!s->host && (!s->shutdown || s->showing) && now >= s->retry_at) {
+		open_capture(s, now);
+	}
+
+	if (s->host && s->reload) {
+		browser_host_reload(s->host);
+		s->reload = false;
+	}
+	const uint64_t video_frame = obs_get_video_frame_time();
+	if (s->host && video_frame != s->last_video_frame && (!s->fps || now + 1000000ULL >= s->next_frame)) {
+		s->last_video_frame = video_frame;
+		if (!update_frame(s) || (!s->image && now - s->started_at > 10000000000ULL)) {
+			blog(LOG_WARNING, "android-browser: capture failed or no first frame; retrying");
+			retry_capture(s, now);
+		} else if (s->fps) {
+			const uint64_t interval = 1000000000ULL / s->fps;
+			if (!s->next_frame || now > s->next_frame + interval) {
+				s->next_frame = now;
+			}
+			s->next_frame += interval;
 		}
 	}
-	if (s->host) {
-		if (s->reload) {
-			obs_android_browser_reload(s->host);
-			s->reload = false;
-		}
-		if (now >= s->next_frame) {
-			float matrix[16];
-			int result = obs_android_browser_update(s->host, matrix);
-			if (result > 0) {
-				if (s->reader_mode) {
-					/* A gralloc image reaches GL bottom-up, while the
-					 * interop shader already flips V once for the
-					 * SurfaceTexture layout. Compensate with the opposite
-					 * flip here; the SurfaceTexture path instead gets its
-					 * orientation from the producer's matrix. */
-					matrix[5] = -1.0f;
-					matrix[13] = 1.0f;
-					void *buffer = obs_android_browser_take_buffer(s->host);
-					if (buffer && gs_android_external_texture_set_buffer(s->external, buffer))
-						s->has_image = true;
-				} else {
-					s->has_image = true;
-				}
-				if (!s->has_image) {
-					/* Nothing bound yet: sampling an unbound external
-					 * texture would draw undefined pixels. */
-				} else if ((s->image = gs_android_external_texture_render(s->external, matrix)))
-					s->status = 1;
-				else {
-					close_graphics(s);
-					s->has_image = false;
-					s->retry_at = now + 2000000000ULL;
-					s->status = 2;
-				}
-			} else if (result < 0 || (s->status == 0 && now - s->started_at > 10000000000ULL)) {
-				blog(LOG_WARNING, "android-browser: surface failed or no first frame; retrying");
-				close_graphics(s);
-				s->has_image = false;
-				s->retry_at = now + 2000000000ULL;
-				s->status = 2;
-			}
-			s->next_frame = now + 1000000000ULL / s->fps;
-		}
-		if (s->image) {
-			/* Same alpha contract as the screen-capture source: the blend
-			 * state and the shader technique are stated explicitly, because a
-			 * scene item's blend mode must not be able to turn clear pixels
-			 * into opaque black, and because premultiplied versus straight
-			 * input needs a different RGB source factor. */
-			const long alpha_mode = os_atomic_load_long(&s->alpha_mode);
-			const bool prev_linear = gs_get_linear_srgb();
-			if (alpha_mode == BROWSER_ALPHA_COMPAT)
-				gs_set_linear_srgb(false);
-			gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-			const enum gs_color_space space = gs_get_color_space();
-			bool linear = gs_get_linear_srgb() || (space != GS_CS_SRGB);
-			const bool premultiplied = alpha_mode == BROWSER_ALPHA_PREMULTIPLIED;
-			const bool straight = alpha_mode == BROWSER_ALPHA_STRAIGHT;
-			const bool scrgb = space == GS_CS_709_SCRGB;
-			const char *technique = "Draw";
-			gs_blend_state_push();
-			if (straight || premultiplied) {
-				gs_set_linear_srgb(linear);
-				if (scrgb) {
-					technique = straight ? "DrawNonlinearAlphaMultiply" : "DrawMultiply";
-					gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
-							    obs_get_video_sdr_white_level() / 80.0f);
-				} else if (linear && straight) {
-					technique = "DrawNonlinearAlpha";
-				}
-				gs_blend_function_separate((premultiplied || linear) ? GS_BLEND_ONE : GS_BLEND_SRCALPHA,
-							   GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-			} else {
-				gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
-							   GS_BLEND_INVSRCALPHA);
-			}
-			while (gs_effect_loop(draw, technique))
-				obs_source_draw(s->image, 0, 0, s->width, s->height, false);
-			gs_blend_state_pop();
-			gs_set_linear_srgb(prev_linear);
-		}
+	if (s->image) {
+		draw_frame(s);
 	}
 	pthread_mutex_unlock(&s->mutex);
 }
@@ -506,30 +542,75 @@ static uint32_t height(void *data)
 	pthread_mutex_unlock(&s->mutex);
 	return v;
 }
-static void set_visible(void *data, bool visible)
+static void set_visible(struct browser_source *s, bool visible)
 {
-	struct browser_source *s = data;
 	pthread_mutex_lock(&s->mutex);
-	if (s->host)
-		obs_android_browser_set_visible(s->host, visible);
+	s->showing = visible;
+	if (s->host && (!s->shutdown || visible)) {
+		browser_host_set_visible(s->host, visible);
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
+
 static void show(void *data)
 {
 	set_visible(data, true);
 }
+
 static void hide(void *data)
 {
 	set_visible(data, false);
 }
+
+static void activate(void *data)
+{
+	struct browser_source *s = data;
+	pthread_mutex_lock(&s->mutex);
+	if (s->restart_when_active && s->host && !s->dirty) {
+		s->reload = true;
+	}
+	pthread_mutex_unlock(&s->mutex);
+}
+
+static void tick(void *data, float seconds)
+{
+	UNUSED_PARAMETER(seconds);
+	struct browser_source *s = data;
+	const uint64_t now = os_gettime_ns();
+	pthread_mutex_lock(&s->mutex);
+	const bool should_close = s->host && s->shutdown && !s->showing;
+	const bool check_host = s->host && !s->dirty && now >= s->host_check_at;
+	pthread_mutex_unlock(&s->mutex);
+	if (!should_close && !check_host) {
+		return;
+	}
+
+	obs_enter_graphics();
+	pthread_mutex_lock(&s->mutex);
+	if (s->host && s->shutdown && !s->showing) {
+		close_graphics(s);
+		s->retry_at = 0;
+		s->status = 0;
+	} else if (s->host && !s->dirty && now >= s->host_check_at) {
+		s->host_check_at = now + 1000000000ULL;
+		if (browser_host_failed(s->host)) {
+			blog(LOG_WARNING, "android-browser: WebView host failed; retrying");
+			retry_capture(s, now);
+		}
+	}
+	pthread_mutex_unlock(&s->mutex);
+	obs_leave_graphics();
+}
 static void touch(void *data, const struct obs_mouse_event *event, int action)
 {
 	struct browser_source *s = data;
-	if (!event)
+	if (!event) {
 		return;
+	}
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty)
-		obs_android_browser_touch(s->host, event->x, event->y, action);
+	if (s->host && !s->dirty) {
+		browser_host_touch(s->host, event->x, event->y, action);
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
 static void mouse_click(void *data, const struct obs_mouse_event *event, int32_t type, bool up, uint32_t count)
@@ -540,8 +621,9 @@ static void mouse_click(void *data, const struct obs_mouse_event *event, int32_t
 	} else if (type == MOUSE_RIGHT && !up && event) {
 		struct browser_source *s = data;
 		pthread_mutex_lock(&s->mutex);
-		if (s->host && !s->dirty)
-			obs_android_browser_right_click(s->host, event->x, event->y);
+		if (s->host && !s->dirty) {
+			browser_host_right_click(s->host, event->x, event->y);
+		}
 		pthread_mutex_unlock(&s->mutex);
 	}
 }
@@ -552,27 +634,32 @@ static void mouse_move(void *data, const struct obs_mouse_event *event, bool lea
 static void mouse_wheel(void *data, const struct obs_mouse_event *event, int x_delta, int y_delta)
 {
 	struct browser_source *s = data;
-	if (!event || (x_delta == 0 && y_delta == 0))
+	if (!event || (x_delta == 0 && y_delta == 0)) {
 		return;
+	}
 	pthread_mutex_lock(&s->mutex);
-	if (s->host && !s->dirty)
-		obs_android_browser_wheel(s->host, event->x, event->y, x_delta, y_delta);
+	if (s->host && !s->dirty) {
+		browser_host_wheel(s->host, event->x, event->y, x_delta, y_delta);
+	}
 	pthread_mutex_unlock(&s->mutex);
 }
 static void defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, "is_local_file", false);
 	obs_data_set_default_string(settings, "local_file", "");
-	obs_data_set_default_string(settings, "url", "https://obsproject.com/");
-	obs_data_set_default_string(settings, "css", "");
+	obs_data_set_default_string(settings, "url", "https://obsproject.com/browser-source");
+	obs_data_set_default_string(settings, "css",
+				    "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }");
 	obs_data_set_default_int(settings, "width", 1280);
 	obs_data_set_default_int(settings, "height", 720);
 	obs_data_set_default_int(settings, "fps", 30);
 	obs_data_set_default_bool(settings, "desktop_mode", false);
 	obs_data_set_default_bool(settings, "fit_width", false);
-	obs_data_set_default_bool(settings, "transparent", false);
+	obs_data_set_default_bool(settings, "shutdown", false);
+	obs_data_set_default_bool(settings, "restart_when_active", false);
+	obs_data_set_default_bool(settings, "fps_custom", false);
 	obs_data_set_default_bool(settings, "reroute_audio", false);
-	obs_data_set_default_int(settings, "alpha_mode", BROWSER_ALPHA_COMPAT);
+	obs_data_set_default_int(settings, "webpage_control_level", 0);
 }
 static bool refresh(obs_properties_t *props, obs_property_t *property, void *data)
 {
@@ -596,6 +683,13 @@ static bool is_local_file_modified(obs_properties_t *props, obs_property_t *prop
 	obs_property_set_visible(local_file, enabled);
 	return true;
 }
+static bool fps_custom_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_set_visible(obs_properties_get(props, "fps"), obs_data_get_bool(settings, "fps_custom"));
+	return true;
+}
+
 static obs_properties_t *properties(void *data)
 {
 	obs_properties_t *p = obs_properties_create();
@@ -604,8 +698,10 @@ static obs_properties_t *properties(void *data)
 		pthread_mutex_lock(&s->mutex);
 		int status = s->status;
 		pthread_mutex_unlock(&s->mutex);
-		const char *key = status == 1 ? "StatusReceiving" : status == 2 ? "StatusRetrying" : "StatusStarting";
-		obs_properties_add_text(p, "browser_status", obs_module_text(key), OBS_TEXT_INFO);
+		if (status != 1) {
+			const char *key = status == 2 ? "StatusRetrying" : "StatusStarting";
+			obs_properties_add_text(p, "browser_status", obs_module_text(key), OBS_TEXT_INFO);
+		}
 	}
 	obs_property_t *local = obs_properties_add_bool(p, "is_local_file", obs_module_text("LocalFile"));
 	obs_property_set_modified_callback(local, is_local_file_modified);
@@ -623,22 +719,26 @@ static obs_properties_t *properties(void *data)
 	obs_properties_add_text(p, "url", obs_module_text("URL"), OBS_TEXT_DEFAULT);
 	obs_properties_add_int(p, "width", obs_module_text("Width"), 1, 4096, 1);
 	obs_properties_add_int(p, "height", obs_module_text("Height"), 1, 4096, 1);
+	obs_property_t *fps = obs_properties_add_bool(p, "fps_custom", obs_module_text("CustomFrameRate"));
+	obs_property_set_modified_callback(fps, fps_custom_modified);
 	obs_properties_add_int(p, "fps", obs_module_text("FPS"), 1, 60, 1);
 	obs_property_t *desktop = obs_properties_add_bool(p, "desktop_mode", obs_module_text("DesktopMode"));
 	obs_property_set_long_description(desktop, obs_module_text("DesktopMode.Description"));
 	obs_property_t *fit = obs_properties_add_bool(p, "fit_width", obs_module_text("FitWidth"));
 	obs_property_set_long_description(fit, obs_module_text("FitWidth.Description"));
-	obs_property_t *transparent = obs_properties_add_bool(p, "transparent", obs_module_text("Transparent"));
-	obs_property_set_long_description(transparent, obs_module_text("Transparent.Description"));
 	obs_property_t *audio = obs_properties_add_bool(p, "reroute_audio", obs_module_text("RerouteAudio"));
 	obs_property_set_long_description(audio, obs_module_text("RerouteAudio.Description"));
-	obs_property_t *alpha = obs_properties_add_list(p, "alpha_mode", obs_module_text("AlphaMode"),
-							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Compat"), BROWSER_ALPHA_COMPAT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Straight"), BROWSER_ALPHA_STRAIGHT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Premultiplied"), BROWSER_ALPHA_PREMULTIPLIED);
-	obs_property_set_long_description(alpha, obs_module_text("AlphaMode.Description"));
 	obs_properties_add_text(p, "css", obs_module_text("CSS"), OBS_TEXT_MULTILINE);
+	obs_properties_add_bool(p, "shutdown", obs_module_text("ShutdownSourceNotVisible"));
+	obs_properties_add_bool(p, "restart_when_active", obs_module_text("RefreshBrowserActive"));
+	obs_property_t *permissions = obs_properties_add_list(p, "webpage_control_level", obs_module_text("PagePermissions"),
+							     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.None"), 0);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.ReadObs"), 1);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.ReadUser"), 2);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.Basic"), 3);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.Advanced"), 4);
+	obs_property_list_add_int(permissions, obs_module_text("PagePermissions.All"), 5);
 	obs_properties_add_button2(p, "refresh", obs_module_text("Refresh"), refresh, data);
 	return p;
 }
@@ -653,16 +753,24 @@ static struct obs_source_info info = {
 	.get_width = width,
 	.get_height = height,
 	.video_render = render,
+	.video_tick = tick,
 	.get_defaults = defaults,
 	.get_properties = properties,
 	.show = show,
 	.hide = hide,
+	.activate = activate,
 	.mouse_click = mouse_click,
 	.mouse_move = mouse_move,
 	.mouse_wheel = mouse_wheel,
+	.icon_type = OBS_ICON_TYPE_BROWSER,
 };
 bool obs_module_load(void)
 {
 	obs_register_source(&info);
 	return true;
+}
+
+void obs_module_unload(void)
+{
+	browser_jni_shutdown();
 }
