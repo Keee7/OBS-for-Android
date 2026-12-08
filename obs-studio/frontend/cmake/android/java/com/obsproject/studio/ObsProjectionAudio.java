@@ -61,6 +61,11 @@ public final class ObsProjectionAudio {
 
     private static native void nativeOnPcm(long sessionId, short[] pcm, int frames, int sampleRate, int channels);
 
+    public static boolean isRunning() {
+        final Session session = activeSession;
+        return session != null && session.isAlive();
+    }
+
     /**
      * 起内录。成功返回 {实到采样率, 实到声道数}，失败返回 null（原因留在 ObsProjectionHost 诊断里）。
      * sessionId 由 native 在启动前分配并传入，确保首帧到达时即可完成会话校验。

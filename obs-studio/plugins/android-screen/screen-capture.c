@@ -56,7 +56,7 @@ struct screen_source {
 	/* GPU 采集字段及 state 均由 OBS 图形上下文串行访问；非渲染线程碰之前需 obs_enter_graphics()。 */
 	enum screen_capture_state state;
 	volatile long gpu_runtime_failed;
-	bool audio_attempted;
+	bool audio_started;
 
 	struct android_image_source img;
 	_Atomic uint32_t width;      /* OBS source output width */
@@ -93,7 +93,7 @@ struct screen_source {
 	uint64_t next_try_ns;
 	bool consent_asked;
 	volatile long manual_consent_requested;
-	bool display_started;
+	int32_t display_generation;
 
 	uint64_t opened_ns;
 	uint64_t frames_at_open;
@@ -280,7 +280,7 @@ static void screen_on_acquire_error(void *owner, media_status_t st)
 	drop_frame((struct screen_source *)owner, "acquireLatestImage 没拿到帧", (int32_t)st, 0);
 }
 
-static void close_capture(struct screen_source *c, const char *why)
+static void close_video_capture(struct screen_source *c, const char *why)
 {
 	/* 图形锁仅覆盖 GPU 句柄与 state 重置，绝不涵盖音频停止或 AImageReader 回调等待。 */
 	obs_enter_graphics();
@@ -298,24 +298,14 @@ static void close_capture(struct screen_source *c, const char *why)
 	c->state = SCREEN_STATE_IDLE;
 	obs_leave_graphics();
 
-	if (c->audio_attempted) {
-		screen_audio_release(c->source);
-		c->audio_attempted = false;
-	}
-
-	if (c->display_started) {
-		screen_jni_stop_display();
-		c->display_started = false;
+	if (c->display_generation) {
+		screen_jni_stop_display(c->display_generation);
+		c->display_generation = 0;
 	}
 
 	if (c->gpu_reader) {
 		AImageReader_delete(c->gpu_reader);
 		c->gpu_reader = NULL;
-	}
-
-	if (c->show_touches_applied) {
-		screen_jni_set_show_touches(false);
-		c->show_touches_applied = false;
 	}
 
 	android_image_source_close(&c->img, "android-screen", 2000);
@@ -336,6 +326,19 @@ static void close_capture(struct screen_source *c, const char *why)
 	atomic_store(&c->crop_packed, 0);
 	c->width = 0;
 	c->height = 0;
+}
+
+static void close_capture(struct screen_source *c, const char *why)
+{
+	if (c->audio_started) {
+		screen_audio_release(c->source);
+		c->audio_started = false;
+	}
+	close_video_capture(c, why);
+	if (c->show_touches_applied) {
+		screen_jni_set_show_touches(false);
+		c->show_touches_applied = false;
+	}
 }
 
 static bool capture_geometry(struct screen_source *c, struct screen_geometry *g, uint32_t *dpi, int *fill_mode_out)
@@ -404,20 +407,20 @@ static ANativeWindow *open_cpu_reader(struct screen_source *c, uint32_t width, u
 	return NULL;
 }
 
-static bool open_capture(struct screen_source *c)
+static bool open_capture(struct screen_source *c, int32_t expected_generation)
 {
 	struct screen_geometry g = {0};
 	uint32_t dpi = 0;
 	int fill_mode = SCREEN_FILL_FIT_CONTENT;
 
-	c->frames_at_open = c->frames_out;
-	c->no_frame_warned = false;
-	c->cpu_next_frame_ns = 0;
-
 	if (!android_image_source_is_idle(&c->img)) {
 		log_error_key("Err.CallbackBusy", NULL, 0);
 		return false;
 	}
+
+	c->frames_at_open = c->frames_out;
+	c->no_frame_warned = false;
+	c->cpu_next_frame_ns = 0;
 
 	if (!capture_geometry(c, &g, &dpi, &fill_mode)) {
 		log_error_key("Err.ScreenSize", NULL, 0);
@@ -441,7 +444,8 @@ static bool open_capture(struct screen_source *c)
 	c->width = g.out_w;
 	c->height = g.out_h;
 
-	if (!screen_jni_start_display(window, g.cap_w, g.cap_h, dpi)) {
+	c->display_generation = screen_jni_start_display(window, g.cap_w, g.cap_h, dpi, expected_generation);
+	if (!c->display_generation) {
 		char reason[768];
 		screen_jni_capture_error(reason, sizeof(reason));
 		char width[16], height[16];
@@ -449,17 +453,17 @@ static bool open_capture(struct screen_source *c)
 		snprintf(height, sizeof(height), "%u", g.cap_h);
 		const char *args[] = {width, height, reason[0] ? reason : obs_module_text("Err.VirtualDisplayNoReason")};
 		log_error_key("Err.VirtualDisplay", args, 3);
-		close_capture(c, "投影面没建成");
+		close_video_capture(c, "投影面没建成");
 		return false;
 	}
-	c->display_started = true;
 	c->opened_ns = os_gettime_ns();
 	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
 	screen_jni_set_frame_rate(fps);
 	c->applied_fps = fps;
-	if (os_atomic_load_long(&c->show_touches)) {
-		screen_jni_set_show_touches(true);
-		c->show_touches_applied = true;
+	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
+	if (want_touches != c->show_touches_applied) {
+		screen_jni_set_show_touches(want_touches);
+		c->show_touches_applied = want_touches;
 	}
 
 	const bool gpu = c->gpu_reader != NULL;
@@ -471,8 +475,12 @@ static bool open_capture(struct screen_source *c)
 	c->state = gpu ? SCREEN_STATE_GPU : SCREEN_STATE_CPU;
 	obs_leave_graphics();
 
-	screen_audio_acquire(c->source);
-	c->audio_attempted = true;
+	if (c->audio_started && !screen_jni_audio_is_running()) {
+		screen_audio_release(c->source);
+		c->audio_started = false;
+	}
+	if (!c->audio_started)
+		c->audio_started = screen_audio_acquire(c->source);
 
 	blog(LOG_INFO, "android-screen: %s 采集已启动（VD=%ux%u 裁剪=(%u,%u,%u,%u) 输出=%ux%u fps=%u），等待首帧",
 	     gpu ? "GPU" : "CPU", g.cap_w, g.cap_h, g.crop_x, g.crop_y, g.crop_w, g.crop_h, g.out_w, g.out_h,
@@ -525,7 +533,7 @@ static void try_start(struct screen_source *c)
 		return;
 	}
 
-	if (!open_capture(c)) {
+	if (!open_capture(c, 0)) {
 		// A failed display may invalidate consent. Wait for another request.
 		c->consent_asked = true;
 		return;
@@ -583,8 +591,12 @@ static void check_live(struct screen_source *c)
 
 	blog(LOG_INFO, "android-screen: 采集尺寸变化 VD %ux%u → %ux%u（输出 %ux%u），重建投影面", c->cap_width,
 	     c->cap_height, g.cap_w, g.cap_h, g.out_w, g.out_h);
-	close_capture(c, "屏幕尺寸变化");
-	try_start(c);
+	const int32_t generation = c->display_generation;
+	close_video_capture(c, "屏幕尺寸变化");
+	if (!open_capture(c, generation)) {
+		close_capture(c, "尺寸变化后无法重接投影面");
+		c->consent_asked = true;
+	}
 }
 
 static const char *screen_getname(void *unused)

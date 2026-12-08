@@ -30,8 +30,8 @@ struct Projection {
 		  has_consent(method(env, cls.value, "hasProjection", "()Z")),
 		  release_consent(method(env, cls.value, "stopProjection", "(Ljava/lang/String;)Z")),
 		  size(method(env, cls.value, "captureSize", "(Landroid/content/Context;)[I")),
-		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;III)Z")),
-		  stop(method(env, cls.value, "stopCapture", "(Ljava/lang/String;)V")),
+		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;IIII)I")),
+		  stop(method(env, cls.value, "stopCapture", "(Ljava/lang/String;I)V")),
 		  error(method(env, cls.value, "captureError", "()Ljava/lang/String;")),
 		  fps(method(env, cls.value, "setCaptureFrameRate", "(I)V")),
 		  set_touches(method(env, cls.value, "setTouchCursorEnabled", "(Landroid/content/Context;Z)Z")),
@@ -66,12 +66,13 @@ bool get_size(const Env &env, const Projection &host, jint (&size)[3])
 
 struct AudioHost {
 	GlobalClass cls;
-	jmethodID start, stop;
+	jmethodID start, stop, running;
 
 	explicit AudioHost(const Env &env)
 		: cls(env, "com.obsproject.studio.ObsProjectionAudio"),
 		  start(method(env, cls.value, "start", "(J)[I")),
-		  stop(method(env, cls.value, "stop", "()V"))
+		  stop(method(env, cls.value, "stop", "()V")),
+		  running(method(env, cls.value, "isRunning", "()Z"))
 	{
 	}
 };
@@ -170,25 +171,28 @@ bool screen_jni_display_size(uint32_t *width, uint32_t *height, uint32_t *dpi)
 	return true;
 }
 
-bool screen_jni_start_display(void *native_window, uint32_t width, uint32_t height, uint32_t dpi)
+int32_t screen_jni_start_display(void *native_window, uint32_t width, uint32_t height, uint32_t dpi,
+				 int32_t expected_generation)
 {
 	Env env;
 	const auto *host = projection(env);
 	if (!host || !host->start || !host->release_surface || !native_window)
-		return false;
+		return 0;
 	auto *window = static_cast<ANativeWindow *>(native_window);
 	jobject surface = ANativeWindow_toSurface(env.get(), window);
-	bool started = false;
+	jint generation = 0;
 	if (!env.failed() && surface) {
-		const auto ok = env->CallStaticBooleanMethod(host->cls.value, host->start, env.context(), surface,
-						    static_cast<jint>(width), static_cast<jint>(height),
-						    static_cast<jint>(dpi));
-		started = !env.failed() && ok;
+		const jint result =
+			env->CallStaticIntMethod(host->cls.value, host->start, env.context(), surface,
+						 static_cast<jint>(width), static_cast<jint>(height),
+						 static_cast<jint>(dpi), static_cast<jint>(expected_generation));
+		if (!env.failed())
+			generation = result;
 	}
 	if (!surface)
-		return false;
+		return 0;
 	// Ownership transfers only when the host attaches the surface successfully.
-	if (!started) {
+	if (!generation) {
 		env->CallVoidMethod(surface, host->release_surface);
 		env.failed();
 	}
@@ -197,17 +201,17 @@ bool screen_jni_start_display(void *native_window, uint32_t width, uint32_t heig
 		env->DeleteGlobalRef(surface);
 	else if (ref == JNIWeakGlobalRefType)
 		env->DeleteWeakGlobalRef(surface);
-	return started;
+	return generation;
 }
 
-void screen_jni_stop_display(void)
+void screen_jni_stop_display(int32_t expected_generation)
 {
 	Env env;
 	if (const auto *host = projection(env); host && host->stop) {
 		const jstring reason = env->NewStringUTF("Screen capture source inactive");
 		if (env.failed())
 			return;
-		env->CallStaticVoidMethod(host->cls.value, host->stop, reason);
+		env->CallStaticVoidMethod(host->cls.value, host->stop, reason, static_cast<jint>(expected_generation));
 		env.failed();
 	}
 }
@@ -315,6 +319,16 @@ bool screen_jni_start_audio(screen_jni_audio_cb cb, void *param, uint32_t *sampl
 	}
 	stop_audio(env, host);
 	return false;
+}
+
+bool screen_jni_audio_is_running(void)
+{
+	Env env;
+	const auto *host = audio_host(env);
+	if (!host || !host->running)
+		return false;
+	const auto running = env->CallStaticBooleanMethod(host->cls.value, host->running);
+	return !env.failed() && running;
 }
 
 void screen_jni_stop_audio(void)
