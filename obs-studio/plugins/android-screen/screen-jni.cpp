@@ -331,6 +331,7 @@ void screen_jni_shutdown(void)
 		return;
 	Env env;
 	const auto *host = audio_host(env);
+	// Java closes and drains the session's PCM calls before stopping the reader.
 	stop_audio(env, host);
 	if (host) {
 		env->UnregisterNatives(host->cls.value);
