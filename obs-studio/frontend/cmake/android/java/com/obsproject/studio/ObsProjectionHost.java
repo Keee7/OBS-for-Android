@@ -418,28 +418,29 @@ public final class ObsProjectionHost {
     /**
      * Attach a capture surface, creating at most one mirrored display per consent.
      * On scene activation or rotation, reuse it via resize()/setSurface().
-     * Failure details are available through captureError() and describe().
+     * Return the consent generation on success, or zero on failure.
+     * A video-only restart can require the generation that owns its audio session.
      */
-    public static synchronized boolean startCapture(Context ctx, Surface s, int w, int h, int dpi) {
-        if (projection == null) {
-            lastError = "startCapture：没有令牌，建不了投影面（先走同意框）";
+    public static synchronized int startCapture(Context ctx, Surface s, int w, int h, int dpi,
+                                                int expectedGeneration) {
+        if (projection == null || (expectedGeneration != 0 && expectedGeneration != consentGen)) {
+            lastError = "startCapture：屏幕共享授权已失效或变更";
             Log.e(TAG, lastError);
-            return false;
+            return 0;
         }
         if (s == null || w <= 0 || h <= 0) {
             lastError = "startCapture：参数不成立 surface=" + s + " " + w + "x" + h;
             Log.e(TAG, lastError);
-            return false;
+            return 0;
         }
         if (captureSurface != null && captureSurface != s) {
             lastError = "已有屏幕源正在采集，请复用已有源，或停用它再启用另一屏幕源";
-            return false;
+            return 0;
         }
         try {
             // Android 14+: one createVirtualDisplay per consent, including scene reactivation.
             // Resizing/replacing an ImageReader must reuse that display.
             session.attach(s, w, h, (dpi > 0) ? dpi : 160);
-            captureSurface = s;
             applySurfaceFrameRate(s, captureFps);
         } catch (Throwable t) {
             final String error = "屏幕投影启动失败: " + t + "。请停用并重新启用屏幕源，重新授权共享。";
@@ -448,23 +449,18 @@ public final class ObsProjectionHost {
             // A failed create may already consume the token. Never retry it in a loop.
             stopProjection("投影面创建或重接失败");
             lastError = error;
-            return false;
+            return 0;
         }
         lastError = "<none>";
         lastAction = "VirtualDisplay 已创建 " + w + "x" + h + "@" + dpi;
         Log.i(TAG, lastAction);
-        return true;
-    }
-
-    /** Detach only the caller's surface, never a newer or unrelated capture. */
-    public static synchronized void stopCaptureForSurface(Surface surface) {
-        if (surface != null && captureSurface == surface)
-            stopCapture("GPU surface closed");
+        captureSurface = s;
+        return consentGen;
     }
 
     /** Pause delivery while retaining the one display allocated to this consent. */
-    public static synchronized void stopCapture(String why) {
-        if (captureSurface == null)
+    public static synchronized void stopCapture(String why, int expectedGeneration) {
+        if (captureSurface == null || expectedGeneration != consentGen)
             return;
         try {
             if (session != null) session.detach();
@@ -473,18 +469,25 @@ public final class ObsProjectionHost {
             Log.e(TAG, lastError, t);
             stopProjection("暂停投影面失败");
         }
-        captureSurface = null;
+        releaseCaptureSurface();
         Log.i(TAG, "投影面已暂停，保留同一授权的显示（" + why + "）");
+    }
+
+    private static void releaseCaptureSurface() {
+        Surface old = captureSurface;
+        captureSurface = null;
+        if (old != null) old.release();
     }
 
     private static void releaseDisplay() {
         ObsProjectionSession<Surface> old = session;
         session = null;
-        captureSurface = null;
         try {
             if (old != null) old.release();
         } catch (Throwable t) {
             Log.e(TAG, "释放投影显示失败", t);
+        } finally {
+            releaseCaptureSurface();
         }
     }
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// P-18 屏幕采集源（MediaProjection + GPU SurfaceTexture / CPU AImageReader）。
+// P-18 屏幕采集源（MediaProjection + AImageReader）。
 //
 // 与相机那一路最根本的不同：
 //   1) 不套相机的 capture_allowed：OBS 退到后台继续录别的应用是屏幕采集的核心场景，
@@ -10,6 +10,7 @@
 
 #include "screen-jni.h"
 
+#include <android/hardware_buffer.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 
@@ -29,15 +30,15 @@
 #include <graphics/graphics.h>
 #include <obs-android.h>
 
-#include "capture-alpha.h"
 #include "capture-size.h"
-#include "gpu-fallback.h"
 #include "screen-audio.h"
 
 #define MAX_IMAGES 4
 #define RETRY_INTERVAL_NS (1000ULL * 1000000ULL)
 #define LIVE_CHECK_INTERVAL_NS (250ULL * 1000000ULL)
 #define FIRST_FRAME_NS (3000ULL * 1000000ULL)
+#define GPU_FIRST_FRAME_NS (10ULL * 1000000000ULL)
+#define GPU_RETRY_SECONDS 2
 
 /* 全设备一份投影令牌；最后一颗源销毁时交还给系统。 */
 static volatile long live_sources = 0;
@@ -45,19 +46,17 @@ static volatile long live_sources = 0;
 enum screen_capture_state {
 	SCREEN_STATE_IDLE = 0,
 	SCREEN_STATE_CPU,
-	SCREEN_STATE_GPU_PENDING,
-	SCREEN_STATE_GPU_ACTIVE,
+	SCREEN_STATE_GPU,
 };
 
 struct screen_source {
 	obs_source_t *source;
 	pthread_mutex_t lifecycle_mx; /* never acquired by video_render */
-	pthread_mutex_t status_mx;
 
 	/* GPU 采集字段及 state 均由 OBS 图形上下文串行访问；非渲染线程碰之前需 obs_enter_graphics()。 */
 	enum screen_capture_state state;
 	volatile long gpu_runtime_failed;
-	bool audio_attempted;
+	bool audio_started;
 
 	struct android_image_source img;
 	_Atomic uint32_t width;      /* OBS source output width */
@@ -67,6 +66,9 @@ struct screen_source {
 	_Atomic uint64_t crop_packed; /* (x << 48) | (y << 32) | (w << 16) | h */
 	_Atomic uint32_t cpu_frame_w;
 	_Atomic uint32_t cpu_frame_h;
+	/* Used by the CPU reader callback, released after the callback drains. */
+	uint8_t *cpu_rgba;
+	size_t cpu_rgba_capacity;
 
 	volatile long res_mode;
 	volatile long custom_width;
@@ -74,25 +76,24 @@ struct screen_source {
 	volatile long fill_mode;
 	volatile long target_fps;
 	volatile long show_touches;
-	volatile long gpu_requested;
-	volatile long alpha_mode;
 	int applied_fill_mode;
 	uint32_t applied_fps;
 	bool show_touches_applied;
-	bool gpu_applied;
-	_Atomic bool gpu_received;
-	_Atomic bool gpu_failed;
-	uint32_t gpu_dpi;
+	bool cpu_fallback;
+	bool gpu_received;
+	bool gpu_retried;
+	uint64_t gpu_frames;
+	uint64_t gpu_first_poll_ns;
 	uint64_t gpu_next_frame_ns;
 	uint64_t cpu_next_frame_ns;
 	gs_android_external_texture_t *gpu_external;
 	gs_texture_t *gpu_image;
-	void *gpu_host;
+	AImageReader *gpu_reader;
 
 	uint64_t next_try_ns;
 	bool consent_asked;
 	volatile long manual_consent_requested;
-	bool display_started;
+	int32_t display_generation;
 
 	uint64_t opened_ns;
 	uint64_t frames_at_open;
@@ -100,9 +101,6 @@ struct screen_source {
 
 	_Atomic uint64_t frames_out;
 	_Atomic uint64_t frames_dropped;
-	_Atomic uint64_t gpu_frames;
-	_Atomic uint32_t gpu_retries;
-	char last_error[1024];
 };
 
 static inline uint64_t pack_crop(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -119,15 +117,12 @@ static inline void unpack_crop(uint64_t p, uint32_t *x, uint32_t *y, uint32_t *w
 	*h = (uint32_t)(p & 0xFFFFu);
 }
 
-static void set_error_key(struct screen_source *c, const char *key, const char *const *args, size_t nargs)
+static void log_error_key(const char *key, const char *const *args, size_t nargs)
 {
 	struct dstr msg;
 	obs_android_format_locale(&msg, obs_module_text(key), args, nargs);
-	pthread_mutex_lock(&c->status_mx);
-	obs_android_copy_utf8(c->last_error, sizeof(c->last_error), msg.array ? msg.array : "");
+	blog(LOG_WARNING, "android-screen: %s", msg.array ? msg.array : "");
 	dstr_free(&msg);
-	blog(LOG_WARNING, "android-screen: %s", c->last_error);
-	pthread_mutex_unlock(&c->status_mx);
 }
 
 static void drop_frame(struct screen_source *c, const char *why, int32_t a, int32_t b)
@@ -136,6 +131,24 @@ static void drop_frame(struct screen_source *c, const char *why, int32_t a, int3
 	if (c->frames_dropped == 1 || (c->frames_dropped % 300) == 0)
 		blog(LOG_WARNING, "android-screen: 丢帧（%s，参数=%d,%d，累计丢弃=%llu 帧）", why, (int)a, (int)b,
 		     (unsigned long long)c->frames_dropped);
+}
+
+/* Libobs async RGBA takes straight sRGB, while MediaProjection supplies
+ * RGB premultiplied in encoded sRGB. */
+static void unpremultiply_row(uint8_t *dst, const uint8_t *src, size_t pixels)
+{
+	for (size_t i = 0; i < pixels; ++i, dst += 4, src += 4) {
+		const unsigned alpha = src[3];
+		if (alpha == 255) {
+			memcpy(dst, src, 4);
+			continue;
+		}
+		for (int channel = 0; channel < 3; ++channel) {
+			const unsigned value = alpha ? (src[channel] * 255u + alpha / 2u) / alpha : 0;
+			dst[channel] = (uint8_t)(value > 255u ? 255u : value);
+		}
+		dst[3] = (uint8_t)alpha;
+	}
 }
 
 static void push_frame(struct screen_source *c, obs_source_t *src, AImage *image)
@@ -238,26 +251,23 @@ static void push_frame(struct screen_source *c, obs_source_t *src, AImage *image
 		     (int)crop.right, (int)crop.bottom, fw, fh, (unsigned)amin, (unsigned)amax);
 	}
 
-	uint8_t *straight = NULL;
-	if (os_atomic_load_long(&c->alpha_mode) == SCREEN_ALPHA_PREMULTIPLIED) {
-		const size_t stride = (size_t)cw * 4;
-		if ((size_t)ch > SIZE_MAX / stride || stride > UINT32_MAX) {
-			drop_frame(c, "透明帧尺寸过大", cw, ch);
-			return;
-		}
-		straight = bmalloc(stride * (size_t)ch);
-		for (int32_t y = 0; y < ch; ++y)
-			screen_alpha_unpremultiply(straight + (size_t)y * stride,
-						   out.data[0] + (size_t)y * row, (size_t)cw);
-		out.data[0] = straight;
-		out.linesize[0] = (uint32_t)stride;
+	const size_t stride = (size_t)cw * 4;
+	if ((size_t)ch > SIZE_MAX / stride || stride > UINT32_MAX) {
+		drop_frame(c, "透明帧尺寸过大", cw, ch);
+		return;
 	}
+	const size_t size = stride * (size_t)ch;
+	if (size > c->cpu_rgba_capacity) {
+		c->cpu_rgba = brealloc(c->cpu_rgba, size);
+		c->cpu_rgba_capacity = size;
+	}
+	for (int32_t y = 0; y < ch; ++y)
+		unpremultiply_row(c->cpu_rgba + (size_t)y * stride, out.data[0] + (size_t)y * row, (size_t)cw);
+	out.data[0] = c->cpu_rgba;
+	out.linesize[0] = (uint32_t)stride;
 	obs_source_output_video(src, &out);
-	bfree(straight);
 
 	c->frames_out++;
-	if (c->frames_out == 1)
-		obs_source_update_properties(src);
 }
 
 static void screen_on_frame(void *owner, obs_source_t *src, AImage *image)
@@ -270,42 +280,43 @@ static void screen_on_acquire_error(void *owner, media_status_t st)
 	drop_frame((struct screen_source *)owner, "acquireLatestImage 没拿到帧", (int32_t)st, 0);
 }
 
-static void close_capture(struct screen_source *c, const char *why)
+static void close_video_capture(struct screen_source *c, const char *why)
 {
-	blog(LOG_INFO, "android-screen: 停止屏幕采集（原因=%s）", why);
-
 	/* 图形锁仅覆盖 GPU 句柄与 state 重置，绝不涵盖音频停止或 AImageReader 回调等待。 */
 	obs_enter_graphics();
-	if (c->gpu_host) {
-		screen_jni_gpu_destroy(c->gpu_host);
-		c->gpu_host = NULL;
-	}
+	const enum screen_capture_state state = c->state;
+	const uint64_t gpu_frames = c->gpu_frames;
 	c->gpu_image = NULL;
 	if (c->gpu_external) {
 		gs_android_external_texture_destroy(c->gpu_external);
 		c->gpu_external = NULL;
 	}
 	c->gpu_received = false;
+	c->gpu_first_poll_ns = 0;
 	c->gpu_next_frame_ns = 0;
+	os_atomic_set_long(&c->gpu_runtime_failed, 0);
 	c->state = SCREEN_STATE_IDLE;
 	obs_leave_graphics();
 
-	if (c->audio_attempted) {
-		screen_audio_release(c->source);
-		c->audio_attempted = false;
+	if (c->display_generation) {
+		screen_jni_stop_display(c->display_generation);
+		c->display_generation = 0;
 	}
 
-	if (c->display_started) {
-		screen_jni_stop_display();
-		c->display_started = false;
-	}
-
-	if (c->show_touches_applied) {
-		screen_jni_set_show_touches(false);
-		c->show_touches_applied = false;
+	if (c->gpu_reader) {
+		AImageReader_delete(c->gpu_reader);
+		c->gpu_reader = NULL;
 	}
 
 	android_image_source_close(&c->img, "android-screen", 2000);
+
+	if (state == SCREEN_STATE_GPU) {
+		blog(LOG_INFO, "android-screen: 停止 GPU 采集（原因=%s，已导入 %llu 帧）", why,
+		     (unsigned long long)gpu_frames);
+	} else if (state == SCREEN_STATE_CPU) {
+		blog(LOG_INFO, "android-screen: 停止 CPU 采集（原因=%s，已送出 %llu 帧，累计丢弃 %llu 帧）", why,
+		     (unsigned long long)(c->frames_out - c->frames_at_open), (unsigned long long)c->frames_dropped);
+	}
 
 	c->cpu_next_frame_ns = 0;
 	c->cpu_frame_w = 0;
@@ -315,6 +326,19 @@ static void close_capture(struct screen_source *c, const char *why)
 	atomic_store(&c->crop_packed, 0);
 	c->width = 0;
 	c->height = 0;
+}
+
+static void close_capture(struct screen_source *c, const char *why)
+{
+	if (c->audio_started) {
+		screen_audio_release(c->source);
+		c->audio_started = false;
+	}
+	close_video_capture(c, why);
+	if (c->show_touches_applied) {
+		screen_jni_set_show_touches(false);
+		c->show_touches_applied = false;
+	}
 }
 
 static bool capture_geometry(struct screen_source *c, struct screen_geometry *g, uint32_t *dpi, int *fill_mode_out)
@@ -332,112 +356,135 @@ static bool capture_geometry(struct screen_source *c, struct screen_geometry *g,
 	return (g->cap_w > 0 && g->cap_h > 0 && g->out_w > 0 && g->out_h > 0 && g->crop_w > 0 && g->crop_h > 0);
 }
 
-static bool open_capture(struct screen_source *c)
+static ANativeWindow *open_gpu_reader(struct screen_source *c, uint32_t width, uint32_t height)
+{
+	ANativeWindow *window = NULL;
+	media_status_t status = AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_RGBA_8888,
+							 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, MAX_IMAGES,
+							 &c->gpu_reader);
+	if (status == AMEDIA_OK && c->gpu_reader) {
+		status = AImageReader_getWindow(c->gpu_reader, &window);
+		if (status == AMEDIA_OK && window)
+			return window;
+	}
+	if (c->gpu_reader) {
+		AImageReader_delete(c->gpu_reader);
+		c->gpu_reader = NULL;
+	}
+	blog(LOG_WARNING, "android-screen: GPU 采集面分配失败（%d），切换到 CPU 采集", (int)status);
+	return NULL;
+}
+
+static ANativeWindow *open_cpu_reader(struct screen_source *c, uint32_t width, uint32_t height)
+{
+	const enum android_image_open_err err =
+		android_image_source_open(&c->img, width, height, AIMAGE_FORMAT_RGBA_8888, MAX_IMAGES, "android-screen");
+	switch (err) {
+	case ANDROID_IMAGE_OK:
+		return c->img.window;
+	case ANDROID_IMAGE_ERR_BUSY:
+		log_error_key("Err.CallbackBusy", NULL, 0);
+		break;
+	case ANDROID_IMAGE_ERR_READER: {
+		char w[16], h[16], status[16];
+		snprintf(w, sizeof(w), "%u", width);
+		snprintf(h, sizeof(h), "%u", height);
+		snprintf(status, sizeof(status), "%d", (int)c->img.last_status);
+		const char *args[] = {w, h, status};
+		log_error_key("Err.ImageReader", args, 3);
+		break;
+	}
+	case ANDROID_IMAGE_ERR_CTX:
+		log_error_key("Err.CallbackAlloc", NULL, 0);
+		break;
+	case ANDROID_IMAGE_ERR_LISTENER:
+		log_error_key("Err.ImageListener", NULL, 0);
+		break;
+	case ANDROID_IMAGE_ERR_WINDOW:
+		log_error_key("Err.NoWindow", NULL, 0);
+		break;
+	}
+	return NULL;
+}
+
+static bool open_capture(struct screen_source *c, int32_t expected_generation)
 {
 	struct screen_geometry g = {0};
 	uint32_t dpi = 0;
 	int fill_mode = SCREEN_FILL_FIT_CONTENT;
 
-	c->opened_ns = os_gettime_ns();
+	if (!android_image_source_is_idle(&c->img)) {
+		log_error_key("Err.CallbackBusy", NULL, 0);
+		return false;
+	}
+
 	c->frames_at_open = c->frames_out;
 	c->no_frame_warned = false;
 	c->cpu_next_frame_ns = 0;
 
-	if (!android_image_source_is_idle(&c->img)) {
-		set_error_key(c, "Err.CallbackBusy", NULL, 0);
-		return false;
-	}
-
 	if (!capture_geometry(c, &g, &dpi, &fill_mode)) {
-		set_error_key(c, "Err.ScreenSize", NULL, 0);
+		log_error_key("Err.ScreenSize", NULL, 0);
 		return false;
 	}
 
-	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
-	screen_jni_set_frame_rate(fps);
-	c->applied_fps = fps;
-	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
-	if (want_touches) {
-		screen_jni_set_show_touches(true);
-		c->show_touches_applied = true;
-	} else if (c->show_touches_applied) {
-		screen_jni_set_show_touches(false);
-		c->show_touches_applied = false;
+	ANativeWindow *window = NULL;
+	if (!c->cpu_fallback) {
+		window = open_gpu_reader(c, g.cap_w, g.cap_h);
+		if (!window)
+			c->cpu_fallback = true;
 	}
-	const uint64_t crop = pack_crop(g.crop_x, g.crop_y, g.crop_w, g.crop_h);
-
-	if (c->gpu_applied) {
-		obs_enter_graphics();
-		c->cap_width = g.cap_w;
-		c->cap_height = g.cap_h;
-		atomic_store(&c->crop_packed, crop);
-		c->width = g.out_w;
-		c->height = g.out_h;
-		c->applied_fill_mode = fill_mode;
-		c->gpu_dpi = dpi;
-		c->gpu_received = false;
-		c->gpu_frames = 0;
-		c->gpu_next_frame_ns = 0;
-		c->state = SCREEN_STATE_GPU_PENDING;
-		obs_leave_graphics();
-		obs_source_output_video(c->source, NULL);
-		blog(LOG_INFO,
-		     "android-screen: 等待在图形线程启动实验性 GPU 采集 VD=%ux%u 裁剪=(%u,%u,%u,%u) 输出=%ux%u fps=%u",
-		     g.cap_w, g.cap_h, g.crop_x, g.crop_y, g.crop_w, g.crop_h, g.out_w, g.out_h, fps);
-		return true;
-	}
-
-	const enum android_image_open_err ierr = android_image_source_open(
-		&c->img, (int32_t)g.cap_w, (int32_t)g.cap_h, AIMAGE_FORMAT_RGBA_8888, MAX_IMAGES, "android-screen");
-	if (ierr != ANDROID_IMAGE_OK) {
-		if (ierr == ANDROID_IMAGE_ERR_BUSY) {
-			set_error_key(c, "Err.CallbackBusy", NULL, 0);
-		} else if (ierr == ANDROID_IMAGE_ERR_READER) {
-			char width[16], height[16], status[16];
-			snprintf(width, sizeof(width), "%u", g.cap_w);
-			snprintf(height, sizeof(height), "%u", g.cap_h);
-			snprintf(status, sizeof(status), "%d", (int)c->img.last_status);
-			const char *args[] = {width, height, status};
-			set_error_key(c, "Err.ImageReader", args, 3);
-		} else if (ierr == ANDROID_IMAGE_ERR_CTX) {
-			set_error_key(c, "Err.CallbackAlloc", NULL, 0);
-		} else if (ierr == ANDROID_IMAGE_ERR_LISTENER) {
-			set_error_key(c, "Err.ImageListener", NULL, 0);
-		} else {
-			set_error_key(c, "Err.NoWindow", NULL, 0);
-		}
+	if (!window)
+		window = open_cpu_reader(c, g.cap_w, g.cap_h);
+	if (!window)
 		return false;
-	}
 
-	atomic_store(&c->crop_packed, crop);
+	atomic_store(&c->crop_packed, pack_crop(g.crop_x, g.crop_y, g.crop_w, g.crop_h));
 	c->cap_width = g.cap_w;
 	c->cap_height = g.cap_h;
 	c->width = g.out_w;
 	c->height = g.out_h;
 
-	if (!screen_jni_start_display(c->img.window)) {
+	c->display_generation = screen_jni_start_display(window, g.cap_w, g.cap_h, dpi, expected_generation);
+	if (!c->display_generation) {
 		char reason[768];
 		screen_jni_capture_error(reason, sizeof(reason));
 		char width[16], height[16];
 		snprintf(width, sizeof(width), "%u", g.cap_w);
 		snprintf(height, sizeof(height), "%u", g.cap_h);
 		const char *args[] = {width, height, reason[0] ? reason : obs_module_text("Err.VirtualDisplayNoReason")};
-		set_error_key(c, "Err.VirtualDisplay", args, 3);
-		close_capture(c, "投影面没建成");
+		log_error_key("Err.VirtualDisplay", args, 3);
+		close_video_capture(c, "投影面没建成");
 		return false;
 	}
-	c->display_started = true;
+	c->opened_ns = os_gettime_ns();
+	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
+	screen_jni_set_frame_rate(fps);
+	c->applied_fps = fps;
+	const bool want_touches = os_atomic_load_long(&c->show_touches) != 0;
+	if (want_touches != c->show_touches_applied) {
+		screen_jni_set_show_touches(want_touches);
+		c->show_touches_applied = want_touches;
+	}
 
+	const bool gpu = c->gpu_reader != NULL;
+	if (gpu)
+		obs_source_output_video(c->source, NULL);
 	obs_enter_graphics();
 	c->applied_fill_mode = fill_mode;
-	c->state = SCREEN_STATE_CPU;
+	c->gpu_frames = 0;
+	c->state = gpu ? SCREEN_STATE_GPU : SCREEN_STATE_CPU;
 	obs_leave_graphics();
 
-	screen_audio_acquire(c->source);
-	c->audio_attempted = true;
+	if (c->audio_started && !screen_jni_audio_is_running()) {
+		screen_audio_release(c->source);
+		c->audio_started = false;
+	}
+	if (!c->audio_started)
+		c->audio_started = screen_audio_acquire(c->source);
 
-	blog(LOG_INFO, "android-screen: 屏幕采集已启动（VD=%ux%u 裁剪=(%u,%u,%u,%u) 输出=%ux%u fps=%u），等待首帧数据",
-	     g.cap_w, g.cap_h, g.crop_x, g.crop_y, g.crop_w, g.crop_h, g.out_w, g.out_h, fps);
+	blog(LOG_INFO, "android-screen: %s 采集已启动（VD=%ux%u 裁剪=(%u,%u,%u,%u) 输出=%ux%u fps=%u），等待首帧",
+	     gpu ? "GPU" : "CPU", g.cap_w, g.cap_h, g.crop_x, g.crop_y, g.crop_w, g.crop_h, g.out_w, g.out_h,
+	     fps);
 	return true;
 }
 
@@ -448,7 +495,7 @@ static int request_screen_consent(struct screen_source *c)
 		char code[16];
 		snprintf(code, sizeof(code), "%d", result);
 		const char *args[] = {code};
-		set_error_key(c, "Err.ConsentFailed", args, 1);
+		log_error_key("Err.ConsentFailed", args, 1);
 	}
 	return result;
 }
@@ -472,7 +519,7 @@ static void try_start(struct screen_source *c)
 
 	if (!screen_jni_has_consent()) {
 		if (!obs_android_screen_ready()) {
-			set_error_key(c, "Err.BusNotReady", NULL, 0);
+			log_error_key("Err.BusNotReady", NULL, 0);
 			return;
 		}
 		/* Each activation asks once. After a cancellation or revocation,
@@ -486,7 +533,7 @@ static void try_start(struct screen_source *c)
 		return;
 	}
 
-	if (!open_capture(c)) {
+	if (!open_capture(c, 0)) {
 		// A failed display may invalidate consent. Wait for another request.
 		c->consent_asked = true;
 		return;
@@ -544,8 +591,12 @@ static void check_live(struct screen_source *c)
 
 	blog(LOG_INFO, "android-screen: 采集尺寸变化 VD %ux%u → %ux%u（输出 %ux%u），重建投影面", c->cap_width,
 	     c->cap_height, g.cap_w, g.cap_h, g.out_w, g.out_h);
-	close_capture(c, "屏幕尺寸变化");
-	try_start(c);
+	const int32_t generation = c->display_generation;
+	close_video_capture(c, "屏幕尺寸变化");
+	if (!open_capture(c, generation)) {
+		close_capture(c, "尺寸变化后无法重接投影面");
+		c->consent_asked = true;
+	}
 }
 
 static const char *screen_getname(void *unused)
@@ -592,12 +643,6 @@ static void apply_screen_settings(struct screen_source *c, obs_data_t *settings)
 	}
 	os_atomic_set_long(&c->target_fps, (long)fps);
 	os_atomic_set_long(&c->show_touches, obs_data_get_bool(settings, "show_touches"));
-
-	long alpha = (long)obs_data_get_int(settings, "alpha_mode");
-	os_atomic_set_long(&c->alpha_mode,
-			   alpha >= SCREEN_ALPHA_COMPAT && alpha <= SCREEN_ALPHA_PREMULTIPLIED ? alpha
-													       : SCREEN_ALPHA_COMPAT);
-	os_atomic_set_long(&c->gpu_requested, obs_data_get_bool(settings, "gpu_capture"));
 }
 
 static void *screen_create(obs_data_t *settings, obs_source_t *source)
@@ -607,17 +652,11 @@ static void *screen_create(obs_data_t *settings, obs_source_t *source)
 		bfree(c);
 		return NULL;
 	}
-	if (pthread_mutex_init(&c->status_mx, NULL) != 0) {
-		pthread_mutex_destroy(&c->lifecycle_mx);
-		bfree(c);
-		return NULL;
-	}
 
 	c->source = source;
 	android_image_source_init(&c->img, source, c, screen_on_frame, screen_on_acquire_error);
 	os_atomic_inc_long(&live_sources);
 	apply_screen_settings(c, settings);
-	c->gpu_applied = os_atomic_load_long(&c->gpu_requested) != 0;
 	return c;
 }
 
@@ -646,7 +685,7 @@ static void screen_destroy(void *data)
 		return;
 	}
 
-	pthread_mutex_destroy(&c->status_mx);
+	bfree(c->cpu_rgba);
 	pthread_mutex_destroy(&c->lifecycle_mx);
 	bfree(c);
 }
@@ -657,8 +696,6 @@ static void screen_activate(void *data)
 
 	pthread_mutex_lock(&c->lifecycle_mx);
 	c->consent_asked = false;
-	c->gpu_failed = false;
-	os_atomic_set_long(&c->gpu_runtime_failed, 0);
 	try_start(c);
 	pthread_mutex_unlock(&c->lifecycle_mx);
 }
@@ -685,17 +722,9 @@ static void screen_video_tick(void *data, float seconds)
 	pthread_mutex_lock(&c->lifecycle_mx);
 	if (os_atomic_exchange_long(&c->manual_consent_requested, 0)) {
 		close_capture(c, "new screen capture consent requested");
-		os_atomic_set_long(&c->gpu_runtime_failed, 0);
-		c->gpu_retries = 0;
+		c->cpu_fallback = false;
+		c->gpu_retried = false;
 		c->consent_asked = true;
-		c->next_try_ns = 0;
-	}
-	bool requested = os_atomic_load_long(&c->gpu_requested) != 0;
-	if (requested != c->gpu_applied) {
-		close_capture(c, "GPU 采集设置变化");
-		c->gpu_applied = requested;
-		c->gpu_failed = false;
-		os_atomic_set_long(&c->gpu_runtime_failed, 0);
 		c->next_try_ns = 0;
 	}
 	if (now < c->next_try_ns) {
@@ -706,28 +735,30 @@ static void screen_video_tick(void *data, float seconds)
 
 	obs_enter_graphics();
 	const enum screen_capture_state st = c->state;
-	const bool gpu_received = c->gpu_received;
-	const uint64_t gpu_opened = c->opened_ns;
+	const bool gpu_failed =
+		st == SCREEN_STATE_GPU &&
+		(os_atomic_load_long(&c->gpu_runtime_failed) ||
+		 (!c->gpu_received && c->gpu_first_poll_ns && now > c->gpu_first_poll_ns &&
+		  now - c->gpu_first_poll_ns > GPU_FIRST_FRAME_NS));
 	obs_leave_graphics();
 
-	if (st == SCREEN_STATE_GPU_ACTIVE && !c->audio_attempted) {
-		screen_audio_acquire(c->source);
-		c->audio_attempted = true;
-	}
-
-	if (screen_gpu_should_fallback(os_atomic_load_long(&c->gpu_runtime_failed) != 0,
-				       st == SCREEN_STATE_GPU_ACTIVE, gpu_received, gpu_opened, now)) {
-		c->gpu_failed = true;
-		os_atomic_set_long(&c->gpu_runtime_failed, 0);
-		uint32_t delay = screen_gpu_retry_seconds(c->gpu_retries++);
-		char sec_str[16];
-		snprintf(sec_str, sizeof(sec_str), "%u", delay);
-		const char *args[] = {sec_str};
-		set_error_key(c, "Err.GpuRetry", args, 1);
-		close_capture(c, "GPU 采集失败，等待重试");
-		c->next_try_ns = now + (uint64_t)delay * 1000000000ULL;
-		if (!screen_jni_has_consent())
+	if (gpu_failed) {
+		close_capture(c, "GPU 采集失败或首帧超时");
+		if (!screen_jni_has_consent()) {
 			c->consent_asked = true;
+			log_error_key("Err.GpuConsentLost", NULL, 0);
+		} else if (c->gpu_retried) {
+			c->cpu_fallback = true;
+			blog(LOG_WARNING, "android-screen: GPU 重试失败，切换到 CPU 采集");
+			try_start(c);
+		} else {
+			c->gpu_retried = true;
+			char delay[16];
+			snprintf(delay, sizeof(delay), "%u", (unsigned)GPU_RETRY_SECONDS);
+			const char *args[] = {delay};
+			log_error_key("Err.GpuRetry", args, 1);
+			c->next_try_ns = now + GPU_RETRY_SECONDS * 1000000000ULL;
+		}
 		pthread_mutex_unlock(&c->lifecycle_mx);
 		return;
 	}
@@ -777,38 +808,75 @@ static void draw_texture_subregion_scaled(gs_effect_t *draw, gs_texture_t *tex, 
 	gs_enable_framebuffer_srgb(prev_srgb);
 }
 
+/* Called with the graphics context held. Keep each queued image paired with
+ * its own fence, including images dropped in favor of a newer frame. */
+static int update_gpu_frame(struct screen_source *c)
+{
+	AImage *frame = NULL;
+	int acquire_fence = -1;
+	for (int i = 0; i < MAX_IMAGES; ++i) {
+		AImage *next = NULL;
+		int next_fence = -1;
+		const media_status_t status = AImageReader_acquireNextImageAsync(c->gpu_reader, &next, &next_fence);
+		if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE)
+			break;
+		if (frame)
+			AImage_deleteAsync(frame, acquire_fence);
+		if (status != AMEDIA_OK)
+			return -1;
+		frame = next;
+		acquire_fence = next_fence;
+	}
+	if (!frame)
+		return 0;
+
+	if (!c->gpu_external)
+		c->gpu_external = gs_android_external_texture_create(c->cap_width, c->cap_height);
+
+	AHardwareBuffer *buffer = NULL;
+	AImageCropRect crop;
+	int32_t width, height;
+	if (!c->gpu_external || AImage_getWidth(frame, &width) != AMEDIA_OK ||
+	    AImage_getHeight(frame, &height) != AMEDIA_OK || width <= 0 || height <= 0 ||
+	    AImage_getCropRect(frame, &crop) != AMEDIA_OK || crop.left < 0 || crop.top < 0 ||
+	    crop.right > width || crop.bottom > height || crop.left >= crop.right || crop.top >= crop.bottom ||
+	    AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK ||
+	    !gs_android_external_texture_set_buffer(c->gpu_external, buffer)) {
+		AImage_deleteAsync(frame, acquire_fence);
+		return -1;
+	}
+
+	// Map the reader's valid rectangle and compensate for the interop shader's vertical flip.
+	const float transform[16] = {
+		(float)(crop.right - crop.left) / width, 0, 0, 0,
+		0, -(float)(crop.bottom - crop.top) / height, 0, 0,
+		0, 0, 1, 0,
+		(float)crop.left / width, (float)crop.bottom / height, 0, 1,
+	};
+	int release_fence = -1;
+	c->gpu_image =
+		gs_android_external_texture_render_fenced(c->gpu_external, transform, acquire_fence, &release_fence);
+	AImage_deleteAsync(frame, release_fence);
+	return c->gpu_image ? 1 : -1;
+}
+
 /* video_render already holds OBS's graphics context; all capture transitions
  * acquire that context before touching the GPU handles and state. */
 static void screen_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct screen_source *c = data;
-	const long alpha_mode = os_atomic_load_long(&c->alpha_mode);
-	/* Preserve the historic non-sRGB-aware rendering for existing sources. */
-	const bool prev_linear = gs_get_linear_srgb();
-	if (alpha_mode == SCREEN_ALPHA_COMPAT)
-		gs_set_linear_srgb(false);
+	const enum gs_color_space space = gs_get_color_space();
+	/* The projection frame is premultiplied in encoded sRGB. Match Android's
+	 * SDR composition on both the imported texture and async video paths. */
+	const bool prev_linear = gs_set_linear_srgb(space != GS_CS_SRGB);
 	if (os_atomic_load_long(&c->gpu_runtime_failed))
 		goto done;
-	if (c->state == SCREEN_STATE_GPU_PENDING && !c->gpu_host) {
-		const uint32_t cap_w = c->cap_width;
-		const uint32_t cap_h = c->cap_height;
-		c->gpu_external = gs_android_external_texture_create(cap_w, cap_h);
-		if (c->gpu_external)
-			c->gpu_host = screen_jni_gpu_create(
-				gs_android_external_texture_get_id(c->gpu_external), cap_w, cap_h, c->gpu_dpi);
-		if (!c->gpu_host) {
-			os_atomic_set_long(&c->gpu_runtime_failed, 1);
-			goto done;
-		}
-		c->state = SCREEN_STATE_GPU_ACTIVE;
-		c->opened_ns = os_gettime_ns();
-		c->gpu_next_frame_ns = 0;
-		blog(LOG_INFO, "android-screen: 实验性 GPU 采集面已连接（VD=%ux%u），等待首帧", cap_w, cap_h);
-	}
-	if (c->state == SCREEN_STATE_GPU_ACTIVE && c->gpu_host) {
+	if (c->state == SCREEN_STATE_GPU) {
 		const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
 		const uint64_t now_ns = os_gettime_ns();
+		if (!c->gpu_first_poll_ns)
+			c->gpu_first_poll_ns = now_ns;
 		bool allow_update = true;
 		if (fps > 0 && c->gpu_received) {
 			if (c->gpu_next_frame_ns > 0 && now_ns + 2000000ULL < c->gpu_next_frame_ns)
@@ -817,30 +885,21 @@ static void screen_render(void *data, gs_effect_t *effect)
 
 		int result = 0;
 		if (allow_update) {
-			float matrix[16];
-			result = screen_jni_gpu_update(c->gpu_host, matrix);
+			result = update_gpu_frame(c);
 			if (result > 0) {
-				c->gpu_image = gs_android_external_texture_render(c->gpu_external, matrix);
-				if (c->gpu_image) {
-					if (!c->gpu_received)
-						blog(LOG_INFO,
-						     "android-screen: GPU mode received its first texture frame (no CPU frame upload)");
-					c->gpu_received = true;
-					c->gpu_retries = 0;
-					c->gpu_failed = false;
-					c->gpu_frames++;
-					if (fps > 0) {
-						const uint64_t interval_ns = 1000000000ULL / (uint64_t)fps;
-						if (c->gpu_next_frame_ns == 0 ||
-						    now_ns > c->gpu_next_frame_ns + interval_ns * 2ULL)
-							c->gpu_next_frame_ns = now_ns + interval_ns;
-						else
-							c->gpu_next_frame_ns += interval_ns;
-					} else {
-						c->gpu_next_frame_ns = 0;
-					}
+				if (!c->gpu_received)
+					blog(LOG_INFO, "android-screen: GPU 已导入首帧 AHardwareBuffer");
+				c->gpu_received = true;
+				c->gpu_frames++;
+				if (fps > 0) {
+					const uint64_t interval_ns = 1000000000ULL / (uint64_t)fps;
+					if (c->gpu_next_frame_ns == 0 ||
+					    now_ns > c->gpu_next_frame_ns + interval_ns * 2ULL)
+						c->gpu_next_frame_ns = now_ns + interval_ns;
+					else
+						c->gpu_next_frame_ns += interval_ns;
 				} else {
-					result = -1;
+					c->gpu_next_frame_ns = 0;
 				}
 			}
 		}
@@ -850,28 +909,17 @@ static void screen_render(void *data, gs_effect_t *effect)
 		}
 		if (c->gpu_image) {
 			gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-			const enum gs_color_space space = gs_get_color_space();
-			bool linear = gs_get_linear_srgb() || (space != GS_CS_SRGB);
-			const bool premultiplied = alpha_mode == SCREEN_ALPHA_PREMULTIPLIED;
-			const bool straight = alpha_mode == SCREEN_ALPHA_STRAIGHT;
 			const bool scrgb = space == GS_CS_709_SCRGB;
-			const char *technique = "Draw";
 			if (scrgb) {
 				/* The projection delivers SDR. Scale its linear RGB to the
 				 * configured SDR white level in the HDR composition. */
-				gs_set_linear_srgb(true);
-				technique = straight ? "DrawNonlinearAlphaMultiply" : "DrawMultiply";
 				gs_effect_set_float(gs_effect_get_param_by_name(draw, "multiplier"),
 						    obs_get_video_sdr_white_level() / 80.0f);
 			}
-			if (straight || premultiplied) {
-				gs_set_linear_srgb(linear);
-				if (!scrgb && linear && straight)
-					technique = "DrawNonlinearAlpha";
-				gs_blend_state_push();
-				gs_blend_function_separate((premultiplied || linear) ? GS_BLEND_ONE : GS_BLEND_SRCALPHA,
-							   GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-			}
+			const char *technique = scrgb ? "DrawMultiply" : "Draw";
+			gs_blend_state_push();
+			gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+						   GS_BLEND_INVSRCALPHA);
 
 			const uint32_t tex_w = gs_texture_get_width(c->gpu_image);
 			const uint32_t tex_h = gs_texture_get_height(c->gpu_image);
@@ -891,8 +939,7 @@ static void screen_render(void *data, gs_effect_t *effect)
 					obs_source_draw(c->gpu_image, 0, 0, out_w, out_h, false);
 			}
 
-			if (straight || premultiplied)
-				gs_blend_state_pop();
+			gs_blend_state_pop();
 		}
 	} else if (c->state == SCREEN_STATE_CPU) {
 		const uint32_t out_w = c->width;
@@ -924,8 +971,6 @@ static void screen_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "fps_mode", 0);
 	obs_data_set_default_int(settings, "custom_fps", 60);
 	obs_data_set_default_bool(settings, "show_touches", false);
-	obs_data_set_default_bool(settings, "gpu_capture", SCREEN_GPU_DEFAULT);
-	obs_data_set_default_int(settings, "alpha_mode", SCREEN_ALPHA_COMPAT);
 }
 
 static bool on_resolution_mode_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
@@ -1001,8 +1046,6 @@ static obs_properties_t *screen_properties(void *data)
 	obs_properties_add_button2(props, "request_consent", obs_module_text("RequestConsent"),
 				   on_request_screen_consent, data);
 	struct screen_source *c = data;
-	struct dstr state;
-	struct dstr audio;
 	obs_property_t *resolution = obs_properties_add_list(props, "resolution_mode", obs_module_text("Resolution"),
 							     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(resolution, obs_module_text("Resolution.Limit"), SCREEN_RES_LIMIT_1080P);
@@ -1090,71 +1133,6 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_set_visible(touch_info_prop, show_touches_on);
 	obs_property_set_visible(open_dev, show_touches_on && !can_control_touches);
 
-	obs_property_t *alpha = obs_properties_add_list(props, "alpha_mode", obs_module_text("AlphaMode"),
-						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Compatible"), SCREEN_ALPHA_COMPAT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Straight"), SCREEN_ALPHA_STRAIGHT);
-	obs_property_list_add_int(alpha, obs_module_text("AlphaMode.Premultiplied"), SCREEN_ALPHA_PREMULTIPLIED);
-	obs_property_set_long_description(alpha, obs_module_text("AlphaMode.Description"));
-	obs_properties_add_text(props, "alpha_info", obs_module_text("AlphaMode.Info"), OBS_TEXT_INFO);
-
-	enum screen_capture_state cap_state = SCREEN_STATE_IDLE;
-	bool gpu_received = false;
-	char error[1024] = {0};
-	if (c) {
-		obs_enter_graphics();
-		cap_state = c->state;
-		gpu_received = c->gpu_received;
-		obs_leave_graphics();
-		pthread_mutex_lock(&c->status_mx);
-		snprintf(error, sizeof(error), "%s", c->last_error);
-		pthread_mutex_unlock(&c->status_mx);
-	}
-	if (c && cap_state != SCREEN_STATE_IDLE) {
-		char size_str[64];
-		const uint32_t ow = c->width, oh = c->height;
-		const uint32_t vw = c->cap_width, vh = c->cap_height;
-		if (vw > 0 && vh > 0 && (vw != ow || vh != oh))
-			snprintf(size_str, sizeof(size_str), "%u×%u (VD %u×%u)", ow, oh, vw, vh);
-		else
-			snprintf(size_str, sizeof(size_str), "%u×%u", ow, oh);
-		if (cap_state == SCREEN_STATE_GPU_PENDING || cap_state == SCREEN_STATE_GPU_ACTIVE) {
-			char frames[24];
-			snprintf(frames, sizeof(frames), "%llu", (unsigned long long)c->gpu_frames);
-			const char *status = obs_module_text(gpu_received ? "State.GpuReady" : "State.GpuWaiting");
-			const char *args[] = {size_str, status, frames};
-			obs_android_format_locale(&state, obs_module_text("State.GpuCapturingSize"), args, 3);
-		} else if (c->gpu_failed) {
-			const char *args[] = {size_str};
-			obs_android_format_locale(&state, obs_module_text("State.ManualCpuSize"), args, 1);
-		} else {
-			char frames[24], dropped[24];
-			snprintf(frames, sizeof(frames), "%llu", (unsigned long long)c->frames_out);
-			snprintf(dropped, sizeof(dropped), "%llu", (unsigned long long)c->frames_dropped);
-			const char *args[] = {size_str, frames, dropped};
-			obs_android_format_locale(&state, obs_module_text("State.CapturingSize"), args, 3);
-		}
-	} else if (c && error[0]) {
-		const char *args[] = {error};
-		obs_android_format_locale(&state, obs_module_text("State.Error"), args, 1);
-	} else if (c) {
-		char frames[24], dropped[24];
-		snprintf(frames, sizeof(frames), "%llu", (unsigned long long)c->frames_out);
-		snprintf(dropped, sizeof(dropped), "%llu", (unsigned long long)c->frames_dropped);
-		const char *args[] = {frames, dropped};
-		obs_android_format_locale(&state, obs_module_text("State.Idle"), args, 2);
-	} else {
-		obs_android_format_locale(&state, obs_module_text("State.BusNotReady"), NULL, 0);
-	}
-
-	obs_properties_add_bool(props, "gpu_capture", obs_module_text("GpuCapture"));
-	obs_properties_add_text(props, "gpu_info", obs_module_text("GpuCapture.Info"), OBS_TEXT_INFO);
-	obs_properties_add_text(props, "cap_state", state.array ? state.array : "", OBS_TEXT_INFO);
-	dstr_free(&state);
-
-	screen_audio_format_state(&audio);
-	obs_properties_add_text(props, "cap_audio", audio.array ? audio.array : "", OBS_TEXT_INFO);
-	dstr_free(&audio);
 	return props;
 }
 
@@ -1175,6 +1153,7 @@ struct obs_source_info android_screen_capture_info = {
 	.get_height = screen_height,
 	.get_defaults = screen_defaults,
 	.get_properties = screen_properties,
+	.icon_type = OBS_ICON_TYPE_DESKTOP_CAPTURE,
 };
 
 OBS_DECLARE_MODULE()

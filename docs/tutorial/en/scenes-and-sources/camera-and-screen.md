@@ -14,9 +14,9 @@ Ideal for mobile gaming streams and app demos, with built-in internal system aud
 * **Show Touch Cursor (System Show Taps)**: Displays global touch dots during tutorials or gameplay captures using Android's native **Show taps** layer:
   * Tap **Open "Show taps" in Developer Options** inside Properties to toggle it manually;
   * When `WRITE_SECURE_SETTINGS` is granted via ADB or Shizuku, OBS automatically enables Show taps when capture starts and restores the original state on stop.
-* **GPU Screen Capture (Experimental)**: Enabled by default for zero-copy `SurfaceTexture` / OES rendering. Only uncheck to fall back to CPU capture if a specific device exhibits visual corruption or black frames.
-* **Alpha / Transparency Handling**: Keep **Compatible (Default)** for normal displays; choose **Preserve Alpha (Straight)** or **Preserve Alpha (Premultiplied)** if capturing transparent floating widgets or overlays.
-* **System Audio**: MediaProjection attaches internal system audio automatically, displaying live sample rate and peak meters at the bottom of the source properties.
+* **Automatic capture backend**: OBS uses `AImageReader` to receive GPU buffers by default and switches to CPU capture if GPU capture keeps failing. The log records which backend is active and why it switched.
+* **Transparency**: Screen capture automatically preserves transparent areas provided by Android. Backgrounds already composited by Android remain opaque.
+* **System Audio**: Screen capture automatically adds internal system audio.
 
 ## 2. Built-in Camera (Camera2)
 

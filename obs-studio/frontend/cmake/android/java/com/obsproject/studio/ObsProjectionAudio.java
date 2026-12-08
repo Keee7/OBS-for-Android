@@ -43,6 +43,16 @@ public final class ObsProjectionAudio {
         boolean isAlive() {
             return running.get() && thread != null && thread.isAlive();
         }
+
+        synchronized void sendPcm(short[] pcm, int frames) {
+            if (running.get())
+                nativeOnPcm(id, pcm, frames, rate, channels);
+        }
+
+        /** Wait for any JNI call to return and prevent new calls from this session. */
+        synchronized void stopSendingPcm() {
+            running.set(false);
+        }
     }
 
     private static volatile Session activeSession;
@@ -50,6 +60,11 @@ public final class ObsProjectionAudio {
     private ObsProjectionAudio() {}
 
     private static native void nativeOnPcm(long sessionId, short[] pcm, int frames, int sampleRate, int channels);
+
+    public static boolean isRunning() {
+        final Session session = activeSession;
+        return session != null && session.isAlive();
+    }
 
     /**
      * 起内录。成功返回 {实到采样率, 实到声道数}，失败返回 null（原因留在 ObsProjectionHost 诊断里）。
@@ -163,19 +178,13 @@ public final class ObsProjectionAudio {
                 }
             }
             final Session s = activeSession;
-            if (s != null && s.id == sessionId) {
-                s.running.set(false);
-                activeSession = null;
-                try {
-                    s.record.release();
-                } catch (Throwable ignored) {
-                }
-            }
+            if (s != null && s.id == sessionId)
+                stop();
             return null;
         }
     }
 
-    /** 读线程的体：不持类锁（stop 要能进来 join），每次 read 后直接推给 native。 */
+    /** 读线程不持类锁。只有进入 JNI 时持会话锁，阻塞 read 时不持锁。 */
     private static void audioLoop(Session s) {
         final int maxFrames = Math.max(1, 8192 / s.channels);
         final int chunkFrames = Math.min(Math.max(1, s.record.getBufferSizeInFrames()), maxFrames);
@@ -195,20 +204,20 @@ public final class ObsProjectionAudio {
                 }
                 final int frames = n / s.channels;
                 if (frames > 0)
-                    nativeOnPcm(s.id, buf, frames, s.rate, s.channels);
+                    s.sendPcm(buf, frames);
             }
         } finally {
             s.running.set(false);
         }
     }
 
-    /** 停内录。幂等，且返回时读线程一定已经退出，确保 native 回调不再进入。 */
+    /** 幂等停止。即使读线程未能退出，返回后也不会继续调用 JNI。 */
     public static synchronized void stop() {
         final Session s = activeSession;
         if (s == null)
             return;
         activeSession = null;
-        s.running.set(false);
+        s.stopSendingPcm();
         /* 先 stop、再 join：AudioRecord.stop() 会让阻塞中的 read() 立刻返回，join 一般几毫秒就回。 */
         if (s.record != null) {
             try {

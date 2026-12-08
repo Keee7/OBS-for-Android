@@ -6,7 +6,6 @@
 #include <android/native_window_jni.h>
 #include <cstdio>
 #include <mutex>
-#include <new>
 
 using android_jni::Env;
 using android_jni::GlobalClass;
@@ -24,14 +23,15 @@ struct Projection {
 	GlobalClass cls;
 	jmethodID has_consent, release_consent, size, start, stop, error, fps;
 	jmethodID set_touches, can_control_touches, get_touches, refresh_rate;
+	jmethodID release_surface = nullptr;
 
 	explicit Projection(const Env &env)
 		: cls(env, "com.obsproject.studio.ObsProjectionHost"),
 		  has_consent(method(env, cls.value, "hasProjection", "()Z")),
 		  release_consent(method(env, cls.value, "stopProjection", "(Ljava/lang/String;)Z")),
 		  size(method(env, cls.value, "captureSize", "(Landroid/content/Context;)[I")),
-		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;III)Z")),
-		  stop(method(env, cls.value, "stopCapture", "(Ljava/lang/String;)V")),
+		  start(method(env, cls.value, "startCapture", "(Landroid/content/Context;Landroid/view/Surface;IIII)I")),
+		  stop(method(env, cls.value, "stopCapture", "(Ljava/lang/String;I)V")),
 		  error(method(env, cls.value, "captureError", "()Ljava/lang/String;")),
 		  fps(method(env, cls.value, "setCaptureFrameRate", "(I)V")),
 		  set_touches(method(env, cls.value, "setTouchCursorEnabled", "(Landroid/content/Context;Z)Z")),
@@ -39,6 +39,9 @@ struct Projection {
 		  get_touches(method(env, cls.value, "getTouchCursorState", "(Landroid/content/Context;)I")),
 		  refresh_rate(method(env, cls.value, "getDisplayRefreshRate", "(Landroid/content/Context;)F"))
 	{
+		jclass surface = env->FindClass("android/view/Surface");
+		if (!env.failed())
+			release_surface = method(env, surface, "release", "()V", true);
 	}
 };
 
@@ -61,35 +64,15 @@ bool get_size(const Env &env, const Projection &host, jint (&size)[3])
 	return !env.failed() && size[0] > 0 && size[1] > 0;
 }
 
-struct GpuHost {
-	GlobalClass cls;
-	jmethodID create, update, close;
-
-	explicit GpuHost(const Env &env)
-		: cls(env, "com.obsproject.studio.ObsScreenGpuHost"),
-		  create(method(env, cls.value, "create",
-				"(Landroid/content/Context;IIII)Lcom/obsproject/studio/ObsScreenGpuHost;")),
-		  update(method(env, cls.value, "update", "([F)I", true)),
-		  close(method(env, cls.value, "close", "()V", true))
-	{
-	}
-};
-
-struct GpuHandle {
-	jobject object;
-	jfloatArray matrix;
-	jmethodID update;
-	jmethodID close;
-};
-
 struct AudioHost {
 	GlobalClass cls;
-	jmethodID start, stop;
+	jmethodID start, stop, running;
 
 	explicit AudioHost(const Env &env)
 		: cls(env, "com.obsproject.studio.ObsProjectionAudio"),
 		  start(method(env, cls.value, "start", "(J)[I")),
-		  stop(method(env, cls.value, "stop", "()V"))
+		  stop(method(env, cls.value, "stop", "()V")),
+		  running(method(env, cls.value, "isRunning", "()Z"))
 	{
 	}
 };
@@ -188,40 +171,47 @@ bool screen_jni_display_size(uint32_t *width, uint32_t *height, uint32_t *dpi)
 	return true;
 }
 
-bool screen_jni_start_display(void *native_window)
+int32_t screen_jni_start_display(void *native_window, uint32_t width, uint32_t height, uint32_t dpi,
+				 int32_t expected_generation)
 {
 	Env env;
 	const auto *host = projection(env);
-	if (!host || !host->start || !native_window)
-		return false;
+	if (!host || !host->start || !host->release_surface || !native_window)
+		return 0;
 	auto *window = static_cast<ANativeWindow *>(native_window);
-	const jint width = ANativeWindow_getWidth(window);
-	const jint height = ANativeWindow_getHeight(window);
-	jint size[3];
-	const jint dpi = get_size(env, *host, size) && size[2] > 0 ? size[2] : 0;
 	jobject surface = ANativeWindow_toSurface(env.get(), window);
-	if (env.failed() || !surface)
-		return false;
-	const auto ok = env->CallStaticBooleanMethod(host->cls.value, host->start, env.context(), surface, width,
-						     height, dpi);
-	const bool started = !env.failed() && ok;
-	// The projection session holds the Java Surface after a successful call.
+	jint generation = 0;
+	if (!env.failed() && surface) {
+		const jint result =
+			env->CallStaticIntMethod(host->cls.value, host->start, env.context(), surface,
+						 static_cast<jint>(width), static_cast<jint>(height),
+						 static_cast<jint>(dpi), static_cast<jint>(expected_generation));
+		if (!env.failed())
+			generation = result;
+	}
+	if (!surface)
+		return 0;
+	// Ownership transfers only when the host attaches the surface successfully.
+	if (!generation) {
+		env->CallVoidMethod(surface, host->release_surface);
+		env.failed();
+	}
 	const auto ref = env->GetObjectRefType(surface);
 	if (ref == JNIGlobalRefType)
 		env->DeleteGlobalRef(surface);
 	else if (ref == JNIWeakGlobalRefType)
 		env->DeleteWeakGlobalRef(surface);
-	return started;
+	return generation;
 }
 
-void screen_jni_stop_display(void)
+void screen_jni_stop_display(int32_t expected_generation)
 {
 	Env env;
 	if (const auto *host = projection(env); host && host->stop) {
 		const jstring reason = env->NewStringUTF("Screen capture source inactive");
 		if (env.failed())
 			return;
-		env->CallStaticVoidMethod(host->cls.value, host->stop, reason);
+		env->CallStaticVoidMethod(host->cls.value, host->stop, reason, static_cast<jint>(expected_generation));
 		env.failed();
 	}
 }
@@ -289,72 +279,6 @@ float screen_jni_get_refresh_rate(void)
 	return env.failed() ? 0.0f : rate;
 }
 
-void *screen_jni_gpu_create(uint32_t texture, uint32_t width, uint32_t height, uint32_t dpi)
-{
-	Env env;
-	if (!env || !env.context())
-		return nullptr;
-	static const GpuHost host(env);
-	if (!host.create || !host.update || !host.close)
-		return nullptr;
-	const jfloatArray matrix = env->NewFloatArray(16);
-	if (env.failed() || !matrix)
-		return nullptr;
-	jobject local = env->CallStaticObjectMethod(host.cls.value, host.create, env.context(), static_cast<jint>(texture),
-						   static_cast<jint>(width), static_cast<jint>(height),
-						   static_cast<jint>(dpi));
-	if (env.failed() || !local)
-		return nullptr;
-	auto *handle = new (std::nothrow) GpuHandle{nullptr, nullptr, host.update, host.close};
-	if (handle) {
-		handle->object = env->NewGlobalRef(local);
-		if (!env.failed() && handle->object) {
-			handle->matrix = static_cast<jfloatArray>(env->NewGlobalRef(matrix));
-			if (!env.failed() && handle->matrix)
-				return handle;
-		}
-		if (handle->object)
-			env->DeleteGlobalRef(handle->object);
-		delete handle;
-	}
-	env->CallVoidMethod(local, host.close);
-	env.failed();
-	return nullptr;
-}
-
-int screen_jni_gpu_update(void *ptr, float matrix[16])
-{
-	// The graphics thread can call this every frame. Keep an attachment we own until it exits.
-	Env env(Env::Attachment::Thread);
-	auto *handle = static_cast<GpuHandle *>(ptr);
-	if (!env || !handle)
-		return -1;
-	const jint result = env->CallIntMethod(handle->object, handle->update, handle->matrix);
-	if (env.failed())
-		return -1;
-	if (result > 0) {
-		env->GetFloatArrayRegion(handle->matrix, 0, 16, matrix);
-		if (env.failed())
-			return -1;
-	}
-	return result;
-}
-
-void screen_jni_gpu_destroy(void *ptr)
-{
-	auto *handle = static_cast<GpuHandle *>(ptr);
-	if (!handle)
-		return;
-	Env env;
-	if (env) {
-		env->CallVoidMethod(handle->object, handle->close);
-		env.failed();
-		env->DeleteGlobalRef(handle->matrix);
-		env->DeleteGlobalRef(handle->object);
-	}
-	delete handle;
-}
-
 bool screen_jni_start_audio(screen_jni_audio_cb cb, void *param, uint32_t *sample_rate, uint32_t *channels)
 {
 	if (sample_rate)
@@ -397,6 +321,16 @@ bool screen_jni_start_audio(screen_jni_audio_cb cb, void *param, uint32_t *sampl
 	return false;
 }
 
+bool screen_jni_audio_is_running(void)
+{
+	Env env;
+	const auto *host = audio_host(env);
+	if (!host || !host->running)
+		return false;
+	const auto running = env->CallStaticBooleanMethod(host->cls.value, host->running);
+	return !env.failed() && running;
+}
+
 void screen_jni_stop_audio(void)
 {
 	std::lock_guard lifecycle(audio_lifecycle_mutex);
@@ -411,6 +345,7 @@ void screen_jni_shutdown(void)
 		return;
 	Env env;
 	const auto *host = audio_host(env);
+	// Java closes and drains the session's PCM calls before stopping the reader.
 	stop_audio(env, host);
 	if (host) {
 		env->UnregisterNatives(host->cls.value);

@@ -13,9 +13,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 
-#include <android-locale.h>
 #include <obs-android.h>
 #include <util/platform.h>
 
@@ -211,23 +209,4 @@ void screen_audio_release(obs_source_t *source)
 
 	pthread_mutex_unlock(&audio_lifecycle_mx);
 	obs_source_release(ref);
-}
-
-void screen_audio_format_state(struct dstr *out)
-{
-	pthread_mutex_lock(&audio_lifecycle_mx);
-	pthread_mutex_lock(&audio_mx);
-	const char *status = audio_active ? obs_module_text("AudioState.Running")
-					  : obs_module_text("AudioState.Stopped");
-	const long users = active_sink ? 1L : 0L;
-	char users_buf[24], frames_buf[24], sec_buf[24], peak_buf[16];
-	snprintf(users_buf, sizeof(users_buf), "%ld", users);
-	snprintf(frames_buf, sizeof(frames_buf), "%llu", (unsigned long long)audio_frames_total);
-	snprintf(sec_buf, sizeof(sec_buf), "%.2f", (double)audio_frames_total / (double)(audio_rate ? audio_rate : 1));
-	snprintf(peak_buf, sizeof(peak_buf), "%d", audio_peak_all);
-	const char *hint = (audio_active && audio_peak_all == 0) ? obs_module_text("AudioState.ZeroPeakHint") : "";
-	pthread_mutex_unlock(&audio_mx);
-	pthread_mutex_unlock(&audio_lifecycle_mx);
-	const char *args[] = {status, users_buf, frames_buf, sec_buf, peak_buf, hint};
-	obs_android_format_locale(out, obs_module_text("AudioState.Format"), args, 6);
 }
