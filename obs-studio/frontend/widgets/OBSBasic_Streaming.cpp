@@ -42,7 +42,7 @@ void OBSBasic::DisplayStreamStartError()
 		sysTrayStream->setEnabled(true);
 	}
 
-	QMessageBox::critical(this, QTStr("Output.StartStreamFailed"), message);
+	OBSMessageBox::critical(this, QTStr("Output.StartStreamFailed"), message);
 }
 
 void OBSBasic::StartStreaming()
@@ -56,6 +56,13 @@ void OBSBasic::StartStreaming()
 
 	if (auth && auth->broadcastFlow()) {
 		if (!broadcastActive && !broadcastReady) {
+#ifdef __ANDROID__
+			if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
+				OBSMessageBox::information(this, QTStr("Output.NoBroadcast.Title"),
+							   QTStr("Output.NoBroadcast.Text"));
+				return;
+			}
+#endif
 			QMessageBox no_broadcast(this);
 			no_broadcast.setText(QTStr("Output.NoBroadcast.Text"));
 			QPushButton *SetupBroadcast =

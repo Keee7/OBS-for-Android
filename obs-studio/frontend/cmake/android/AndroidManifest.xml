@@ -16,6 +16,7 @@
     <!-- P-17：内置摄像头采集源（Camera2 NDK）。不申请这一条，ACameraManager_openCamera
          直接失败，而失败原因是"没权限"却报成"打不开设备"，属性页里说不清楚。 -->
     <uses-permission android:name="android.permission.CAMERA"  />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"  />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"  />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
@@ -120,6 +121,10 @@
           <meta-data
                 android:name="android.app.arguments"
                 android:value="" />
+
+          <meta-data
+                android:name="android.app.background_running"
+                android:value="true" />
         </activity>
 
         <provider

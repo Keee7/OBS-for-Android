@@ -40,6 +40,14 @@ void OBSBasic::ReplayBufferActionTriggered()
 void OBSBasic::ShowReplayBufferPauseWarning()
 {
 	auto msgBox = []() {
+#ifdef __ANDROID__
+		if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
+			OBSMessageBox::information(App()->GetMainWindow(),
+						   QTStr("Output.ReplayBuffer.PauseWarning.Title"),
+						   QTStr("Output.ReplayBuffer.PauseWarning.Text"));
+			return;
+		}
+#endif
 		QMessageBox msgbox(App()->GetMainWindow());
 		msgbox.setWindowTitle(QTStr("Output.ReplayBuffer."
 					    "PauseWarning.Title"));

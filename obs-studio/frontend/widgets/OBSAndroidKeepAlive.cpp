@@ -10,11 +10,13 @@
 #include <mutex>
 #include <cstring>
 
+#include <android/api-level.h>
 #include <obs.hpp>
 
 /* Java 侧宿主（frontend/cmake/android/java/com/obsproject/studio/ObsForegroundService.java）
  * 全是 public static，和 ObsDisplayHost 一样只走 callStaticMethod。 */
 static const char kServiceClass[] = "com/obsproject/studio/ObsForegroundService";
+static const char kFloatingClass[] = "com/obsproject/studio/ObsFloatingControlsHost";
 
 static QString callDescribe()
 {
@@ -27,11 +29,48 @@ static QString callDescribe()
 static std::mutex g_keepAliveMutex;
 static bool g_running = false;
 static QString g_state;
+static int g_actionFlags = 0;
 static bool g_captureSynced = false;
 static bool g_cameraActive = false;
 static bool g_microphoneActive = false;
 static bool g_screenOnSynced = false;
 static bool g_screenOnActive = false;
+static std::mutex g_actionHandlerMutex;
+static std::function<void(int)> g_actionHandler;
+
+static void JNICALL nativeOnNotificationAction(JNIEnv *, jclass, jint action)
+{
+	std::function<void(int)> cb;
+	{
+		std::lock_guard<std::mutex> lk(g_actionHandlerMutex);
+		cb = g_actionHandler;
+	}
+	if (cb)
+		cb(static_cast<int>(action));
+}
+
+bool obsAndroidKeepAliveRegisterActions(std::function<void(int)> handler)
+{
+	{
+		std::lock_guard<std::mutex> lk(g_actionHandlerMutex);
+		g_actionHandler = std::move(handler);
+	}
+	QJniEnvironment env;
+	jclass cls = env.findClass(kServiceClass);
+	if (!cls) {
+		env.checkAndClearExceptions();
+		return false;
+	}
+	static const JNINativeMethod method = {
+		"nativeOnNotificationAction",
+		"(I)V",
+		reinterpret_cast<void *>(&nativeOnNotificationAction),
+	};
+	const bool ok = env->RegisterNatives(cls, &method, 1) == JNI_OK;
+	env.checkAndClearExceptions();
+	QJniObject::callStaticMethod<void>(kServiceClass, "setNativeActionReady", "(Z)V", jboolean(ok));
+	return ok;
+}
 
 struct CaptureSources {
 	bool camera = false;
@@ -58,7 +97,17 @@ void obsAndroidKeepAliveSetLocale(const char *locale)
 					   jloc.object<jstring>());
 }
 
-static bool applyKeepAlive(bool running, const char *state, const CaptureSources &sources)
+void obsAndroidKeepAliveSetQuickActionsEnabled(bool enabled)
+{
+	QJniObject::callStaticMethod<void>(kServiceClass, "setQuickActionsEnabled", "(Z)V", jboolean(enabled));
+}
+
+void obsAndroidKeepAliveSetAppForeground(bool active)
+{
+	QJniObject::callStaticMethod<void>(kServiceClass, "setAppForeground", "(Z)V", jboolean(active));
+}
+
+static bool applyKeepAlive(bool running, const char *state, const CaptureSources &sources, int actionFlags)
 {
 	bool needCaptureSync = false;
 	{
@@ -92,12 +141,15 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 		if (!running && !g_running) {
 			return true;
 		}
-		/* 3-5 看门狗每秒复核一次：状态没变就别再惊动 Java（重复 startForeground 会每秒重刷通知）。 */
-		repeat = running && g_running && g_state == what;
+		/* 3-5 看门狗每秒复核一次：状态与快捷操作标志都没变就别再惊动 Java（重复 startForeground 会每秒重刷通知）。 */
+		repeat = running && g_running && g_state == what && g_actionFlags == actionFlags;
 	}
 
 	if (repeat) {
-		return true;
+		const bool retry = QJniObject::callStaticMethod<jboolean>(kServiceClass, "needsRetry", "()Z") != 0;
+		if (!retry)
+			return true;
+		blog(LOG_WARNING, "OBSAndroidKeepAlive: 前台服务上次 startForeground 失败或已退出，看门狗重新拉起");
 	}
 
 	const QJniObject context = obsAndroidContext();
@@ -112,8 +164,9 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 	if (running) {
 		const QJniObject jwhat = QJniObject::fromString(what);
 		ok = QJniObject::callStaticMethod<jboolean>(kServiceClass, "start",
-							   "(Landroid/content/Context;Ljava/lang/String;)Z",
-							   context.object<jobject>(), jwhat.object<jstring>()) != 0;
+							   "(Landroid/content/Context;Ljava/lang/String;I)Z",
+							   context.object<jobject>(), jwhat.object<jstring>(),
+							   jint(actionFlags)) != 0;
 	} else {
 		ok = QJniObject::callStaticMethod<jboolean>(kServiceClass, "stop", "(Landroid/content/Context;)Z",
 							    context.object<jobject>()) != 0;
@@ -127,6 +180,7 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 		std::lock_guard<std::mutex> lk(g_keepAliveMutex);
 		g_running = running;
 		g_state = what;
+		g_actionFlags = running ? actionFlags : 0;
 	}
 
 	jstatus = obsAndroidKeepAliveStatus();
@@ -139,18 +193,65 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 	return ok;
 }
 
-bool obsAndroidKeepAliveSetRunning(bool running, const char *state, bool &captureActive)
+bool obsAndroidKeepAliveSetRunning(bool running, const char *state, bool &captureActive, int actionFlags)
 {
 	CaptureSources sources;
 	obs_enum_sources(collectCaptureSource, &sources);
 	captureActive = sources.camera || sources.microphone;
-	return applyKeepAlive(running, state, sources);
+	return applyKeepAlive(running, state, sources, actionFlags);
 }
 
 void obsAndroidKeepAliveShutdown()
 {
-	applyKeepAlive(false, "idle", {});
+	{
+		std::lock_guard<std::mutex> lk(g_actionHandlerMutex);
+		g_actionHandler = nullptr;
+	}
+	QJniObject::callStaticMethod<void>(kServiceClass, "setNativeActionReady", "(Z)V", jboolean(false));
+	obsAndroidFloatingControlsShutdown();
+	applyKeepAlive(false, "idle", {}, 0);
 	obsAndroidKeepAliveSetScreenOn(false, false);
+}
+
+bool obsAndroidFloatingControlsSupportsSingleAppCapture()
+{
+	/* Android 14 (API 34)+ 支持单应用录屏采集，该模式下全局悬浮窗不会被录入画面，
+	 * 因此默认在录制/直播期间保留悬浮窗；Android 13 及以下仅支持全屏采集，默认避让隐藏。 */
+	return android_get_device_api_level() >= 34;
+}
+
+bool obsAndroidFloatingControlsCanDraw()
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return false;
+	return QJniObject::callStaticMethod<jboolean>(kFloatingClass, "canDrawOverlays",
+						      "(Landroid/content/Context;)Z",
+						      context.object<jobject>()) != 0;
+}
+
+void obsAndroidFloatingControlsRequestPermission()
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return;
+	QJniObject::callStaticMethod<void>(kFloatingClass, "requestOverlayPermission",
+					   "(Landroid/content/Context;)V", context.object<jobject>());
+}
+
+void obsAndroidFloatingControlsSync(bool enabled, bool hideOnScreenCapture, int actionFlags)
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return;
+	QJniObject::callStaticMethod<void>(kFloatingClass, "syncState",
+					   "(Landroid/content/Context;ZZI)V", context.object<jobject>(),
+					   jboolean(enabled), jboolean(hideOnScreenCapture), jint(actionFlags));
+}
+
+void obsAndroidFloatingControlsShutdown()
+{
+	QJniObject::callStaticMethod<void>(kFloatingClass, "shutdown", "()V");
 }
 
 void obsAndroidKeepAliveSetScreenOn(bool enabled, bool outputActive, bool reapply)

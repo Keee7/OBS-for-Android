@@ -191,6 +191,9 @@ private:
 	void UpdateColorFormatSpaceWarning();
 #ifdef __ANDROID__
 	QCheckBox *keepScreenOnDuringCapture = nullptr;
+	QCheckBox *notificationQuickActions = nullptr;
+	QCheckBox *floatingControlsEnabled = nullptr;
+	QCheckBox *floatingControlsHideOnScreenCapture = nullptr;
 	void UpdateAndroidHevcMain10Options();
 #endif
 

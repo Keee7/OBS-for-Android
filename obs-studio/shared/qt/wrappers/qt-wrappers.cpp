@@ -27,6 +27,28 @@
 #include <QFileDialog>
 #ifdef __ANDROID__
 #include <QUrl>
+#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QJniObject>
+#include <util/base.h>
+
+static bool androidAppIsBackground()
+{
+	return qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive;
+}
+
+static void androidPostBackgroundAlert(const QString &title, const QString &text)
+{
+	const QJniObject ctx = QNativeInterface::QAndroidApplication::context();
+	if (!ctx.isValid())
+		return;
+	const QJniObject jTitle = QJniObject::fromString(title);
+	const QJniObject jText = QJniObject::fromString(text);
+	QJniObject::callStaticMethod<void>(
+		"com/obsproject/studio/ObsForegroundService", "postBackgroundAlert",
+		"(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+		ctx.object<jobject>(), jTitle.object<jstring>(), jText.object<jstring>());
+}
 #endif
 #include <QStandardItemModel>
 #include <QLabel>
@@ -38,6 +60,13 @@ static inline void OBSErrorBoxva(QWidget *parent, const char *msg, va_list args)
 	char full_message[8192];
 	vsnprintf(full_message, sizeof(full_message), msg, args);
 
+#ifdef __ANDROID__
+	if (androidAppIsBackground()) {
+		blog(LOG_ERROR, "[Android-BG-Dialog] Error: %s", full_message);
+		androidPostBackgroundAlert(QStringLiteral("OBS Studio"), QString::fromUtf8(full_message));
+		return;
+	}
+#endif
 	QMessageBox::critical(parent, "Error", full_message);
 }
 
@@ -53,6 +82,13 @@ QMessageBox::StandardButton OBSMessageBox::question(QWidget *parent, const QStri
 						    QMessageBox::StandardButtons buttons,
 						    QMessageBox::StandardButton defaultButton)
 {
+#ifdef __ANDROID__
+	if (androidAppIsBackground()) {
+		blog(LOG_WARNING, "[Android-BG-Dialog] Skipped question '%s': %s", title.toUtf8().constData(),
+		     text.toUtf8().constData());
+		return defaultButton;
+	}
+#endif
 	QMessageBox mb(QMessageBox::Question, title, text, QMessageBox::NoButton, parent);
 	mb.setDefaultButton(defaultButton);
 
@@ -83,6 +119,13 @@ QMessageBox::StandardButton OBSMessageBox::question(QWidget *parent, const QStri
 
 void OBSMessageBox::information(QWidget *parent, const QString &title, const QString &text)
 {
+#ifdef __ANDROID__
+	if (androidAppIsBackground()) {
+		blog(LOG_INFO, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(), text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
+		return;
+	}
+#endif
 	QMessageBox mb(QMessageBox::Information, title, text, QMessageBox::NoButton, parent);
 	mb.addButton(tr("OK"), QMessageBox::AcceptRole);
 	mb.exec();
@@ -90,6 +133,14 @@ void OBSMessageBox::information(QWidget *parent, const QString &title, const QSt
 
 void OBSMessageBox::warning(QWidget *parent, const QString &title, const QString &text, bool enableRichText)
 {
+#ifdef __ANDROID__
+	if (androidAppIsBackground()) {
+		blog(LOG_WARNING, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(),
+		     text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
+		return;
+	}
+#endif
 	QMessageBox mb(QMessageBox::Warning, title, text, QMessageBox::NoButton, parent);
 	if (enableRichText) {
 		mb.setTextFormat(Qt::RichText);
@@ -101,6 +152,13 @@ void OBSMessageBox::warning(QWidget *parent, const QString &title, const QString
 
 void OBSMessageBox::critical(QWidget *parent, const QString &title, const QString &text)
 {
+#ifdef __ANDROID__
+	if (androidAppIsBackground()) {
+		blog(LOG_ERROR, "[Android-BG-Dialog] %s: %s", title.toUtf8().constData(), text.toUtf8().constData());
+		androidPostBackgroundAlert(title, text);
+		return;
+	}
+#endif
 	QMessageBox mb(QMessageBox::Critical, title, text, QMessageBox::NoButton, parent);
 	mb.addButton(tr("OK"), QMessageBox::AcceptRole);
 	mb.exec();

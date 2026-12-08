@@ -219,10 +219,65 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::RecordingStarted, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::RecordingStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::RecordingStopped, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingPaused, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::RecordingUnpaused, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStarted, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
+	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
+	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-		if (state == Qt::ApplicationActive)
+		const bool active = (state == Qt::ApplicationActive);
+		obsAndroidKeepAliveSetAppForeground(active);
+		if (active)
 			SyncAndroidKeepAlive(true);
 	});
+
+	if (!obsAndroidKeepAliveRegisterActions([](int action) {
+		    QMetaObject::invokeMethod(
+			    qGuiApp,
+			    [action] {
+				    auto *main = OBSBasic::Get();
+				    if (!main || main->isClosing())
+					    return;
+				    switch (action) {
+				    case OBS_ANDROID_NOTIF_ACTION_START_STREAM:
+					    if (!main->StreamingActive())
+						    main->StartStreaming();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_STOP_STREAM:
+					    if (main->StreamingActive())
+						    main->StopStreaming();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_START_RECORD:
+					    if (!main->RecordingActive())
+						    main->StartRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_STOP_RECORD:
+					    if (main->RecordingActive())
+						    main->StopRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_PAUSE_RECORD:
+					    if (main->RecordingActive() && main->isRecordingPausable &&
+						!main->recordingPaused)
+						    main->PauseRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_RESUME_RECORD:
+					    if (main->RecordingActive() && main->recordingPaused)
+						    main->UnpauseRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_SAVE_REPLAY:
+					    if (main->ReplayBufferActive())
+						    main->ReplayBufferSave();
+					    break;
+				    default:
+					    break;
+				    }
+			    },
+			    Qt::QueuedConnection);
+	    })) {
+		blog(LOG_WARNING, "OBSBasic: Android 快捷操作 JNI 回调注册失败，通知栏与悬浮窗将隐藏控制按钮");
+	}
+	QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 
 	QJniEnvironment env;
 	jclass projectionClass = env.findClass("com/obsproject/studio/ObsProjectionHost");
@@ -2576,13 +2631,37 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 		return;
 	const bool streaming = StreamingActive();
 	const bool recording = RecordingActive();
+	const bool recPaused = recording && recordingPaused;
+	const bool recPauseable = recording && isRecordingPausable;
 	const bool replay = ReplayBufferActive();
 	const bool keepScreenOn = config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
-	const char *state = streaming && recording ? "streaming+recording" : streaming ? "streaming" :
-								     recording ? "recording" : "idle";
+	const bool notifQuickActions =
+		config_get_bool(App()->GetUserConfig(), "BasicWindow", "NotificationQuickActions");
+	const bool floatingEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsEnabled");
+	const bool floatingHideOnCapture =
+		config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture");
+	const char *state = streaming && recording ? (recPaused ? "streaming+recording-paused" : "streaming+recording")
+			    : streaming            ? "streaming"
+			    : recording            ? (recPaused ? "recording-paused" : "recording")
+			    : replay               ? "replay-buffer"
+						   : "idle";
+	int actionFlags = 0;
+	if (streaming)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_STREAMING;
+	if (recording)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING;
+	if (recPaused)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING_PAUSED;
+	if (recPauseable)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING_PAUSEABLE;
+	if (replay)
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_REPLAY_ACTIVE;
+	obsAndroidKeepAliveSetQuickActionsEnabled(notifQuickActions);
 	bool captureActive;
-	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording, state, captureActive);
+	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording || replay, state, captureActive,
+							  actionFlags);
 	obsAndroidKeepAliveSetScreenOn(keepScreenOn, streaming || recording || replay, reapplyScreenFlag);
+	obsAndroidFloatingControlsSync(floatingEnabled, floatingHideOnCapture, actionFlags);
 
 	const bool watch = streaming || recording || replay || captureActive || !synced || !androidProjectionEvents;
 	if (watch && !androidKeepAliveWatchdog->isActive())
