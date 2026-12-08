@@ -24,7 +24,7 @@ flowchart LR
 ## Step 2: Add Capture Sources
 
 Back on the main screen, tap **`+`** at the bottom of **Sources**:
-* **Mobile Gaming**: Add **Screen Capture (MediaProjection)** (includes internal system audio), then optionally add **AAudio Audio Input** (headset mic) and **Android Browser** (transparent chat overlay).
+* **Mobile Gaming**: Add **Screen Capture** (includes internal system audio), then optionally add **AAudio Audio Input** (headset mic) and **Android Browser** (transparent chat overlay).
 * **Facecam / IRL**: Add **Built-in Camera (Camera2)** and **AAudio Audio Input**.
 * **External HDMI Capture Card**: Add **UVC Camera (Android USB)**.
 

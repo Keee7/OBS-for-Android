@@ -43,7 +43,7 @@ Beyond NDI®, OBS for Android brings three desktop-grade production and automati
 * **Layer Stack (Top to Bottom)**:
   1. **Android Browser** (chat overlay URL + Transparent background)
   2. **AAudio Audio Input** (headset mic + `RNNoise` filter)
-  3. **Screen Capture (MediaProjection)** (Android 14+ single-app sharing with internal audio)
+  3. **Screen Capture** (Android 14+ single-app sharing with internal audio)
 
 ### Recipe B: Console / Mirrorless Camera + UVC Capture Card IRL
 

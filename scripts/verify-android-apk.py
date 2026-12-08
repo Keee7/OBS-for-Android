@@ -237,8 +237,8 @@ def main():
                         errors.append('FFmpeg libaom AV1 software decoder missing from APK')
                     if b'FFmpeg MediaCodec Java VM registered' not in payload:
                         errors.append('FFmpeg MediaCodec Java VM registration missing from APK')
-                if short == 'android-screen.so' and b'alpha_mode' not in payload:
-                    errors.append('screen capture Alpha modes missing from APK')
+                if short == 'android-screen.so' and b'alpha_mode' in payload:
+                    errors.append('android-screen.so contains the obsolete Alpha mode setting')
                 if short == 'android-mediacodec.so' and (b'dropped_load=' not in payload or b'event=bitrate-update-rejected' not in payload):
                     errors.append('MediaCodec stability/bitrate recovery code missing from APK')
                 if short == 'android-capture.so' and b'yuv_low_latency' not in payload:
