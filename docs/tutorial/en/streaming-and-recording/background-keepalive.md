@@ -26,5 +26,13 @@ Before going live for a long session, verify these four settings:
 4. **Keep Screen Awake (When OBS Is Visible)**
    * Under **Settings → General → Output**, keep **Keep screen awake during streaming or recording** enabled when using your device on a stand as a switcher or monitor.
 
+## 3. Notification & Floating Quick Controls
+
+You can configure background quick controls under **Settings → General**:
+
+* **Notification Quick Actions**: Control streaming, recording, pause/resume, and replay saves directly from the persistent foreground notification (enabled by default).
+* **Floating Quick Controls**: After granting overlay permission (`SYSTEM_ALERT_WINDOW`), displays a floating bubble/control pill over other apps.
+* **Auto-hide floating controls while capturing screen**: **Off by default** (the bubble stays visible in a low-profile edge-tucked style during screen capture). Enable this option if you capture the full screen and want the bubble completely hidden from the recording.
+
 > [!WARNING]
 > Due to Android privacy enforcement, **Built-in Camera (Camera2)** must yield camera hardware and pause frames when OBS moves to the background, resuming automatically once you bring OBS back to the front. Only **Screen Capture**, **USB/UVC capture cards**, and **Media Sources** continue delivering video while backgrounded.

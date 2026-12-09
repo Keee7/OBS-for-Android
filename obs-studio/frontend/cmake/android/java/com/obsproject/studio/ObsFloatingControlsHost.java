@@ -105,9 +105,8 @@ public final class ObsFloatingControlsHost {
     private ObsFloatingControlsHost() {}
 
     /**
-     * Android 14 (API 34)+ 原生支持单应用 MediaProjection 采集，全局悬浮窗不会录入单应用视频，
-     * 因此高版本默认录制/直播时保留悬浮窗；Android 13 及以下仅支持全屏采集，默认避让隐藏，
-     * 若用户主动关闭自动隐藏则降级为低透明紧贴边缘形态以尽量减少入画遮挡。
+     * Android 14 (API 34)+ 原生支持单应用 MediaProjection 采集（全局悬浮窗不会录入单应用视频）。
+     * 录屏时默认以低透明紧贴边缘形态保留悬浮窗，用户也可在设置中手动开启录屏自动隐藏。
      */
     public static boolean supportsSingleAppCapture() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
