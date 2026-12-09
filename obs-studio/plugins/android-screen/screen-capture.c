@@ -85,7 +85,7 @@ struct screen_source {
 	uint64_t gpu_frames;
 	uint64_t gpu_first_poll_ns;
 	uint64_t gpu_next_frame_ns;
-	uint64_t cpu_next_frame_ns;
+	_Atomic uint64_t cpu_next_frame_ns;
 	gs_android_external_texture_t *gpu_external;
 	gs_texture_t *gpu_image;
 	AImageReader *gpu_reader;
@@ -195,16 +195,17 @@ static void push_frame(struct screen_source *c, obs_source_t *src, AImage *image
 
 	const uint64_t now_ns = os_gettime_ns();
 	const uint32_t fps = (uint32_t)os_atomic_load_long(&c->target_fps);
-	if (fps > 0 && c->frames_out > c->frames_at_open) {
+	if (fps > 0 && atomic_load(&c->frames_out) > c->frames_at_open) {
 		const uint64_t interval_ns = 1000000000ULL / (uint64_t)fps;
-		if (c->cpu_next_frame_ns > 0 && now_ns + 2000000ULL < c->cpu_next_frame_ns)
+		uint64_t next_ns = atomic_load(&c->cpu_next_frame_ns);
+		if (next_ns > 0 && now_ns + 2000000ULL < next_ns)
 			return;
-		if (c->cpu_next_frame_ns == 0 || now_ns > c->cpu_next_frame_ns + interval_ns * 2ULL)
-			c->cpu_next_frame_ns = now_ns + interval_ns;
+		if (next_ns == 0 || now_ns > next_ns + interval_ns * 2ULL)
+			atomic_store(&c->cpu_next_frame_ns, now_ns + interval_ns);
 		else
-			c->cpu_next_frame_ns += interval_ns;
+			atomic_store(&c->cpu_next_frame_ns, next_ns + interval_ns);
 	} else {
-		c->cpu_next_frame_ns = 0;
+		atomic_store(&c->cpu_next_frame_ns, 0);
 	}
 
 	/* Apply active-content / Cover subregion crop computed for the VirtualDisplay. */
@@ -318,7 +319,7 @@ static void close_video_capture(struct screen_source *c, const char *why)
 		     (unsigned long long)(c->frames_out - c->frames_at_open), (unsigned long long)c->frames_dropped);
 	}
 
-	c->cpu_next_frame_ns = 0;
+	atomic_store(&c->cpu_next_frame_ns, 0);
 	c->cpu_frame_w = 0;
 	c->cpu_frame_h = 0;
 	c->cap_width = 0;
@@ -420,7 +421,7 @@ static bool open_capture(struct screen_source *c, int32_t expected_generation)
 
 	c->frames_at_open = c->frames_out;
 	c->no_frame_warned = false;
-	c->cpu_next_frame_ns = 0;
+	atomic_store(&c->cpu_next_frame_ns, 0);
 
 	if (!capture_geometry(c, &g, &dpi, &fill_mode)) {
 		log_error_key("Err.ScreenSize", NULL, 0);
@@ -557,7 +558,7 @@ static void check_live(struct screen_source *c)
 		obs_enter_graphics();
 		c->gpu_next_frame_ns = 0;
 		obs_leave_graphics();
-		c->cpu_next_frame_ns = 0;
+		atomic_store(&c->cpu_next_frame_ns, 0);
 		blog(LOG_INFO, "android-screen: 采集帧率上限已更新为 %u fps（0=自动）", fps);
 	}
 

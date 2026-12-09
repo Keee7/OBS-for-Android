@@ -72,6 +72,8 @@ public:
 	jclass load(const char *name) const
 	{
 		jobject ctx = context();
+		if (!ctx)
+			return nullptr;
 		jclass context_class = env->GetObjectClass(ctx);
 		if (failed() || !context_class)
 			return nullptr;

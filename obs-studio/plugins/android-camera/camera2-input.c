@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -121,8 +122,8 @@ struct camera2_source {
 
 	struct camera2_stream s;
 
-	uint64_t frames_out;
-	uint64_t frames_dropped;
+	_Atomic uint64_t frames_out;
+	_Atomic uint64_t frames_dropped;
 
 	volatile long frame_seq;
 	long last_seq;
@@ -133,6 +134,7 @@ struct camera2_source {
 	bool session_configured;
 	bool session_received_frame;
 
+	pthread_mutex_t err_mtx;
 	char last_error[512];
 };
 
@@ -236,9 +238,27 @@ static void log_camera_bus_state(const char *when)
 
 /* ============================ c 腿：开设备、取帧、交回 ============================ */
 
+static void set_error_text(struct camera2_source *c, const char *text)
+{
+	pthread_mutex_lock(&c->err_mtx);
+	obs_android_copy_utf8(c->last_error, sizeof(c->last_error), text ? text : "");
+	pthread_mutex_unlock(&c->err_mtx);
+}
+
+static void get_error_text(struct camera2_source *c, char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return;
+	pthread_mutex_lock(&c->err_mtx);
+	obs_android_copy_utf8(out, out_sz, c->last_error);
+	pthread_mutex_unlock(&c->err_mtx);
+}
+
 static void set_error_key(struct camera2_source *c, const char *key, const char *const *args, size_t nargs)
 {
-	format_locale_args(c->last_error, sizeof(c->last_error), key, args, nargs);
+	char buf[512];
+	format_locale_args(buf, sizeof(buf), key, args, nargs);
+	set_error_text(c, buf);
 }
 
 static uint32_t compute_allowed_path_mask(bool gpu_allowed, bool allow_high_speed)
@@ -484,8 +504,8 @@ static bool choose_camera(const char *camera_id, struct camera2_info *out, struc
 
 static void drop_frame(struct camera2_source *c, const char *why, int32_t v1, int32_t v2)
 {
-	c->frames_dropped++;
-	if (c->frames_dropped <= 5)
+	const uint64_t dropped = atomic_fetch_add(&c->frames_dropped, 1) + 1;
+	if (dropped <= 5)
 		blog(LOG_WARNING, "android-camera: 丢帧：%s（%d,%d）", why, (int) v1, (int) v2);
 }
 
@@ -718,9 +738,9 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 	os_atomic_set_long(&c->cpu_height, (long)out.height);
 	obs_source_output_video(src, &out);
 
-	c->frames_out++;
+	const uint64_t out_count = atomic_fetch_add(&c->frames_out, 1) + 1;
 	os_atomic_inc_long(&c->frame_seq); // f 腿看门狗读它，见 struct 上那段
-	if (c->frames_out == 1)
+	if (out_count == 1)
 		/* 属性页那句状态是"打开对话框那一刻"的快照，改完档位它自己不会变。第一帧到手时主动刷一次，
 		 * 用户当场就看得到"我挑的那档真出来了没有"。就这一次，不租定时器：get_properties 要重数
 		 * 相机、重读能力表。这里是 reader 那条回调线程，而该函数只是发一个信号
@@ -728,12 +748,12 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 		 * 设备热插拔回调里刷（v4l2-input.c:739、:760）。 */
 		obs_source_update_properties(src);
 
-	if (c->frames_out == 1 || (c->frames_out % 300) == 0) {
+	if (out_count == 1 || (out_count % 300) == 0) {
 		uint8_t ymn, ymx, umn, umx, vmn, vmx;
 		double yavg, uavg, vavg;
 		blog(LOG_INFO,
 		     "android-camera: 第 %llu 帧（输出=%ux%u，fmt=%s，行距 Y=%u/U=%u，裁剪=(%d,%d,%d,%d)，原始=%dx%d，色彩=%s/%s，dataspace=0x%08x，chroma_layout=%s，Cb/Cr row=%d/%d pixel=%d/%d）",
-		     (unsigned long long)c->frames_out, (unsigned)cw, (unsigned)ch,
+		     (unsigned long long)out_count, (unsigned)cw, (unsigned)ch,
 		     planar ? "I420" : packed ? "NV12 (repacked)" : "NV12", out.linesize[0], out.linesize[1],
 		     crop.left, crop.top, crop.right, crop.bottom, fw, fh, cs == VIDEO_CS_601 ? "Rec.601" : "Rec.709",
 		     out.full_range ? "Full" : "Limited", (unsigned int)dataspace, camera2_chroma_layout_names[layout],
@@ -745,7 +765,7 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 			   half_cw, half_ch, planar ? 1 : 2, &vmn, &vmx, &vavg);
 		blog(LOG_INFO,
 		     "android-camera: 第 %llu 帧像素统计：Y=[%u,%u] 均值=%.1f | U=[%u,%u] 均值=%.1f | V=[%u,%u] 均值=%.1f",
-		     (unsigned long long) c->frames_out, (unsigned) ymn, (unsigned) ymx, yavg, (unsigned) umn,
+		     (unsigned long long) out_count, (unsigned) ymn, (unsigned) ymx, yavg, (unsigned) umn,
 		     (unsigned) umx, uavg, (unsigned) vmn, (unsigned) vmx, vavg);
 	}
 }
@@ -911,7 +931,7 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 	pthread_mutex_unlock(&c->gpu_mx);
 
 	blog(LOG_INFO, "android-camera: 采集已停止（原因=%s，已输出 %llu 帧，丢弃 %llu 帧）", why,
-	     (unsigned long long) c->frames_out, (unsigned long long) c->frames_dropped);
+	     (unsigned long long) atomic_load(&c->frames_out), (unsigned long long) atomic_load(&c->frames_dropped));
 }
 
 static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
@@ -932,12 +952,14 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	}
 
 	if (obs_android_camera_ready() && !obs_android_camera_has_permission()) {
+		char err_copy[512];
 		set_error_key(c, "Err.NoPermission", NULL, 0);
-		blog(LOG_WARNING, "android-camera: %s", c->last_error);
+		get_error_text(c, err_copy, sizeof(err_copy));
+		blog(LOG_WARNING, "android-camera: %s", err_copy);
 		return false;
 	}
 
-	c->last_error[0] = 0;
+	set_error_text(c, "");
 
 	if (!android_image_source_is_idle(&s->img)) {
 		set_error_key(c, "Err.CallbackBusy", NULL, 0);
@@ -1081,8 +1103,10 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			return open_capture_locked(c, false);
 		}
 		const char *args[] = {cam.id, obs_module_text("Status.UnknownError"), "-1"};
+		char err_copy[512];
 		set_error_key(c, "Err.OpenCamera", args, 3);
-		blog(LOG_ERROR, "android-camera: %s", c->last_error);
+		get_error_text(c, err_copy, sizeof(err_copy));
+		blog(LOG_ERROR, "android-camera: %s", err_copy);
 		goto fail;
 	}
 
@@ -1097,8 +1121,8 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	s->zoom_min = cam.zoom_min;
 	s->zoom_max = cam.zoom_max;
 	s->zoom_applied = eff_zoom;
-	c->frames_out = 0;
-	c->frames_dropped = 0;
+	atomic_store(&c->frames_out, 0);
+	atomic_store(&c->frames_dropped, 0);
 	os_atomic_set_long(&c->gpu_fallback_pending, 0);
 	if (s->gpu_mode) {
 		/* 清空旧 CPU 异步帧，避免 GPU 首帧到达前或切换瞬间混出旧画面。 */
@@ -1368,13 +1392,13 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 				if (rendered) {
 					c->gpu_image = rendered;
 					os_atomic_set_long(&c->gpu_received_frame, 1);
-					c->frames_out++;
+					const uint64_t out_count = atomic_fetch_add(&c->frames_out, 1) + 1;
 					os_atomic_inc_long(&c->frame_seq);
-					if (c->frames_out == 1)
+					if (out_count == 1)
 						first_frame = true;
-					if (c->frames_out == 1 || (c->frames_out % 300) == 0) {
+					if (out_count == 1 || (out_count % 300) == 0) {
 						log_milestone = true;
-						milestone_num = c->frames_out;
+						milestone_num = out_count;
 						log_iw = iw;
 						log_ih = ih;
 						log_vw = vis_w;
@@ -1511,7 +1535,7 @@ static void camera2_video_tick(void *data, float seconds)
 		if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED) {
 			recover_capture(c, now, state == CAM_SESSION_OUTPUT_FAILED, "Java 会话异步失败");
 			if (err_buf[0])
-				obs_android_copy_utf8(c->last_error, sizeof(c->last_error), err_buf);
+				set_error_text(c, err_buf);
 			return;
 		}
 		if (state == CAM_SESSION_CAPTURING && !c->session_configured) {
@@ -1591,9 +1615,11 @@ static void camera2_video_tick(void *data, float seconds)
 
 	if (allowed && !capture_is_open(c) && obs_source_active(c->source) && now >= c->next_retry_ns &&
 	    !open_capture(c)) {
+		char err_copy[512];
+		get_error_text(c, err_copy, sizeof(err_copy));
 		schedule_capture_retry(c, now);
 		blog(LOG_INFO, "android-camera: 源 '%s' 启动采集失败（%s），%llu ms 后重试",
-		     obs_source_get_name(c->source), c->last_error[0] ? c->last_error : "无详细错误",
+		     obs_source_get_name(c->source), err_copy[0] ? err_copy : "无详细错误",
 		     (unsigned long long)c->retry_ms);
 	}
 }
@@ -1670,6 +1696,9 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 	pthread_mutex_init_value(&data->gpu_mx);
 	if (pthread_mutex_init(&data->gpu_mx, NULL) != 0)
 		blog(LOG_ERROR, "android-camera: 初始化 GPU 互斥锁失败");
+	pthread_mutex_init_value(&data->err_mtx);
+	if (pthread_mutex_init(&data->err_mtx, NULL) != 0)
+		blog(LOG_ERROR, "android-camera: 初始化错误状态互斥锁失败");
 	camera2_load_settings(data, settings);
 
 	android_image_source_init(&data->s.img, source, data, camera2_on_frame, camera2_on_acquire_error);
@@ -1712,6 +1741,7 @@ static void camera2_destroy(void *data)
 		     obs_source_get_name(c->source));
 		return;
 	}
+	pthread_mutex_destroy(&c->err_mtx);
 	pthread_mutex_destroy(&c->gpu_mx);
 	pthread_mutex_destroy(&c->mtx);
 	bfree(c->chroma);
@@ -1725,9 +1755,12 @@ static void camera2_activate(void *data)
 	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
 	log_camera_bus_state("activate");
 
-	if (!open_capture(c))
+	if (!open_capture(c)) {
+		char err_copy[512];
+		get_error_text(c, err_copy, sizeof(err_copy));
 		blog(LOG_ERROR, "android-camera: 源 '%s' 激活后启动采集失败：%s", obs_source_get_name(c->source),
-		     c->last_error[0] ? c->last_error : "(未知原因)");
+		     err_copy[0] ? err_copy : "(未知原因)");
+	}
 }
 
 static void camera2_deactivate(void *data)
@@ -1806,9 +1839,12 @@ static void camera2_update(void *data, obs_data_t *settings)
 	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
 	if (obs_source_active(c->source)) {
 		close_capture(c, "update");
-		if (!open_capture(c))
+		if (!open_capture(c)) {
+			char err_copy[512];
+			get_error_text(c, err_copy, sizeof(err_copy));
 			blog(LOG_ERROR, "android-camera: 源 '%s' 更新配置后重启采集失败：%s",
-			     obs_source_get_name(c->source), c->last_error[0] ? c->last_error : "(未知原因)");
+			     obs_source_get_name(c->source), err_copy[0] ? err_copy : "(未知原因)");
+		}
 	}
 }
 
@@ -2091,29 +2127,45 @@ static obs_properties_t *camera2_properties(void *data)
 	if (c) {
 		struct dstr state;
 		char asked_fps[128];
+		char err_copy[512];
+		bool is_capturing = false;
+		int32_t snap_w = 0, snap_h = 0, snap_flo = 0, snap_fhi = 0;
+
+		pthread_mutex_lock(&c->mtx);
+		is_capturing = (c->s.img.reader || c->s.gpu_reader) && c->s.session_id > 0;
+		snap_w = c->s.width;
+		snap_h = c->s.height;
+		snap_flo = c->s.fps_lo;
+		snap_fhi = c->s.fps_hi;
+		pthread_mutex_unlock(&c->mtx);
+
+		get_error_text(c, err_copy, sizeof(err_copy));
+		const uint64_t snap_out = atomic_load(&c->frames_out);
+		const uint64_t snap_dropped = atomic_load(&c->frames_dropped);
+
 		const char *mode_text = os_atomic_load_long(&c->gpu_active) ? obs_module_text("Mode.Gpu")
 									    : obs_module_text("Mode.Cpu");
-		if (c->s.fps_hi > 0)
-			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s", (int) c->s.fps_lo, (int) c->s.fps_hi,
+		if (snap_fhi > 0)
+			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s", (int) snap_flo, (int) snap_fhi,
 				 mode_text);
 		else
 			snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
 				 mode_text);
-		if ((c->s.img.reader || c->s.gpu_reader) && c->s.session_id > 0) {
+		if (is_capturing) {
 			char wb[16], hb[16], fob[24], fdb[24];
-			snprintf(wb, sizeof(wb), "%d", (int) c->s.width);
-			snprintf(hb, sizeof(hb), "%d", (int) c->s.height);
-			snprintf(fob, sizeof(fob), "%llu", (unsigned long long) c->frames_out);
-			snprintf(fdb, sizeof(fdb), "%llu", (unsigned long long) c->frames_dropped);
+			snprintf(wb, sizeof(wb), "%d", (int) snap_w);
+			snprintf(hb, sizeof(hb), "%d", (int) snap_h);
+			snprintf(fob, sizeof(fob), "%llu", (unsigned long long) snap_out);
+			snprintf(fdb, sizeof(fdb), "%llu", (unsigned long long) snap_dropped);
 			const char *args[] = {wb, hb, asked_fps, fob, fdb};
 			obs_android_format_locale(&state, obs_module_text("State.Capturing"), args, 5);
-		} else if (c->last_error[0]) {
-			const char *args[] = {c->last_error};
+		} else if (err_copy[0]) {
+			const char *args[] = {err_copy};
 			obs_android_format_locale(&state, obs_module_text("State.Error"), args, 1);
 		} else {
 			char fob[24], fdb[24];
-			snprintf(fob, sizeof(fob), "%llu", (unsigned long long) c->frames_out);
-			snprintf(fdb, sizeof(fdb), "%llu", (unsigned long long) c->frames_dropped);
+			snprintf(fob, sizeof(fob), "%llu", (unsigned long long) snap_out);
+			snprintf(fdb, sizeof(fdb), "%llu", (unsigned long long) snap_dropped);
 			const char *args[] = {fob, fdb};
 			obs_android_format_locale(&state, obs_module_text("State.Idle"), args, 2);
 		}

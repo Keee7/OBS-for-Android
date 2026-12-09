@@ -533,7 +533,8 @@ static bool ndi_output_start(void *data)
 		pthread_mutex_lock(&o->mtx);
 		o->session = NULL;
 		pthread_mutex_unlock(&o->mtx);
-		ndi_session_destroy_sync(sess);
+		ndi_session_signal_stop(sess);
+		ndi_session_release(sess);
 		return false;
 	}
 
