@@ -2,7 +2,16 @@
 
 以下记录整理自本仓库主要发布节点与工程提交历史（完整提交记录见 [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) 与 [Releases](https://github.com/Keee7/OBS-for-Android/releases)）。
 
-## v0.3.0（当前版本）
+## v0.3.1（当前版本）
+
+* **通知栏快捷操作与全局悬浮快捷控制**：新增前台服务通知栏快捷操作按钮与 `SYSTEM_ALERT_WINDOW` 悬浮球/展开胶囊（支持直播、录制、暂停/继续、保存回放、快速进入设置与主界面），并在全屏录屏输出期间自动避让悬浮窗；加固后台保活看门狗与后台无模态弹窗告警。
+* **屏幕采集原生 `AImageReader` GPU 重构与内录加固**：屏幕采集重构为原生读取 `AHardwareBuffer` 并在持续失败时自动回退 CPU，简化属性页并明确投影 Surface 释放责任；修复采集面变更/旋转时中断系统内录的问题、卸载前排空系统内录回调，并修复授权失败或代理页面异常关闭时卡住重试的状态机漏洞。
+* **Android 浏览器源重构与功能对齐**：重构浏览器源为插件直连 JNI 并统一 RGBA 取帧；对齐官方浏览器源默认网址与 CSS，新增场景生命周期控制、自定义取帧率及 OBS 浏览器源六档页面权限。
+* **Camera2、NDI 与插件共享 JNI 架构**：抽离 `android-common/plugin-jni.hpp` 供插件复用；Camera2 统一至 Java 宿主并简化默认 1080p/30fps 配置与回退时的档位保留，NDI 与屏幕采集插件改为直连对应 Java 宿主；修复 `android-ndi` 启动失败引用释放竞态与相机/屏幕采集线程安全问题。
+* **WHIP 推流与界面安全区加固**：为 Android WHIP 推流新增 RTP 发包平滑与关键帧头注入，加固停止竞态、异常 SDP 解析与时间戳溢出防护；主窗口启用 `ExpandedClientAreaHint` 并排除系统手势区，修复超大对话框嵌套布局包裹与 `obs-websocket` 对话框贴合问题。
+* **CI 与本地构建脚本增强**：发版工作流前置校验签名 Secrets 并支持手动发版 `release_tag`，打包脚本补齐 `--native-dir` 权威产物核验，并同步本地 Windows/WSL 构建脚本参数。
+
+## v0.3.0
 
 * **升级至 OBS Studio 33.0.3**：同步上游 `33.0.3` 稳定基线。
 * **Android 进程内全格式封装、重封装与多协议推流**：自研进程内 FFmpeg 封装器（`android-inproc-mux`），打通 `SRT`、`RIST`、`WHIP`（WebRTC，原生 `obs-webrtc`）与 `HLS` 直播推流，恢复 `MKV` / `FLV` / `MP4` / `MOV` / `MPEG-TS` / 自定义 FFmpeg 录制、回放缓存以及适配 Android SAF 的**录像重封装（Remux）**。

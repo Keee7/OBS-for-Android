@@ -70,7 +70,7 @@
 
 | 模块 | 能力摘要 |
 | --- | --- |
-| **屏幕与单应用采集** | MediaProjection GPU 零拷贝采集（`SurfaceTexture`/OES，可选 CPU 回退），支持 Android 14+ 单应用窗口自适应、自定义分辨率/铺满与帧率（实时显示协商帧率）、系统触摸光标快捷控制（ADB/Shizuku 自动开关）及直通/预乘 Alpha 透明合成。 |
+| **屏幕与单应用采集** | MediaProjection 原生 `AImageReader` GPU 零拷贝采集（持续失败时自动回退 CPU），支持旋转/投影面重建期间保持系统内录不中断、Android 14+ 单应用窗口自适应、自定义分辨率/铺满与帧率（实时显示协商帧率）及系统触摸光标快捷控制（ADB/Shizuku 自动开关）。 |
 | **WebView 浏览器源** | 基于系统 WebView 的 GPU 纹理采集，支持透明背景弹幕叠加、桌面模式、网页/本地 HTML、自定义 CSS、触控与双指缩放及 JNI 直推“通过 OBS 控制音频”。 |
 | **USB 与相机采集** | 双后端 USB UVC 采集（内置原生 + Android 加固版 `libuvc 0.0.9`；支持 `YUYV`、`UYVY`、`NV12`、`P010`、`RGB24`、`BGR24`、**平面 YUV MJPEG 硬速解码**、**H.264/HEVC MediaCodec 硬件解码**、大载荷 Bulk 相机、低延迟帧平滑、自动匹配 UAC 音频与断流重连）、**内置 Camera2 GPU 零拷贝直通**（支持 60+ fps 高速会话、光学焦段标签与无中断实时变焦）与 Nikon Z 系列 PTP 实时取景。 |
 | **NDI® 局域网收发（BYOR）** | 原生 NDI® 输入源（`NsdManager` 自动发现与手动 IP、支持 NDI\|HX 硬解）与主程序 NDI® 输出，支持应用内安全导入官方 Android `libndi.so`。 |

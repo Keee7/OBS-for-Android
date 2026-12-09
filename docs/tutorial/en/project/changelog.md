@@ -2,7 +2,16 @@
 
 Highlights compiled from major repository releases and commit milestones (full history on [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) and [Releases](https://github.com/Keee7/OBS-for-Android/releases)).
 
-## v0.3.0 (Current Release)
+## v0.3.1 (Current Release)
+
+* **Notification Quick Actions & Floating Quick Controls**: Added foreground-service notification quick actions and a `SYSTEM_ALERT_WINDOW` floating bubble/control pill (Stream, Record, Pause/Resume, Save Replay, Settings, Open Main UI) with automatic overlay hiding during screen-capture outputs, background keepalive watchdog hardening, and non-modal background alert notifications.
+* **Screen Capture Native `AImageReader` GPU Refactor & Audio Hardening**: Refactored Android screen capture to acquire `AHardwareBuffer` natively with automatic CPU fallback on sustained failures, simplified properties, and clarified Surface ownership; preserved system audio capture across capture surface/orientation rebuilds, drained audio callbacks before unload, and fixed consent state lockups on failed token acquisition or proxy activity teardown.
+* **Android Browser Source Overhaul**: Switched the browser plugin to direct JNI with unified RGBA frame acquisition, aligned default URL/CSS with desktop OBS Browser Source, and added scene lifecycle hooks, custom FPS control, and all six OBS browser page permission levels.
+* **Unified Plugin JNI, Camera2 & NDI Hardening**: Introduced shared `android-common/plugin-jni.hpp`, unified Camera2 hosting in Java (defaulting to 1080p/30fps while preserving selected modes during fallback), connected Screen and NDI plugins directly to their Java hosts, and fixed an NDI start-failure UAF plus camera/screen cross-thread state synchronization.
+* **WHIP Pacing, Stability & Android UI Insets**: Added Android WHIP RTP pacing and keyframe header injection, hardened teardown concurrency, malformed SDP handling, and RTP duration clamping; enabled `ExpandedClientAreaHint` while excluding system gesture zones and hardened nested-layout dialog wrapping for `obs-websocket` and oversized dialogs.
+* **CI & Build Script Parity**: Added fail-fast release secret validation and `release_tag` support for manual releases, enabled `--native-dir` verification in `package-android-apk.py`, and aligned Windows/WSL build scripts with CI.
+
+## v0.3.0
 
 * **OBS Studio 33.0.3 Upgrade**: Updated the upstream OBS Studio baseline to `33.0.3`.
 * **In-Process FFmpeg Mux, Remux & Multi-Protocol Streaming**: Implemented `android-inproc-mux` inside the Android sandbox, unlocking outbound `SRT`, `RIST`, `WHIP` (WebRTC via native `obs-webrtc`), and `HLS` streaming, full recording containers (`MKV`, `FLV`, `MP4`, `MOV`, `MPEG-TS`, Custom FFmpeg), Replay Buffer, and SAF-aware **Remux Recordings**.

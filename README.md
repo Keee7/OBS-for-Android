@@ -70,7 +70,7 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 
 | Capability | Details |
 | --- | --- |
-| **Screen &amp; Single-App Capture** | Zero-copy MediaProjection GPU capture (`SurfaceTexture`/OES, optional CPU fallback), Android 14+ single-app resize tracking, custom resolution/fill/FPS with live negotiated FPS readout, Show Touch Cursor (system Show taps with ADB/Shizuku auto-toggle), and Straight/Premultiplied Alpha compositing. |
+| **Screen &amp; Single-App Capture** | Zero-copy MediaProjection native `AImageReader` GPU capture with automatic CPU fallback, continuous system audio capture across orientation/surface rebuilds, Android 14+ single-app resize tracking, custom resolution/fill/FPS with live negotiated FPS readout, and Show Touch Cursor (system Show taps with ADB/Shizuku auto-toggle). |
 | **WebView Browser Source** | Android System WebView GPU capture for transparent overlays &amp; danmaku widgets, desktop mode, local HTML/custom CSS, touch &amp; pinch-to-zoom interaction, and JNI-pushed "Control Audio via OBS" mixer routing. |
 | **USB &amp; Camera Sources** | Dual-backend USB UVC capture (Built-in Native + Android-hardened `libuvc 0.0.9`; `YUYV`, `UYVY`, `NV12`, `P010`, `RGB24`, `BGR24`, **planar YUV MJPEG**, **H.264/HEVC MediaCodec HW decode**, large-payload Bulk cameras, low-latency timestamp smoothing, auto-matched UAC audio &amp; watchdog recovery), **Camera2 GPU zero-copy passthrough** (60+ fps high-speed sessions, optical lens labels &amp; live zoom ratio), and Nikon Z-series PTP Live View. |
 | **NDI® LAN I/O (BYOR)** | Native NDI® Input Source (`NsdManager` + manual IP discovery, NDI\|HX HW decode) and Main Program NDI® Output via user-imported official Android `libndi.so`. |
