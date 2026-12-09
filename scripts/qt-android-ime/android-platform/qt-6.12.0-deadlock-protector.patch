@@ -1,0 +1,176 @@
+--- a/src/plugins/platforms/android/androidjniinput.cpp
++++ b/src/plugins/platforms/android/androidjniinput.cpp
+@@ -944,7 +944,7 @@
+         qCDebug(lcQpaInputMethods) << "@@@ handleLocationChanged" << id << x << y;
+         QAndroidInputContext *inputContext = QAndroidInputContext::androidInputContext();
+         if (inputContext && qGuiApp)
+-            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::BlockingQueuedConnection,
++            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::QueuedConnection,
+                                       Q_ARG(int, id), Q_ARG(int, x), Q_ARG(int, y));
+ 
+     }
+--- a/src/plugins/platforms/android/qandroidinputcontext.cpp
++++ b/src/plugins/platforms/android/qandroidinputcontext.cpp
+@@ -21,6 +21,7 @@
+ #include <qguiapplication.h>
+ #include <qinputmethod.h>
+ #include <qsharedpointer.h>
++#include <QtCore/qsemaphore.h>
+ #if QT_CONFIG(accessibility)
+ #include <qaccessible.h>
+ #endif
+@@ -28,6 +29,10 @@
+ #include <qwindow.h>
+ #include <qpa/qplatformwindow.h>
+ 
++#include <atomic>
++#include <memory>
++#include <mutex>
++
+ QT_BEGIN_NAMESPACE
+ 
+ using namespace Qt::StringLiterals;
+@@ -74,11 +79,62 @@
+ 
+ static void runOnQtThread(const std::function<void()> &func)
+ {
+-    QtAndroidPrivate::AndroidDeadlockProtector protector(
+-        u"QAndroidInputContext::runOnQtThread()"_s);
+-    if (!protector.acquire())
++    if (!m_androidInputContext)
+         return;
+-    QMetaObject::invokeMethod(m_androidInputContext, "safeCall", Qt::BlockingQueuedConnection, Q_ARG(std::function<void()>, func));
++
++    if (QtAndroid::blockEventLoopsWhenSuspended()
++            && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
++        return;
++
++    if (m_androidInputContext->thread() == QThread::currentThread()) {
++        func();
++        return;
++    }
++
++    // Do not hold AndroidDeadlockProtector across a blocking Qt call: if Qt is
++    // simultaneously creating an EGL window surface, eglSurface() needs the
++    // Android UI thread and calls qFatal() when AndroidDeadlockProtector is held.
++    struct Request {
++        std::mutex mutex;
++        QSemaphore done;
++        bool cancelled = false;
++        bool running = false;
++        std::function<void()> fn;
++    };
++    auto request = std::make_shared<Request>();
++    request->fn = func;
++
++    if (!QMetaObject::invokeMethod(m_androidInputContext, [request] {
++            {
++                std::lock_guard lock(request->mutex);
++                if (request->cancelled)
++                    return;
++                request->running = true;
++            }
++            request->fn();
++            request->done.release();
++        }, Qt::QueuedConnection))
++        return;
++
++    if (!request->done.tryAcquire(1, 50)) {
++        bool waitUntilDone = false;
++        {
++            std::lock_guard lock(request->mutex);
++            if (request->running) {
++                waitUntilDone = true;
++            } else {
++                request->cancelled = true;
++                request->fn = nullptr;
++            }
++        }
++        if (waitUntilDone) {
++            request->done.acquire();
++        } else {
++            static std::atomic_flag loggedTimeout = ATOMIC_FLAG_INIT;
++            if (!loggedTimeout.test_and_set())
++                __android_log_print(ANDROID_LOG_WARN, "Qt IME", "IME call timed out waiting for Qt");
++        }
++    }
+ }
+ 
+ static bool hasValidFocusObject()
+--- a/src/plugins/platforms/android/qandroidplatformdrag.cpp
++++ b/src/plugins/platforms/android/qandroidplatformdrag.cpp
+@@ -16,6 +16,7 @@
+ #include <QtCore/QMetaMethod>
+ #include <QtCore/QMimeData>
+ #include <QtCore/QThread>
++#include <QtCore/qsemaphore.h>
+ #include <QtCore/QUrl>
+ #include <QtCore/qcoreapplication_platform.h>
+ #include <QtCore/private/qjnihelpers_p.h>
+@@ -24,6 +25,9 @@
+ #include <QtGui/QPixmap>
+ #include <qpa/qwindowsysteminterface.h>
+ 
++#include <memory>
++#include <mutex>
++
+ QT_BEGIN_NAMESPACE
+ 
+ using namespace Qt::StringLiterals;
+@@ -210,17 +214,47 @@
+         return true;
+     }
+ 
+-    QtAndroidPrivate::AndroidDeadlockProtector protector(u"QAndroidPlatformDrag"_s);
+-    if (!protector.acquire()) {
+-        qCWarning(lcQpaDrag, "Skipping drag event delivery to avoid a UI/Qt thread deadlock.");
++    if (QtAndroid::blockEventLoopsWhenSuspended()
++            && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
+         return false;
++
++    struct DragRequest {
++        std::mutex mutex;
++        QSemaphore done;
++        bool cancelled = false;
++        bool running = false;
++        bool accepted = false;
++    };
++    auto request = std::make_shared<DragRequest>();
++    if (!QMetaObject::invokeMethod(qApp, [request, onGuiThread] {
++            {
++                std::lock_guard lock(request->mutex);
++                if (request->cancelled)
++                    return;
++                request->running = true;
++            }
++            request->accepted = onGuiThread();
++            request->done.release();
++        }, Qt::QueuedConnection))
++        return false;
++
++    if (!request->done.tryAcquire(1, 50)) {
++        bool waitUntilDone = false;
++        {
++            std::lock_guard lock(request->mutex);
++            if (request->running)
++                waitUntilDone = true;
++            else
++                request->cancelled = true;
++        }
++        if (waitUntilDone) {
++            request->done.acquire();
++        } else {
++            qCWarning(lcQpaDrag, "Drag event delivery timed out waiting for Qt.");
++            return false;
++        }
+     }
+-
+-    bool accepted = false;
+-    QMetaObject::invokeMethod(qApp, [&] {
+-        accepted = onGuiThread();
+-    }, Qt::BlockingQueuedConnection);
+-    return accepted;
++    return request->accepted;
+ }
+ 
+ bool QAndroidPlatformDrag::deliverDragEvent(int viewId, int action, float x, float y,
