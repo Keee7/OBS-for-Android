@@ -31,6 +31,37 @@ void gl_swap_rb_bgra(uint8_t *dst, const uint8_t *src, size_t px_count)
 		dst[i * 4 + 3] = src[i * 4 + 3];
 	}
 }
+
+bool gl_android_has_gl_extension(const char *extension)
+{
+	if (!extension || !*extension)
+		return false;
+	GLint count = 0;
+	glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+	for (GLint i = 0; i < count; ++i) {
+		const char *name = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+		if (name && strcmp(name, extension) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool gl_android_has_egl_extension(const char *extensions, const char *name)
+{
+	if (!extensions || !name || !*name)
+		return false;
+	const size_t len = strlen(name);
+	const char *p = extensions;
+	while ((p = strstr(p, name)) != NULL) {
+		const bool start_ok = (p == extensions) || (p[-1] == ' ');
+		const char end = p[len];
+		const bool end_ok = (end == '\0') || (end == ' ');
+		if (start_ok && end_ok)
+			return true;
+		p += len;
+	}
+	return false;
+}
 #endif
 
 bool gl_init_face(GLenum target, GLenum type, uint32_t num_levels, GLenum format, GLint internal_format,
@@ -58,8 +89,7 @@ bool gl_init_face(GLenum target, GLenum type, uint32_t num_levels, GLenum format
 			 * 所以外部格式发的是 GL_RGBA，这里把 R/B 先换到位。理由与实测数据见
 			 * gl-subsystem.h 的 convert_gs_upload_format。 */
 			if (swap_buf && face_data) {
-				memcpy(swap_buf, face_data, size);
-				gl_swap_rb_bgra(swap_buf, swap_buf, (size_t)size / 4);
+				gl_swap_rb_bgra(swap_buf, face_data, (size_t)size / 4);
 				face_data = swap_buf;
 			}
 #endif

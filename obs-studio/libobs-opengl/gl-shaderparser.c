@@ -743,6 +743,7 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 	dstr_cat(&glsp->gl_string, "precision highp float;\n"
 				   "precision highp int;\n"
 				   "precision highp sampler2D;\n"
+				   "precision highp sampler3D;\n"
 				   "precision highp samplerCube;\n\n");
 	dstr_cat(&glsp->gl_string, "const bool obs_glsl_compile = true;\n\n");
 	/* ES 上边框寻址降级为 GL_CLAMP_TO_EDGE，越界会取到
@@ -755,6 +756,15 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xy, ivec2(0))) || any(greaterThanEqual(p_lod.xy, size)))\n");
 	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
 	dstr_cat(&glsp->gl_string, "\tvec2 p = (vec2(p_lod.xy) + 0.5) / vec2(size);\n");
+	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
+	dstr_cat(&glsp->gl_string, "}\n\n");
+	dstr_cat(&glsp->gl_string, "vec4 obs_load_3d(sampler3D s, ivec4 p_lod)\n");
+	dstr_cat(&glsp->gl_string, "{\n");
+	dstr_cat(&glsp->gl_string, "\tint lod = p_lod.w;\n");
+	dstr_cat(&glsp->gl_string, "\tivec3 size = textureSize(s, lod);\n");
+	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xyz, ivec3(0))) || any(greaterThanEqual(p_lod.xyz, size)))\n");
+	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
+	dstr_cat(&glsp->gl_string, "\tvec3 p = (vec3(p_lod.xyz) + 0.5) / vec3(size);\n");
 	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
 	dstr_cat(&glsp->gl_string, "}\n\n");
 #else

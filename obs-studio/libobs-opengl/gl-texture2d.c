@@ -257,12 +257,20 @@ void gs_texture_unmap(gs_texture_t *tex)
 		uint8_t *px = gl_map_buffer(GL_PIXEL_UNPACK_BUFFER, GL_READ_WRITE);
 		GLint buf_size = 0;
 
-		if (!px || !gl_success("glMapBuffer"))
+		if (!px) {
+			gl_success("glMapBuffer");
 			goto failed;
+		}
+		if (!gl_success("glMapBuffer")) {
+			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+			goto failed;
+		}
 
 		glGetBufferParameteriv(GL_PIXEL_UNPACK_BUFFER, GL_BUFFER_SIZE, &buf_size);
-		if (buf_size <= 0)
+		if (buf_size <= 0) {
+			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
 			goto failed;
+		}
 
 		gl_swap_rb_bgra(px, px, (size_t)buf_size / 4);
 

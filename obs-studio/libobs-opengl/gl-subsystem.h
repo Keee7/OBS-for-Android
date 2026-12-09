@@ -820,3 +820,7 @@ extern struct gl_windowinfo *gl_windowinfo_create(const struct gs_init_data *inf
 extern void gl_windowinfo_destroy(struct gl_windowinfo *wi);
 
 extern void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_t *height);
+#if defined(__ANDROID__)
+extern bool gl_android_has_gl_extension(const char *extension);
+extern bool gl_android_has_egl_extension(const char *extensions, const char *name);
+#endif

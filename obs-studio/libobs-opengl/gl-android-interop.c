@@ -121,18 +121,6 @@ static GLuint create_program(const char *fragment)
 	return program;
 }
 
-static bool has_gl_extension(const char *extension)
-{
-	GLint count = 0;
-	glGetIntegerv(GL_NUM_EXTENSIONS, &count);
-	for (GLint i = 0; i < count; ++i) {
-		const char *name = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-		if (name && strcmp(name, extension) == 0)
-			return true;
-	}
-	return false;
-}
-
 struct encoder_surface {
 	graphics_t *graphics;
 	gs_device_t *device;
@@ -165,7 +153,7 @@ gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t 
 	EGLContext original = eglGetCurrentContext();
 	EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
 	const char *extensions = eglQueryString(s->display, EGL_EXTENSIONS);
-	if (!extensions || !strstr(extensions, "EGL_ANDROID_presentation_time"))
+	if (!gl_android_has_egl_extension(extensions, "EGL_ANDROID_presentation_time"))
 		goto fail;
 	s->presentation_time = (PFNEGLPRESENTATIONTIMEANDROIDPROC)eglGetProcAddress("eglPresentationTimeANDROID");
 	if (!s->presentation_time)
@@ -206,7 +194,7 @@ gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t 
 	if (eglSwapInterval(s->display, 0) == EGL_FALSE)
 		blog(LOG_WARNING, "Android interop: eglSwapInterval(0) 失败（0x%x），编码帧率会被 vsync 量化",
 		     eglGetError());
-	s->srgb_write_control = has_gl_extension("GL_EXT_sRGB_write_control");
+	s->srgb_write_control = gl_android_has_gl_extension("GL_EXT_sRGB_write_control");
 	s->program = create_program(encoder_fragment);
 	if (s->program) {
 		glGenVertexArrays(1, &s->vao);
@@ -441,23 +429,6 @@ struct external_texture {
 	struct interop_log_throttle image_bind_log;
 };
 
-static bool has_egl_extension(const char *extensions, const char *name)
-{
-	if (!extensions || !name || !*name)
-		return false;
-	const size_t len = strlen(name);
-	const char *p = extensions;
-	while ((p = strstr(p, name)) != NULL) {
-		const bool start_ok = (p == extensions) || (p[-1] == ' ');
-		const char end = p[len];
-		const bool end_ok = (end == '\0') || (end == ' ');
-		if (start_ok && end_ok)
-			return true;
-		p += len;
-	}
-	return false;
-}
-
 static void drain_gl_errors(void)
 {
 	while (glGetError() != GL_NO_ERROR) {
@@ -513,10 +484,9 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 	if (acquire_fence_fd < 0)
 		return true;
 	if (t->native_fence_sync && (t->wait_sync || t->client_wait_sync)) {
-		/* Pass a duplicated fd to eglCreateSyncKHR so that if creation fails
-		 * (and EGL closes or consumes the passed fd), we still hold our own
-		 * untouched acquire_fence_fd for the poll() fallback without risking
-		 * double-close or closing a recycled fd number. */
+		/* Duplicate acquire_fence_fd for eglCreateSyncKHR. Per EGL_ANDROID_native_fence_sync,
+		 * EGL takes ownership of egl_fd only on success; on failure we must close egl_fd
+		 * ourselves before falling back to poll() on acquire_fence_fd. */
 		const int egl_fd = dup(acquire_fence_fd);
 		if (egl_fd >= 0) {
 			const EGLint attribs[] = {
@@ -562,6 +532,7 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 				return ready;
 			}
 			const EGLint create_err = eglGetError();
+			close(egl_fd);
 			if (should_log_throttled(&t->fence_create_log)) {
 				blog(LOG_WARNING,
 				     "Android interop: eglCreateSyncKHR(acquire fence) failed (0x%x count=%u); falling back to poll",
@@ -602,7 +573,7 @@ static int create_release_fence(struct external_texture *t)
 gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *device, uint32_t width,
 								      uint32_t height)
 {
-	if (!has_gl_extension("GL_OES_EGL_image_external_essl3")) {
+	if (!gl_android_has_gl_extension("GL_OES_EGL_image_external_essl3")) {
 		blog(LOG_ERROR, "Android interop: external OES ESSL3 textures unavailable");
 		return NULL;
 	}
@@ -628,9 +599,9 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	t->import_path = IMPORT_UNKNOWN;
 
 	const char *egl_exts = eglQueryString(egl_display, EGL_EXTENSIONS);
-	const bool has_native_fence = has_egl_extension(egl_exts, "EGL_ANDROID_native_fence_sync") &&
-				      has_egl_extension(egl_exts, "EGL_KHR_fence_sync");
-	const bool has_wait_sync = has_egl_extension(egl_exts, "EGL_KHR_wait_sync");
+	const bool has_native_fence = gl_android_has_egl_extension(egl_exts, "EGL_ANDROID_native_fence_sync") &&
+				      gl_android_has_egl_extension(egl_exts, "EGL_KHR_fence_sync");
+	const bool has_wait_sync = gl_android_has_egl_extension(egl_exts, "EGL_KHR_wait_sync");
 	t->create_sync = has_native_fence ? (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR") : NULL;
 	t->destroy_sync = has_native_fence ? (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR") : NULL;
 	t->client_wait_sync =

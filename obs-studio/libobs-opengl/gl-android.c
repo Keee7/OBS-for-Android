@@ -112,22 +112,27 @@ static const EGLint pbuffer_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
  * EGL_GL_COLORSPACE 查询全部"属性不支持"，sRGB 请求筛到 0 个，100% 落空）。
  * 所以这里只在 init 时探一次扩展存在性，真正的请求在 gl_platform_init_swapchain。 */
 
-/* 先试 3.1（OBS 的 effect 语法要用 image2DArray 等 3.1 特性之外的东西不多，但
- * gl_VertexID/instancing 需要 3.0+），失败退 3.0。EGL_CONTEXT_MINOR_VERSION_KHR
- * 来自 EGL_KHR_create_context，Android 上普遍支持；不支持时 EGL_BAD_ATTRIBUTE，
- * 由 fallback 分支兜住。 */
-static bool create_context(struct gl_platform *plat, int minor)
+/* 请求 OpenGL ES 3.1 上下文（着色器生成 #version 310 es，且 gl_init_extensions 要求
+ * GLAD_GL_ES_VERSION_3_1）。少数驱动不支持 EGL_KHR_create_context 的 minor 属性时会报
+ * EGL_BAD_ATTRIBUTE，此时仅用 EGL_CONTEXT_CLIENT_VERSION=3 重试以获取驱动支持的最高 3.x
+ * 上下文，随后由 gl_init_extensions 统一校验 3.1 能力。 */
+static bool create_context(struct gl_platform *plat)
 {
-	EGLint attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_MINOR_VERSION_KHR, minor, EGL_NONE};
+	static const EGLint attribs_31[] = {
+		EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_MINOR_VERSION_KHR, 1, EGL_NONE,
+	};
+	static const EGLint attribs_3x[] = {
+		EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE,
+	};
 
-	plat->context = eglCreateContext(plat->display, plat->config, EGL_NO_CONTEXT, attribs);
+	plat->context = eglCreateContext(plat->display, plat->config, EGL_NO_CONTEXT, attribs_31);
 	if (plat->context != EGL_NO_CONTEXT)
 		return true;
 
-	if (minor != 0) {
-		blog(LOG_WARNING, "eglCreateContext(3.%d) failed (%s), retrying as 3.0", minor, egl_error_str());
-		return create_context(plat, 0);
-	}
+	blog(LOG_WARNING, "eglCreateContext(3.1) failed (%s), retrying with default ES 3.x attributes", egl_error_str());
+	plat->context = eglCreateContext(plat->display, plat->config, EGL_NO_CONTEXT, attribs_3x);
+	if (plat->context != EGL_NO_CONTEXT)
+		return true;
 
 	blog(LOG_ERROR, "eglCreateContext failed: %s", egl_error_str());
 	return false;
@@ -160,7 +165,7 @@ static bool gl_init_platform_egl(struct gl_platform *plat)
 	 * gl_platform_init_swapchain）。不支持不是失败：预览会偏暗（实测 #d1d1d1 画成 R162），
 	 * 但离屏链路（录制/推流走 internal format 为 sRGB 的附件）不受影响。 */
 	const char *exts = eglQueryString(plat->display, EGL_EXTENSIONS);
-	plat->has_gl_colorspace = exts && strstr(exts, "EGL_KHR_gl_colorspace");
+	plat->has_gl_colorspace = gl_android_has_egl_extension(exts, "EGL_KHR_gl_colorspace");
 	blog(LOG_INFO, "EGL_KHR_gl_colorspace：%s",
 	     plat->has_gl_colorspace ? "支持（窗口表面将请求 sRGB 编码）"
 				     : "不支持（窗口表面将使用线性色彩空间，预览可能偏暗）");
@@ -170,7 +175,7 @@ static bool gl_init_platform_egl(struct gl_platform *plat)
 		return false;
 	}
 
-	if (!create_context(plat, 1))
+	if (!create_context(plat))
 		return false;
 
 	plat->pbuffer = eglCreatePbufferSurface(plat->display, plat->config, pbuffer_attribs);
@@ -354,15 +359,34 @@ void gl_clear_context(gs_device_t *device)
 		blog(LOG_ERROR, "gl_clear_context failed: %s", egl_error_str());
 }
 
+static void invalidate_swap_surface(gs_device_t *device, const char *caller)
+{
+	struct gl_platform *plat = device->plat;
+	struct gs_swap_chain *swap = device->cur_swap;
+
+	blog(LOG_ERROR, "%s failed: %s —— 作废该窗口面并回退 pbuffer 限频重试", caller, egl_error_str());
+	if (swap && swap->wi->surface != EGL_NO_SURFACE) {
+		android_egl_retry_invalidate(&swap->wi->retry, os_gettime_ns());
+		if (!eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context))
+			blog(LOG_ERROR, "fallback eglMakeCurrent(pbuffer) failed: %s", egl_error_str());
+		eglDestroySurface(plat->display, swap->wi->surface);
+		swap->wi->surface = EGL_NO_SURFACE;
+	}
+}
+
 void device_enter_context(gs_device_t *device)
 {
 	struct gl_platform *plat = device->plat;
-	EGLSurface surface = (device->cur_swap && device->cur_swap->wi->surface != EGL_NO_SURFACE)
-				     ? device->cur_swap->wi->surface
-				     : plat->pbuffer;
+	const bool using_swap = device->cur_swap && device->cur_swap->wi->surface != EGL_NO_SURFACE;
+	EGLSurface surface = using_swap ? device->cur_swap->wi->surface : plat->pbuffer;
 
-	if (!eglMakeCurrent(plat->display, surface, surface, plat->context))
-		blog(LOG_ERROR, "device_enter_context failed: %s", egl_error_str());
+	if (!eglMakeCurrent(plat->display, surface, surface, plat->context)) {
+		if (using_swap) {
+			invalidate_swap_surface(device, "device_enter_context");
+		} else {
+			blog(LOG_ERROR, "device_enter_context failed: %s", egl_error_str());
+		}
+	}
 }
 
 void device_leave_context(gs_device_t *device)
@@ -443,12 +467,7 @@ void device_present(gs_device_t *device)
 	 *   * gl_platform_cleanup_swapchain 看到 EGL_NO_SURFACE 会跳过，不会二次销毁。
 	 * 就绪检查按间隔尝试使用仍持有引用的窗口重建；真正销毁窗口时，原有生命周期
 	 * 回调会销毁整个 swapchain，终止重试。 */
-	blog(LOG_ERROR, "eglSwapBuffers failed: %s —— 作废该窗口面并限频重试",
-	     egl_error_str());
-	android_egl_retry_invalidate(&device->cur_swap->wi->retry, os_gettime_ns());
-	eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
-	eglDestroySurface(plat->display, device->cur_swap->wi->surface);
-	device->cur_swap->wi->surface = EGL_NO_SURFACE;
+	invalidate_swap_surface(device, "eglSwapBuffers");
 }
 
 bool device_enum_adapters(gs_device_t *device, bool (*callback)(void *param, const char *name, uint32_t id),

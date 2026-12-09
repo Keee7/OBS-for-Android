@@ -153,16 +153,10 @@ static bool probe_render_format(GLenum internal_format, GLenum read_format, bool
 
 static void init_android_10bit_formats(gs_device_t *device)
 {
-	GLint count = 0;
-	glGetIntegerv(GL_NUM_EXTENSIONS, &count);
-	for (GLint i = 0; i < count; i++) {
-		const char *name = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-		if (name && strcmp(name, "GL_EXT_texture_norm16") == 0) {
-			device->p010_available = probe_render_format(GL_R16, GL_RED, &device->read_r16_direct) &&
-						 probe_render_format(GL_RG16, GL_RG, &device->read_rg16_direct) &&
-						 probe_render_format(GL_RGBA16F, 0, NULL);
-			break;
-		}
+	if (gl_android_has_gl_extension("GL_EXT_texture_norm16")) {
+		device->p010_available = probe_render_format(GL_R16, GL_RED, &device->read_r16_direct) &&
+					 probe_render_format(GL_RG16, GL_RG, &device->read_rg16_direct) &&
+					 probe_render_format(GL_RGBA16F, 0, NULL);
 	}
 	blog(LOG_INFO, "Android 10-bit graphics: %s (direct R16=%d RG16=%d)",
 	     device->p010_available ? "available" : "unavailable", device->read_r16_direct, device->read_rg16_direct);
@@ -172,7 +166,11 @@ static void init_android_10bit_formats(gs_device_t *device)
 static bool gl_init_extensions(struct gs_device *device)
 {
 	if (!GLAD_GL_VERSION_3_3) {
+#ifdef __ANDROID__
+		blog(LOG_ERROR, "obs-studio requires OpenGL ES 3.1 or higher.");
+#else
 		blog(LOG_ERROR, "obs-studio requires OpenGL version 3.3 or higher.");
+#endif
 		return false;
 	}
 
