@@ -5,6 +5,9 @@
 #pragma once
 
 #include <QString>
+#include <functional>
+
+class QWidget;
 
 // 起一次申请（缺的几个并成一个系统框）。detail 带 Java describe() 的原文，供 blog/冒烟。
 // 返回 false 只代表"没拿到 Activity"，不代表用户拒绝。
@@ -22,5 +25,8 @@ void obsAndroidPermissionsRegisterCameraBus();
 // 注册屏幕采集的授权弹窗和开发者选项入口。采集插件直接查询并控制投影会话。
 void obsAndroidPermissionsRegisterScreenBus();
 
-// 通知主窗口已完成首次显示与 Surface 创建，可以安全派发启动期延后的录屏授权弹窗。
-void obsAndroidPermissionsNotifyMainWindowReady();
+// 监听主窗口首次暴露（QtSurface 就绪）后统一放行启动期延后的系统授权弹窗（运行时权限 / 录屏 / USB）。
+void obsAndroidPermissionsAttachMainWindowReadyGate(QWidget *mainWindow);
+
+// 若主窗口尚未就绪则将 task 按 dedupKey 去重入队并返回 true；已就绪则返回 false（由调用方立即执行）。
+bool obsAndroidPermissionsDeferUntilMainWindowReady(const char *dedupKey, std::function<void()> task);

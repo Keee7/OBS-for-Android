@@ -312,9 +312,8 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	obsAndroidUsbRegisterBus();
 	obsAndroidNdiInitOutputMenu(this, ui->menuTools);
 
-	/* 3-5 第 3 项：运行时权限批量申请（RECORD_AUDIO + POST_NOTIFICATIONS + CAMERA，第三项是 P-17
-	 * 加进来的）。已在 Java 侧做过"缺了才弹"，每次都调这一句是安全的。 */
-	obsAndroidPermissionsRequestStartup();
+	/* 运行时权限批量申请延后至主窗口首个 QtSurface 暴露后统一派发（见 OBSInit 末尾），
+	 * 避免首启系统权限弹窗在 show() 之前遮挡 QtActivity 导致 eglSurface() 阻塞。 */
 #endif
 
 	/* Add controls dock */
@@ -1758,10 +1757,10 @@ void OBSBasic::OBSInit()
 	}
 
 #ifdef __ANDROID__
-	/* Defer any startup MediaProjection consent Activity until Qt has created its
-	 * initial EGL surface and painted the first frame; occluding QtActivity before
-	 * createSurface() can leave eglSurface() blocked indefinitely in wait(). */
-	QTimer::singleShot(300, this, [] { obsAndroidPermissionsNotifyMainWindowReady(); });
+	/* Defer startup system permission/consent Activities until Qt's main window
+	 * surface is actually exposed; occluding QtActivity before createSurface()
+	 * can leave QAndroidPlatformOpenGLWindow::eglSurface() blocked indefinitely. */
+	obsAndroidPermissionsAttachMainWindowReadyGate(this);
 #endif
 
 	App()->handlePluginLoadState();

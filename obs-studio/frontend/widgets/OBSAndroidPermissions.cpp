@@ -10,10 +10,19 @@
 /* 第三条腿要的东西：<QGuiApplication> 给 applicationState / applicationStateChanged
  * （Qt 6 把它们从 QCoreApplication 搬到了 QGuiApplication），<QObject> 给 QObject::connect
  * （两处坑写在下面那次 connect 的注释里），<atomic> 给那个跨线程布尔。 */
+#include <QEvent>
 #include <QGuiApplication>
 #include <QObject>
+#include <QPointer>
+#include <QTimer>
+#include <QWidget>
+#include <QWindow>
 
 #include <atomic>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
 
 #include <obs.hpp>
 
@@ -170,8 +179,75 @@ void obsAndroidPermissionsRegisterCameraBus()
 
 /* User-facing Activity entry points stay in the frontend. */
 static const char kProjectionClass[] = "com/obsproject/studio/ObsProjectionHost";
-static std::atomic_bool g_mainWindowReady{false};
-static std::atomic_bool g_deferredScreenConsent{false};
+
+/* 主窗口首个 QtSurface 暴露前，统一拦截可能遮挡 QtActivity 的系统授权弹窗（运行时权限 / 录屏 / USB），
+ * 避免 QAndroidPlatformOpenGLWindow::eglSurface() 在等待 surfaceCreated 时永久阻塞。 */
+static std::mutex g_readyMutex;
+static bool g_mainWindowReady = false;
+static std::vector<std::function<void()>> g_deferredTasks;
+static std::set<std::string> g_deferredKeys;
+
+static void notifyMainWindowReady()
+{
+	std::vector<std::function<void()>> pending;
+	{
+		std::lock_guard<std::mutex> lock(g_readyMutex);
+		if (g_mainWindowReady)
+			return;
+		g_mainWindowReady = true;
+		pending.swap(g_deferredTasks);
+		g_deferredKeys.clear();
+	}
+
+	obsAndroidPermissionsRequestStartup();
+	for (auto &task : pending) {
+		if (task)
+			task();
+	}
+}
+
+namespace {
+class MainWindowExposeGate final : public QObject {
+public:
+	explicit MainWindowExposeGate(QWindow *window) : QObject(window), m_window(window) {}
+
+protected:
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if (watched == m_window && event->type() == QEvent::Expose && m_window && m_window->isExposed()) {
+			m_window->removeEventFilter(this);
+			deleteLater();
+			/* 投递到下一轮事件循环，确保本次 Expose 触发的首帧 syncBackingStore() 已返回。 */
+			QTimer::singleShot(0, qGuiApp, [] { notifyMainWindowReady(); });
+		}
+		return false;
+	}
+
+private:
+	QPointer<QWindow> m_window;
+};
+} // namespace
+
+void obsAndroidPermissionsAttachMainWindowReadyGate(QWidget *mainWindow)
+{
+	QWindow *win = mainWindow ? mainWindow->windowHandle() : nullptr;
+	if (!win || win->isExposed()) {
+		QTimer::singleShot(0, qGuiApp, [] { notifyMainWindowReady(); });
+		return;
+	}
+	win->installEventFilter(new MainWindowExposeGate(win));
+}
+
+bool obsAndroidPermissionsDeferUntilMainWindowReady(const char *dedupKey, std::function<void()> task)
+{
+	std::lock_guard<std::mutex> lock(g_readyMutex);
+	if (g_mainWindowReady)
+		return false;
+	const std::string key = dedupKey ? std::string(dedupKey) : std::string();
+	if (key.empty() || g_deferredKeys.insert(key).second)
+		g_deferredTasks.push_back(std::move(task));
+	return true;
+}
 
 static int launchScreenConsentNow()
 {
@@ -185,20 +261,13 @@ static int launchScreenConsentNow()
 static int screenRequestConsent(void *param)
 {
 	(void)param;
-	if (!g_mainWindowReady.load(std::memory_order_acquire)) {
-		g_deferredScreenConsent.store(true, std::memory_order_release);
+	if (obsAndroidPermissionsDeferUntilMainWindowReady("screen_consent", [] {
+		    const int r = launchScreenConsentNow();
+		    blog(LOG_INFO, "OBSAndroidPermissions[Android]: 主窗口就绪后派发延后的录屏授权请求（返回值=%d）", r);
+	    })) {
 		return 1;
 	}
 	return launchScreenConsentNow();
-}
-
-void obsAndroidPermissionsNotifyMainWindowReady()
-{
-	g_mainWindowReady.store(true, std::memory_order_release);
-	if (g_deferredScreenConsent.exchange(false, std::memory_order_acq_rel)) {
-		const int r = launchScreenConsentNow();
-		blog(LOG_INFO, "OBSAndroidPermissions[Android]: 主窗口就绪后派发延后的录屏授权请求（返回值=%d）", r);
-	}
 }
 
 static bool screenOpenDevSettings(void *)

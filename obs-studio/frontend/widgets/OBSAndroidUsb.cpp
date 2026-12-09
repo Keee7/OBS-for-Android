@@ -9,9 +9,11 @@
 #include <QJniEnvironment>
 #include <QStringList>
 #include <QJniObject>
+#include "OBSAndroidPermissions.hpp"
 #include <utility/AndroidJniContext.hpp>
 
 #include <cstring>
+#include <string>
 
 /* Java 侧的桥类（frontend/cmake/android/java/com/obsproject/studio/ObsUsbHost.java）
  * 全是 public static 方法，所以只用 QJniObject::callStaticObjectMethod / callStaticMethod。 */
@@ -75,11 +77,27 @@ static int jbGetDevices(void *param, struct obs_android_usb_device *out, int max
 	return n;
 }
 
+static int launchUsbPermissionNow(const char *name)
+{
+	return QJniObject::callStaticMethod<jint>(kUsbHostClass, "requestPermission", "(Ljava/lang/String;)I",
+						  QJniObject::fromString(QString::fromUtf8(name)).object<jstring>());
+}
+
 static int jbRequestPermission(void *param, const char *name)
 {
 	(void)param;
-	return QJniObject::callStaticMethod<jint>(kUsbHostClass, "requestPermission", "(Ljava/lang/String;)I",
-						  QJniObject::fromString(QString::fromUtf8(name)).object<jstring>());
+	if (!name || !*name)
+		return -1;
+	const std::string devName(name);
+	const std::string key = std::string("usb:") + devName;
+	if (obsAndroidPermissionsDeferUntilMainWindowReady(key.c_str(), [devName] {
+		    const int r = launchUsbPermissionNow(devName.c_str());
+		    blog(LOG_INFO, "OBSAndroidUsb[Android]: 主窗口就绪后派发延后的 USB 授权请求（设备=%s，返回值=%d）",
+			 devName.c_str(), r);
+	    })) {
+		return 1;
+	}
+	return launchUsbPermissionNow(name);
 }
 
 static int jbOpenFd(void *param, const char *name)
