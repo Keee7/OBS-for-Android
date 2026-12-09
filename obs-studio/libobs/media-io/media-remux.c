@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #ifdef __ANDROID__
 #include "../obs-android.h"
+#include "../util/dstr.h"
+#include <ctype.h>
 #include <unistd.h>
 #endif
 
@@ -216,11 +218,74 @@ fail:
 	return false;
 }
 
+#ifdef __ANDROID__
+static const char *infer_android_remux_format_hint(const char *uri, char *buf, size_t buf_size)
+{
+	if (!uri || !*uri || buf_size < 16)
+		return "output.mp4";
+
+	/* Trim query/fragment so we inspect only the URI path/document segment. */
+	size_t end = strlen(uri);
+	for (size_t i = 0; i < end; i++) {
+		if (uri[i] == '?' || uri[i] == '#') {
+			end = i;
+			break;
+		}
+	}
+
+	/* Locate the last path separator ('/', '%2F', ':', '%3A') before end. */
+	size_t seg_start = 0;
+	for (size_t i = 0; i < end; i++) {
+		if (uri[i] == '/' || uri[i] == ':') {
+			seg_start = i + 1;
+		} else if (uri[i] == '%' && i + 2 < end &&
+			   ((uri[i + 1] == '2' && (uri[i + 2] == 'F' || uri[i + 2] == 'f')) ||
+			    (uri[i + 1] == '3' && (uri[i + 2] == 'A' || uri[i + 2] == 'a')))) {
+			seg_start = i + 3;
+			i += 2;
+		}
+	}
+
+	const char *dot = NULL;
+	for (size_t i = end; i > seg_start; i--) {
+		if (uri[i - 1] == '.') {
+			dot = uri + (i - 1);
+			break;
+		}
+	}
+
+	if (dot && dot + 1 < uri + end) {
+		const size_t ext_len = (size_t)((uri + end) - (dot + 1));
+		if (ext_len >= 2 && ext_len <= 8 && 7 + ext_len < buf_size) {
+			bool valid = true;
+			for (size_t i = 0; i < ext_len; i++) {
+				if (!isalnum((unsigned char)dot[1 + i])) {
+					valid = false;
+					break;
+				}
+			}
+			if (valid) {
+				memcpy(buf, "output.", 7);
+				for (size_t i = 0; i < ext_len; i++)
+					buf[7 + i] = (char)tolower((unsigned char)dot[1 + i]);
+				buf[7 + ext_len] = '\0';
+				return buf;
+			}
+		}
+	}
+
+	return "output.mp4";
+}
+#endif
+
 bool media_remux_job_create(media_remux_job_t *job, const char *in_filename, const char *out_filename)
 {
 #ifdef __ANDROID__
-	if (document_uri(out_filename))
-		return create_job(job, in_filename, out_filename, "output.mp4");
+	if (document_uri(out_filename)) {
+		char hint[24];
+		return create_job(job, in_filename, out_filename,
+				  infer_android_remux_format_hint(out_filename, hint, sizeof(hint)));
+	}
 #endif
 	return create_job(job, in_filename, out_filename, NULL);
 }
@@ -233,8 +298,19 @@ bool media_remux_job_create_document(media_remux_job_t *job, const char *in_file
 	if (!job)
 		return false;
 	*job = NULL;
-	if (!obs_android_create_replay_document(directory, name, &uri) || !uri)
+	if (!obs_android_create_replay_document(directory, name, &uri))
 		return false;
+	if (!uri) {
+		/* Ordinary filesystem directory: obs_android_create_replay_document returns true with uri == NULL. */
+		struct dstr out_path = {0};
+		dstr_copy(&out_path, directory ? directory : "");
+		if (out_path.len > 0 && out_path.array[out_path.len - 1] != '/')
+			dstr_cat_ch(&out_path, '/');
+		dstr_cat(&out_path, name ? name : "");
+		const bool ok = create_job(job, in_filename, out_path.array, name);
+		dstr_free(&out_path);
+		return ok;
+	}
 	if (!create_job(job, in_filename, uri, name)) {
 		obs_android_finish_replay_document(uri, false);
 		bfree(uri);

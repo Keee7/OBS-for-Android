@@ -21,13 +21,7 @@
 #include <obs.h>
 #include <obs-core-modules.h>
 
-#include <android/log.h>
 #include <stdlib.h>
-
-/* 这条路径是启动关键路径：装载失败会让随包的核心插件变成"普通插件"（出现在插件
- * 管理器里）或者干脆缺功能。而 blog() 在 Android 上只写应用私有目录里的日志文件，
- * 非 debuggable 包 run-as 不进去 —— 所以这里额外打一份到 logcat。 */
-#define CORE_LOG(...) __android_log_print(ANDROID_LOG_INFO, "OBS-core", __VA_ARGS__)
 
 extern bool find_core_module(struct obs_runtime_module_info *info, obs_find_module_callback2_t callback,
 			     void *data);
@@ -38,7 +32,6 @@ void load_core_modules(obs_find_module_callback2_t callback, void *data)
 	const char *bundle = getenv("OBS_ANDROID_BUNDLED_PLUGIN_DIR");
 	if (!root || !*root || !bundle || !*bundle) {
 		blog(LOG_ERROR, "[android] Android plugin bundle not initialized");
-		CORE_LOG("Android plugin bundle not initialized");
 		return;
 	}
 
@@ -65,23 +58,15 @@ void load_core_modules(obs_find_module_callback2_t callback, void *data)
 		if (find_core_module(&info, callback, data)) {
 			++loaded;
 		} else {
-			/* 不 break、也不计失败：缺一个就降级 —— 后面 loadPlugins() 扫同一个
-			 * 目录时会把它当普通插件再试一次（可用的功能不会丢，只是会出现在
-			 * 插件管理器里）。这样也避免 obs_load_core_modules() 返回 false
-			 * 导致 loadAllPlugins 直接抛"Failed to load core OBS modules"。 */
-			blog(LOG_WARNING, "[android] 核心模块 %s 未找到：%s.so（稍后按普通插件重试）", name,
-			     bin.array);
-			CORE_LOG("核心模块未找到：%s（%s.so）", name, bin.array);
+			blog(LOG_WARNING, "[android] 核心模块 %s 未找到：%s.so", name, bin.array);
 		}
 	}
 
 	blog(LOG_INFO, "[android] 核心模块装载：%d/%u", loaded, obs_core_modules_count);
-	CORE_LOG("核心模块装载：%d/%u", loaded, obs_core_modules_count);
 	if (loaded == 0) {
 		blog(LOG_ERROR,
-		     "[android] 一个核心模块都没找到 —— 插件是否已解到 %s/lib？（检查 EnsureAndroidPluginBinaries 的调用时机）",
-		     root);
-		CORE_LOG("致命：一个核心模块都没找到，root=%s", root);
+		     "[android] 一个核心模块都没找到 —— 检查 OBS_ANDROID_BUNDLED_PLUGIN_DIR (%s) 是否已准备就绪",
+		     bundle);
 	}
 
 	dstr_free(&bin);

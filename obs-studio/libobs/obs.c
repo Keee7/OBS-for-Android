@@ -1573,8 +1573,10 @@ int obs_reset_video(struct obs_video_info *ovi)
 			return errorcode;
 		}
 #ifdef __ANDROID__
-		if (high_precision && !android_has_10bit_graphics())
+		if (high_precision && !android_has_10bit_graphics()) {
+			obs_free_graphics();
 			return OBS_VIDEO_NOT_SUPPORTED;
+		}
 #endif
 	}
 

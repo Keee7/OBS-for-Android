@@ -29,6 +29,8 @@
 #include <signal.h>
 #if !defined(__ANDROID__)
 #include <uuid/uuid.h>
+#else
+#include "../obs-android.h"
 #endif
 
 #include "obsconfig.h"
@@ -396,6 +398,15 @@ bool os_get_emulation_status(void)
 
 bool os_file_exists(const char *path)
 {
+#ifdef __ANDROID__
+	if (path && (strncmp(path, "content://", 10) == 0 || strncmp(path, "file://", 7) == 0)) {
+		int fd = obs_android_storage_open(path, "rb");
+		if (fd < 0)
+			return false;
+		close(fd);
+		return true;
+	}
+#endif
 	return access(path, F_OK) == 0;
 }
 
@@ -606,11 +617,11 @@ int os_copyfile(const char *file_path_in, const char *file_path_out)
 	if (os_file_exists(file_path_out))
 		return -1;
 
-	file_in = fopen(file_path_in, "rb");
+	file_in = os_fopen(file_path_in, "rb");
 	if (!file_in)
 		return -1;
 
-	file_out = fopen(file_path_out, "ab+");
+	file_out = os_fopen(file_path_out, "ab+");
 	if (!file_out)
 		goto error;
 
