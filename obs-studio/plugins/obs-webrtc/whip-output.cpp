@@ -153,6 +153,7 @@ WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	  lifecycle_thread(),
 	  worker_busy(false),
 	  start_requested(false),
+	  start_accepted(false),
 	  stop_requested(false),
 	  stop_signal(false),
 	  stop_error_code(OBS_OUTPUT_SUCCESS),
@@ -198,7 +199,15 @@ void WHIPOutput::RequestStop(bool signal, int error_code, uint64_t generation)
 		stop_requested = true;
 		if (signal) {
 			stop_signal = true;
-			stop_error_code = OBS_OUTPUT_SUCCESS;
+			/* Cancel any pending start from this cycle so stop never executes before start. */
+			start_requested = false;
+			if (stop_error_code != OBS_OUTPUT_ENCODE_ERROR) {
+				stop_error_code = OBS_OUTPUT_SUCCESS;
+			}
+		}
+		if (error_code == OBS_OUTPUT_ENCODE_ERROR) {
+			/* Preserve encoder failures even when libobs calls obs_output_force_stop() first. */
+			stop_error_code = OBS_OUTPUT_ENCODE_ERROR;
 		} else if (!stop_signal && stop_error_code == OBS_OUTPUT_SUCCESS && error_code != OBS_OUTPUT_SUCCESS) {
 			stop_error_code = error_code;
 		}
@@ -259,6 +268,13 @@ bool WHIPOutput::Start()
 		return false;
 	}
 
+	if (!obs_output_can_begin_data_capture(output, 0)) {
+		return false;
+	}
+	if (!obs_output_initialize_encoders(output, 0)) {
+		return false;
+	}
+
 	{
 		std::lock_guard<std::mutex> ml(media_mutex);
 		videoLayerStates.clear();
@@ -279,18 +295,8 @@ bool WHIPOutput::Start()
 		}
 	}
 
-	if (!obs_output_can_begin_data_capture(output, 0)) {
-		std::lock_guard<std::mutex> ml(media_mutex);
-		videoLayerStates.clear();
-		return false;
-	}
-	if (!obs_output_initialize_encoders(output, 0)) {
-		std::lock_guard<std::mutex> ml(media_mutex);
-		videoLayerStates.clear();
-		return false;
-	}
-
 	start_requested = true;
+	start_accepted = true;
 	l.unlock();
 	lifecycle_cv.notify_all();
 
@@ -839,12 +845,20 @@ bool WHIPOutput::Connect()
 void WHIPOutput::StartThread()
 {
 	if (!Init()) {
+		{
+			std::lock_guard<std::mutex> l(lifecycle_mutex);
+			start_accepted = false;
+		}
 		std::lock_guard<std::mutex> ml(media_mutex);
 		videoLayerStates.clear();
 		return;
 	}
 
 	if (!Setup()) {
+		{
+			std::lock_guard<std::mutex> l(lifecycle_mutex);
+			start_accepted = false;
+		}
 		std::lock_guard<std::mutex> ml(media_mutex);
 		videoLayerStates.clear();
 		return;
@@ -866,6 +880,7 @@ void WHIPOutput::StartThread()
 		{
 			std::lock_guard<std::mutex> l(lifecycle_mutex);
 			session_active = false;
+			start_accepted = false;
 		}
 		if (pc != nullptr) {
 			pc->onStateChange(nullptr);
@@ -881,8 +896,17 @@ void WHIPOutput::StartThread()
 		}
 	}
 
-	obs_output_begin_data_capture(output, 0);
+	if (!obs_output_begin_data_capture(output, 0)) {
+		do_log(LOG_ERROR, "Failed to begin data capture for WHIP output");
+		StopThread(false, OBS_OUTPUT_ERROR);
+		return;
+	}
+
 	running = true;
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		start_accepted = false;
+	}
 }
 
 void WHIPOutput::SendDelete()
@@ -945,10 +969,13 @@ void WHIPOutput::SendDelete()
 void WHIPOutput::StopThread(bool signal, int error_code)
 {
 	bool was_active = false;
+	bool was_accepted = false;
 	{
 		std::lock_guard<std::mutex> l(lifecycle_mutex);
 		was_active = session_active;
+		was_accepted = start_accepted;
 		session_active = false;
+		start_accepted = false;
 		++session_generation;
 	}
 
@@ -972,6 +999,24 @@ void WHIPOutput::StopThread(bool signal, int error_code)
 
 	SendDelete();
 
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		if (stop_error_code == OBS_OUTPUT_ENCODE_ERROR) {
+			error_code = OBS_OUTPUT_ENCODE_ERROR;
+			stop_error_code = OBS_OUTPUT_SUCCESS;
+			if (!stop_signal) {
+				stop_requested = false;
+			}
+		}
+		if (stop_signal) {
+			signal = true;
+			stop_signal = false;
+			if (stop_error_code == OBS_OUTPUT_SUCCESS) {
+				stop_requested = false;
+			}
+		}
+	}
+
 	/*
 	 * "signal" exists because we have to preserve the "running" state
 	 * across reconnect attempts. If we don't emit a signal if
@@ -980,10 +1025,13 @@ void WHIPOutput::StopThread(bool signal, int error_code)
 	 * "reconnecting", but the "stop" signal will have never been
 	 * emitted.
 	 */
-	if (running && signal) {
+	if (error_code == OBS_OUTPUT_ENCODE_ERROR) {
+		obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		running = false;
+	} else if ((running || was_accepted) && signal) {
 		obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
 		running = false;
-	} else if (was_active && error_code != OBS_OUTPUT_SUCCESS) {
+	} else if ((was_active || was_accepted) && error_code != OBS_OUTPUT_SUCCESS) {
 		obs_output_signal_stop(output, error_code);
 	}
 

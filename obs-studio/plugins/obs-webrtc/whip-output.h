@@ -66,6 +66,7 @@ private:
 	std::thread lifecycle_thread;
 	bool worker_busy;
 	bool start_requested;
+	bool start_accepted;
 	bool stop_requested;
 	bool stop_signal;
 	int stop_error_code;
