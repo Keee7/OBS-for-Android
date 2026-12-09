@@ -110,6 +110,7 @@ public final class ObsForegroundService extends Service {
     private static volatile String lastPromoteType = "<none>";
     /** 等"服务已带投影档"这一步的续体（只有一条活动投影 ⇒ 一个格子够） */
     private static volatile Runnable pendingAfterPromote = null;
+    private static int pendingAfterPromoteGen = 0;
     /** OBS requested the service for output or camera/microphone capture. */
     private static boolean nativeRequested = false;
     /** OBS 前端选定的语言（BCP-47，如 "en-US" / "zh-CN"），空串表示跟随系统 */
@@ -555,9 +556,12 @@ public final class ObsForegroundService extends Service {
          * 先摘格子再跑 —— START_STICKY 重启会把 onStartCommand 再送一次（intent 可能为 null），
          * 同一发放两次续体就是去 getMediaProjection 两次，第二次必抛 IllegalStateException。 */
         final Runnable pending;
+        final int pendingGen;
         synchronized (ObsForegroundService.class) {
             pending = pendingAfterPromote;
+            pendingGen = pendingAfterPromoteGen;
             pendingAfterPromote = null;
+            pendingAfterPromoteGen = 0;
             if (!nativeRequested && !ObsProjectionHost.projectionActive()) {
                 stopSelf(startId);
                 return START_NOT_STICKY;
@@ -568,7 +572,7 @@ public final class ObsForegroundService extends Service {
             pending.run();
         } else if (pending != null) {
             Log.e(TAG, "切换为 MEDIA_PROJECTION 前台服务类型失败，授权流程中止");
-            releaseProjectionForeground(getApplicationContext());
+            releaseProjectionForeground(getApplicationContext(), pendingGen);
         }
         if (!promoted) {
             return START_NOT_STICKY;
@@ -683,39 +687,61 @@ public final class ObsForegroundService extends Service {
      *     走 startForegroundService，由 onStartCommand 推完类型之后消费。
      * 只有一条活动投影，所以 pendingAfterPromote 一个格子够；覆盖写在这里等于"以最后一次同意为准"。
      */
-    public static synchronized void ensureProjectionForeground(Context ctx, Runnable after) {
-        final ObsForegroundService svc = instance;
+    public static void ensureProjectionForeground(Context ctx, int generation, Runnable after) {
+        final ObsForegroundService svc;
+        boolean startFailed = false;
+        synchronized (ObsForegroundService.class) {
+            svc = instance;
+            if (svc == null) {
+                pendingAfterPromote = after;
+                pendingAfterPromoteGen = generation;
+                if (!startService(ctx, "screen-capture")) {
+                    pendingAfterPromote = null;
+                    pendingAfterPromoteGen = 0;
+                    Log.e(TAG, "启动投影前台服务失败，中止获取投影：" + lastError);
+                    startFailed = true;
+                }
+            }
+        }
         if (svc != null) {
-            new Handler(Looper.getMainLooper()).post(new Runnable() {
+            MAIN_HANDLER.post(new Runnable() {
                 @Override
                 public void run() {
                     if (svc.promoteToForeground())
                         after.run();
                     else {
                         Log.e(TAG, "切换为 MEDIA_PROJECTION 类型失败，中止获取投影：" + lastError);
-                        releaseProjectionForeground(svc.getApplicationContext());
+                        releaseProjectionForeground(svc.getApplicationContext(), generation);
                     }
                 }
             });
             return;
         }
-        pendingAfterPromote = after;
-        if (!startService(ctx, "screen-capture")) {
-            pendingAfterPromote = null;
-            Log.e(TAG, "启动投影前台服务失败，中止获取投影：" + lastError);
-            releaseProjectionForeground(ctx);
+        if (startFailed) {
+            releaseProjectionForeground(ctx, generation);
         }
     }
 
     /** Discard the continuation once the projection token is established. */
     public static synchronized void projectionEstablished() {
         pendingAfterPromote = null;
+        pendingAfterPromoteGen = 0;
     }
 
-    public static synchronized void releaseProjectionForeground(Context ctx) {
-        ObsProjectionHost.projectionForegroundFailed();
-        pendingAfterPromote = null;
-        syncAfterProjection(ctx);
+    public static void releaseProjectionForeground(Context ctx, int generation) {
+        /* 先在锁外通知投影宿主更新状态，避免 ObsForegroundService.class 与 ObsProjectionHost.class 反向互等。 */
+        ObsProjectionHost.projectionForegroundFailed(generation);
+        synchronized (ObsForegroundService.class) {
+            if (generation == 0 || pendingAfterPromoteGen == generation) {
+                pendingAfterPromote = null;
+                pendingAfterPromoteGen = 0;
+            }
+            syncAfterProjection(ctx);
+        }
+    }
+
+    public static void releaseProjectionForeground(Context ctx) {
+        releaseProjectionForeground(ctx, 0);
     }
 
     public static synchronized void projectionEnded() {

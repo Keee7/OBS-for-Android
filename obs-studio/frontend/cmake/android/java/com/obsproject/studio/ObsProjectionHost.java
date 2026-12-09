@@ -505,25 +505,29 @@ public final class ObsProjectionHost {
      * **幂等**：手里既没令牌又没意图位就直接返回 false —— 那不是失败，是"没有可交的东西"，
      * 所以调用方（前端那一格）只在返回 true 的那一发记一行日志。重复调同样安全。
      */
-    public static synchronized boolean stopProjection(String why) {
-        if (projection == null && !wantProjection && !consentRequestPending)
-            return false;
-        ++consentGen;
-        consentRequestPending = false;
-        restoreTouchCursor(null);
-        releaseDisplay();
-        if (projection != null) {
+    public static boolean stopProjection(String why) {
+        final MediaProjection toStop;
+        synchronized (ObsProjectionHost.class) {
+            if (projection == null && !wantProjection && !consentRequestPending)
+                return false;
+            ++consentGen;
+            consentRequestPending = false;
+            restoreTouchCursor(null);
+            releaseDisplay();
+            toStop = projection;
+            projection = null;
+            wantProjection = false; // 意图位跟着一起落，否则保活服务会一直白占 mediaProjection 那一档
+            lastAction = "MediaProjection 投影已释放（" + why + "）";
+            Log.i(TAG, lastAction);
+        }
+        if (toStop != null) {
             try {
-                projection.stop();
+                toStop.stop();
             } catch (Throwable t) {
                 lastError = "MediaProjection.stop() 抛异常: " + t;
                 Log.e(TAG, lastError, t);
             }
         }
-        projection = null;
-        wantProjection = false; // 意图位跟着一起落，否则保活服务会一直白占 mediaProjection 那一档
-        lastAction = "MediaProjection 投影已释放（" + why + "）";
-        Log.i(TAG, lastAction);
         ObsForegroundService.projectionEnded();
         notifyProjectionChanged();
         return true;
@@ -583,28 +587,40 @@ public final class ObsProjectionHost {
         return sMpm;
     }
 
-    static synchronized void onConsentLaunchFailed(int generation, Throwable t) {
+    static void onConsentLaunchFailed(int generation, Throwable t) {
         lastError = "发起系统录屏授权请求时发生异常: " + t;
         abortConsent(generation);
         Log.e(TAG, lastError, t);
     }
 
-    static synchronized void onConsentActivityResult(Context app, int generation, int resultCode, Intent data) {
-        if (generation != consentGen || !consentRequestPending || wantProjection)
-            return;
-        consentResults++;
-        lastResultCode = resultCode;
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            lastAction = "用户取消或拒绝了屏幕采集授权";
-            Log.i(TAG, lastAction);
-            consentRequestFailed();
-            return;
+    static void onConsentActivityResult(Context app, int generation, int resultCode, Intent data) {
+        final boolean startFgs;
+        final boolean notify;
+        synchronized (ObsProjectionHost.class) {
+            if (generation != consentGen || !consentRequestPending || wantProjection)
+                return;
+            consentResults++;
+            lastResultCode = resultCode;
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                lastAction = "用户取消或拒绝了屏幕采集授权";
+                Log.i(TAG, lastAction);
+                notify = consentRequestFailedLocked();
+                startFgs = false;
+            } else {
+                wantProjection = true;
+                // Android requires this foreground service type before exchanging the result for a token.
+                Log.i(TAG, "已获取屏幕录制授权，正在更新前台服务类型以创建投影对象");
+                startFgs = true;
+                notify = true;
+            }
         }
-        wantProjection = true;
-        // Android requires this foreground service type before exchanging the result for a token.
-        Log.i(TAG, "已获取屏幕录制授权，正在更新前台服务类型以创建投影对象");
-        ObsForegroundService.ensureProjectionForeground(app, () -> takeToken(app, resultCode, data, generation));
-        notifyProjectionChanged();
+        if (startFgs) {
+            ObsForegroundService.ensureProjectionForeground(
+                app, generation, () -> takeToken(app, resultCode, data, generation));
+        }
+        if (notify) {
+            notifyProjectionChanged();
+        }
     }
 
     /**
@@ -617,113 +633,133 @@ public final class ObsProjectionHost {
      * ⇒ 这道门在**取令牌**那一步，不在建 VirtualDisplay。我在头注释与
      * ObsForegroundService 头注释里按记忆写的都是后者，两处已按这条实测改掉。
      */
-    private static synchronized void takeToken(Context app, int resultCode, Intent data, int generation) {
-        if (generation != consentGen || !consentRequestPending)
-            return;
-        try {
-            MediaProjection p = sMpm.getMediaProjection(resultCode, data);
-            if (p == null) {
-                lastError = "getMediaProjection 返回 null";
-                Log.e(TAG, lastError);
-                giveUpToken(app, "getMediaProjection 返回 null");
+    private static void takeToken(Context app, int resultCode, Intent data, int generation) {
+        boolean established = false;
+        boolean gaveUp = false;
+        synchronized (ObsProjectionHost.class) {
+            if (generation != consentGen || !consentRequestPending)
                 return;
-            }
-            /* 这份回调只认自己那一份令牌。换发新令牌时系统会先收回旧的（20:54:52.132 实测：
-             * 第二次 getMediaProjection 成功之后 2 ms，旧令牌的 onStop 到了），而那一刻格子已经
-             * 指向新的 —— 不判身份就会把刚拿到的令牌一起擦掉：实测的后果是
-             * dumpsys media_projection 仍登记着我们的 TYPE_SCREEN_CAPTURE、hasProjection() 却报无、
-             * 前台类型顺带落回 specialUse（0x40000020 → 0x40000000），正好是 Android 14+ 禁止的那个态。 */
-            final MediaProjection mine = p;
-            p.registerCallback(new MediaProjection.Callback() {
-                @Override
-                public void onCapturedContentResize(int width, int height) {
-                    synchronized (ObsProjectionHost.class) {
-                        if (projection != mine || session == null) return;
-                        if (session.contentResized(width, height))
-                            Log.i(TAG, "采集内容尺寸=" + width + "x" + height +
-                                "；采集源将按内容比例重接现有投影显示");
-                    }
-                    // Native polls captureSize(). It replaces its Surface and reuses the
-                    // same VirtualDisplay, applying the user's 1080p/native size limit.
-                }
-
-                @Override
-                public void onStop() {
-                    final boolean current;
-                    final String line;
-                    synchronized (ObsProjectionHost.class) {
-                        current = (projection == mine);
-                        if (current) {
-                            restoreTouchCursor(null);
-                            releaseDisplay();
-                            projection = null;
-                            wantProjection = false;
-                            lastAction = "系统已停止 MediaProjection 会话（onStop）";
-                            line = lastAction;
-                        } else {
-                            line = "这份 onStop 不是现在手里那一份令牌 ⇒ 忽略，不动现在的态"
-                                   + "（两种来源：换发时被系统顶掉的旧令牌，或我们主动交还、格子已清空的那一份）";
+            try {
+                MediaProjection p = sMpm.getMediaProjection(resultCode, data);
+                if (p == null) {
+                    lastError = "getMediaProjection 返回 null";
+                    Log.e(TAG, lastError);
+                    giveUpTokenLocked("getMediaProjection 返回 null");
+                    gaveUp = true;
+                } else {
+                    /* 这份回调只认自己那一份令牌。换发新令牌时系统会先收回旧的（20:54:52.132 实测：
+                     * 第二次 getMediaProjection 成功之后 2 ms，旧令牌的 onStop 到了），而那一刻格子已经
+                     * 指向新的 —— 不判身份就会把刚拿到的令牌一起擦掉：实测的后果是
+                     * dumpsys media_projection 仍登记着我们的 TYPE_SCREEN_CAPTURE、hasProjection() 却报无、
+                     * 前台类型顺带落回 specialUse（0x40000020 → 0x40000000），正好是 Android 14+ 禁止的那个态。 */
+                    final MediaProjection mine = p;
+                    p.registerCallback(new MediaProjection.Callback() {
+                        @Override
+                        public void onCapturedContentResize(int width, int height) {
+                            synchronized (ObsProjectionHost.class) {
+                                if (projection != mine || session == null) return;
+                                if (session.contentResized(width, height))
+                                    Log.i(TAG, "采集内容尺寸=" + width + "x" + height +
+                                        "；采集源将按内容比例重接现有投影显示");
+                            }
+                            // Native polls captureSize(). It replaces its Surface and reuses the
+                            // same VirtualDisplay, applying the user's 1080p/native size limit.
                         }
-                    }
-                    if (current) {
-                        Log.w(TAG, line);
-                        ObsForegroundService.projectionEnded();
-                        notifyProjectionChanged();
-                    } else {
-                        Log.i(TAG, line);
-                    }
+
+                        @Override
+                        public void onStop() {
+                            final boolean current;
+                            final String line;
+                            synchronized (ObsProjectionHost.class) {
+                                current = (projection == mine);
+                                if (current) {
+                                    restoreTouchCursor(null);
+                                    releaseDisplay();
+                                    projection = null;
+                                    wantProjection = false;
+                                    lastAction = "系统已停止 MediaProjection 会话（onStop）";
+                                    line = lastAction;
+                                } else {
+                                    line = "这份 onStop 不是现在手里那一份令牌 ⇒ 忽略，不动现在的态"
+                                           + "（两种来源：换发时被系统顶掉的旧令牌，或我们主动交还、格子已清空的那一份）";
+                                }
+                            }
+                            if (current) {
+                                Log.w(TAG, line);
+                                ObsForegroundService.projectionEnded();
+                                notifyProjectionChanged();
+                            } else {
+                                Log.i(TAG, line);
+                            }
+                        }
+                    }, null);
+                    final boolean recreateOnResize = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
+                    session = new ObsProjectionSession<>((surface, width, height, density) -> {
+                        final VirtualDisplay vd = mine.createVirtualDisplay("obs-screen", width, height, density,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null);
+                        if (vd == null) return null;
+                        return new ObsProjectionSession.Display<Surface>() {
+                            public void resize(int w, int h, int dpi) { vd.resize(w, h, dpi); }
+                            public void surface(Surface target) { vd.setSurface(target); }
+                            public void release() { vd.release(); }
+                        };
+                    }, recreateOnResize);
+                    projection = p;
+                    consentRequestPending = false;
+                    lastAction = "已获取 MediaProjection 授权（API " + Build.VERSION.SDK_INT + "）";
+                    Log.i(TAG, lastAction + " " + describe());
+                    established = true;
                 }
-            }, null);
-            final boolean recreateOnResize = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
-            session = new ObsProjectionSession<>((surface, width, height, density) -> {
-                final VirtualDisplay vd = mine.createVirtualDisplay("obs-screen", width, height, density,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null);
-                if (vd == null) return null;
-                return new ObsProjectionSession.Display<Surface>() {
-                    public void resize(int w, int h, int dpi) { vd.resize(w, h, dpi); }
-                    public void surface(Surface target) { vd.setSurface(target); }
-                    public void release() { vd.release(); }
-                };
-            }, recreateOnResize);
-            projection = p;
-            consentRequestPending = false;
-            lastAction = "已获取 MediaProjection 授权（API " + Build.VERSION.SDK_INT + "）";
-            Log.i(TAG, lastAction + " " + describe());
+            } catch (Throwable t) {
+                lastError = "取令牌/registerCallback 抛异常: " + t;
+                Log.e(TAG, lastError, t);
+                giveUpTokenLocked("取令牌抛异常");
+                gaveUp = true;
+            }
+        }
+        if (established) {
             /* 令牌到手，"为投影空手起服务"这面旗子的使命到此为止。不落回 false 的话，
              * 之后任何一次投影失败收尾都会把整个保活服务停掉 —— 那时若正在推流/录制，
              * 等于被投影那条腿顺手拆了保活（见 ObsForegroundService.projectionEstablished）。 */
             ObsForegroundService.projectionEstablished();
-        } catch (Throwable t) {
-            lastError = "取令牌/registerCallback 抛异常: " + t;
-            Log.e(TAG, lastError, t);
-            giveUpToken(app, "取令牌抛异常");
+        } else if (gaveUp) {
+            ObsForegroundService.releaseProjectionForeground(app, generation);
+            notifyProjectionChanged();
         }
     }
 
-    /** 同意已经给了、令牌却没拿到：把意图位落回去，并把**我们替它起起来的那个服务**收掉。 */
-    private static synchronized void giveUpToken(Context app, String why) {
+    /** 同意已经给了、令牌却没拿到：先在锁内落回状态，释放锁后再通知前台服务。 */
+    private static void giveUpTokenLocked(String why) {
         projection = null;
         wantProjection = false;
         consentRequestPending = false;
         Log.w(TAG, "屏幕投影已中止（" + why + "），已更新前台服务状态");
-        ObsForegroundService.releaseProjectionForeground(app);
-        notifyProjectionChanged();
     }
 
-    private static void consentRequestFailed() {
+    private static boolean consentRequestFailedLocked() {
         final boolean changed = wantProjection;
         wantProjection = false;
         consentRequestPending = false;
+        return changed;
+    }
+
+    static void abortConsent(int generation) {
+        final boolean changed;
+        synchronized (ObsProjectionHost.class) {
+            if (generation != consentGen)
+                return;
+            changed = consentRequestFailedLocked();
+        }
         if (changed) notifyProjectionChanged();
     }
 
-    static synchronized void abortConsent(int generation) {
-        if (generation == consentGen)
-            consentRequestFailed();
-    }
-
-    static synchronized void projectionForegroundFailed() {
-        if (consentRequestPending)
-            consentRequestFailed();
+    static void projectionForegroundFailed(int generation) {
+        final boolean changed;
+        synchronized (ObsProjectionHost.class) {
+            if ((generation != 0 && generation != consentGen) || !consentRequestPending)
+                return;
+            changed = consentRequestFailedLocked();
+        }
+        if (changed) notifyProjectionChanged();
     }
 }
