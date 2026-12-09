@@ -22,6 +22,10 @@
 #include <QDir>
 #ifdef __ANDROID__
 #include <QStandardPaths>
+#include <qt-wrappers.hpp>
+#include <util/platform.h>
+#include <widgets/OBSAndroidPath.hpp>
+#include <widgets/OBSBasic.hpp>
 #endif
 #include <QStyle>
 
@@ -49,7 +53,12 @@ QVariant RemuxQueueModel::data(const QModelIndex &index, int role) const
 			result = queue[index.row()].sourcePath;
 			break;
 		case RemuxEntryColumn::OutputPath:
-			result = queue[index.row()].targetPath;
+#ifdef __ANDROID__
+			if (!queue[index.row()].documentName.isEmpty())
+				result = queue[index.row()].documentName;
+			else
+#endif
+				result = queue[index.row()].targetPath;
 			break;
 		}
 	} else if (role == Qt::DecorationRole && index.column() == RemuxEntryColumn::State) {
@@ -173,6 +182,9 @@ bool RemuxQueueModel::setData(const QModelIndex &index, const QVariant &value, i
 				break;
 			case RemuxEntryColumn::OutputPath:
 				queue[index.row()].targetPath = value.toString();
+#ifdef __ANDROID__
+				queue[index.row()].documentName.clear();
+#endif
 				emit dataChanged(index, index);
 				success = true;
 				break;
@@ -219,31 +231,68 @@ void RemuxQueueModel::checkInputPath(int row)
 	if (entry.sourcePath.isEmpty()) {
 		entry.state = RemuxEntryState::Empty;
 	} else {
-		entry.sourcePath = QDir::toNativeSeparators(entry.sourcePath);
-		QFileInfo fileInfo(entry.sourcePath);
-		if (fileInfo.exists()) {
-			entry.state = RemuxEntryState::Ready;
-		} else {
-			entry.state = RemuxEntryState::InvalidPath;
-		}
-
-		QString newExt = ".mp4";
-		QString suffix = fileInfo.suffix();
-
-		if (suffix.contains("mov", Qt::CaseInsensitive) || suffix.contains("mp4", Qt::CaseInsensitive)) {
-			newExt = ".remuxed." + suffix;
-		}
-
-		if (entry.state == RemuxEntryState::Ready) {
 #ifdef __ANDROID__
-			if (entry.sourcePath.startsWith(QStringLiteral("content://"))) {
-				const QString directory = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-				QDir().mkpath(directory);
-				entry.targetPath = QDir(directory).filePath(fileInfo.completeBaseName() + newExt);
-			} else
+		entry.documentName.clear();
+		if (entry.sourcePath.startsWith(QStringLiteral("content://"))) {
+			if (os_file_exists(QT_TO_UTF8(entry.sourcePath))) {
+				entry.state = RemuxEntryState::Ready;
+			} else {
+				entry.state = RemuxEntryState::InvalidPath;
+			}
+
+			QString docDisplayName;
+			obsAndroidStorageDocumentInfo(entry.sourcePath, &docDisplayName, nullptr);
+			QFileInfo nameInfo(docDisplayName.isEmpty() ? entry.sourcePath : docDisplayName);
+			QString suffix = nameInfo.suffix();
+			QString newExt = QStringLiteral(".mp4");
+			if (suffix.contains("mov", Qt::CaseInsensitive) ||
+			    suffix.contains("mp4", Qt::CaseInsensitive)) {
+				newExt = QStringLiteral(".remuxed.") + suffix;
+			}
+			QString baseName = nameInfo.completeBaseName();
+			if (baseName.isEmpty())
+				baseName = QStringLiteral("remux");
+
+			if (entry.state == RemuxEntryState::Ready) {
+				QString outDir;
+				if (OBSBasic *main = OBSBasic::Get())
+					outDir = QString::fromUtf8(main->GetCurrentOutputPath());
+				if (outDir.isEmpty())
+					outDir = obsAndroidStorageDefaultVideoDirectory();
+				if (!outDir.isEmpty() && obsAndroidStorageManaged(outDir)) {
+					entry.targetPath = outDir;
+					entry.documentName = baseName + newExt;
+				} else {
+					if (outDir.isEmpty())
+						outDir = QStandardPaths::writableLocation(
+							QStandardPaths::AppDataLocation);
+					QDir().mkpath(outDir);
+					entry.targetPath = QDir(outDir).filePath(baseName + newExt);
+				}
+			}
+		} else
 #endif
-			entry.targetPath = QDir::toNativeSeparators(fileInfo.path() + QDir::separator() +
-								    fileInfo.completeBaseName() + newExt);
+		{
+			entry.sourcePath = QDir::toNativeSeparators(entry.sourcePath);
+			QFileInfo fileInfo(entry.sourcePath);
+			if (fileInfo.exists()) {
+				entry.state = RemuxEntryState::Ready;
+			} else {
+				entry.state = RemuxEntryState::InvalidPath;
+			}
+
+			QString newExt = ".mp4";
+			QString suffix = fileInfo.suffix();
+
+			if (suffix.contains("mov", Qt::CaseInsensitive) ||
+			    suffix.contains("mp4", Qt::CaseInsensitive)) {
+				newExt = ".remuxed." + suffix;
+			}
+
+			if (entry.state == RemuxEntryState::Ready) {
+				entry.targetPath = QDir::toNativeSeparators(fileInfo.path() + QDir::separator() +
+									    fileInfo.completeBaseName() + newExt);
+			}
 		}
 	}
 
@@ -354,7 +403,7 @@ void RemuxQueueModel::endProcessing()
 	emit dataChanged(index(0, RemuxEntryColumn::State), index(queue.length(), RemuxEntryColumn::State));
 }
 
-bool RemuxQueueModel::beginNextEntry(QString &inputPath, QString &outputPath)
+bool RemuxQueueModel::beginNextEntry(QString &inputPath, QString &outputPath, QString *documentName)
 {
 	bool anyStarted = false;
 
@@ -365,6 +414,13 @@ bool RemuxQueueModel::beginNextEntry(QString &inputPath, QString &outputPath)
 
 			inputPath = entry.sourcePath;
 			outputPath = entry.targetPath;
+			if (documentName) {
+#ifdef __ANDROID__
+				*documentName = entry.documentName;
+#else
+				documentName->clear();
+#endif
+			}
 
 			QModelIndex index = this->index(row, RemuxEntryColumn::State);
 			emit dataChanged(index, index);

@@ -18,6 +18,9 @@
 ******************************************************************************/
 
 #include "OBSBasic.hpp"
+#ifdef __ANDROID__
+#include "OBSAndroidPath.hpp"
+#endif
 
 #include <components/UIValidation.hpp>
 
@@ -98,6 +101,21 @@ void OBSBasic::StartReplayBuffer()
 		DiskSpaceMessage();
 		return;
 	}
+
+#ifdef __ANDROID__
+	if (obsAndroidStorageManaged(QString::fromUtf8(GetCurrentOutputPath()))) {
+		const bool advanced = strcmp(config_get_string(Config(), "Output", "Mode"), "Advanced") == 0;
+		const char *section = advanced ? "AdvOut" : "SimpleOutput";
+		const char *format = config_get_string(Config(), section, "RecFormat2");
+		if (!obsAndroidRecFormatSupported(format)) {
+			OBSMessageBox::warning(
+				this, QTStr("Output.StartReplayFailed"),
+				QStringLiteral("当前录像格式不支持写入 Android 共享目录。"
+					       "请选择常规单文件录像格式（如混合 MP4/MOV、MKV、MP4、MOV、FLV 或 TS）。"));
+			return;
+		}
+	}
+#endif
 	OnEvent(OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING);
 
 	SaveProject();

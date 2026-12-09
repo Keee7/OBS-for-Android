@@ -92,12 +92,23 @@ AdvancedOutput::AdvancedOutput(OBSBasic *main_) : BasicOutputHandler(main_)
 	translate_macvth264_encoder(streamEncoder);
 	translate_macvth264_encoder(recordEncoder);
 #endif
+	OBSData streamEncSettings = GetDataFromJsonFile("streamEncoder.json");
+	OBSData recordEncSettings = GetDataFromJsonFile("recordEncoder.json");
 #ifdef __ANDROID__
-	streamEncoder = OBSAndroidEncoderForVideo(streamEncoder, false, &androidStreamingSoftwareFallback,
+	auto isAndroidCbr = [](const char *encId, obs_data_t *encSettings) {
+		if (!encId || strncmp(encId, "android_mediacodec_", 19) != 0)
+			return false;
+		if (!encSettings || !obs_data_has_user_value(encSettings, "rate_mode"))
+			return true; // Android MediaCodec defaults to CBR (2)
+		return obs_data_get_int(encSettings, "rate_mode") == 2;
+	};
+	const bool streamCbr = isAndroidCbr(streamEncoder, streamEncSettings);
+	const bool recCbr = isAndroidCbr(recordEncoder, recordEncSettings);
+	streamEncoder = OBSAndroidEncoderForVideo(streamEncoder, streamCbr, &androidStreamingSoftwareFallback,
 						  &androidStreamingFallbackReason);
 	bool recFallback = false;
 	auto recReason = OBSAndroidSoftwareFallbackReason::None;
-	recordEncoder = OBSAndroidEncoderForVideo(recordEncoder, false, &recFallback, &recReason);
+	recordEncoder = OBSAndroidEncoderForVideo(recordEncoder, recCbr, &recFallback, &recReason);
 #endif
 
 	ffmpegOutput = astrcmpi(recType, "FFmpeg") == 0;
@@ -112,8 +123,6 @@ AdvancedOutput::AdvancedOutput(OBSBasic *main_) : BasicOutputHandler(main_)
 #endif
 	useStreamAudioEncoder = astrcmpi(recAudioEncoder, "none") == 0;
 
-	OBSData streamEncSettings = GetDataFromJsonFile("streamEncoder.json");
-	OBSData recordEncSettings = GetDataFromJsonFile("recordEncoder.json");
 #ifdef __ANDROID__
 	if (androidStreamingSoftwareFallback)
 		adaptMediaCodecSettingsForSoftwareFallback(streamEncSettings, streamEncoder);
@@ -185,13 +194,22 @@ AdvancedOutput::AdvancedOutput(OBSBasic *main_) : BasicOutputHandler(main_)
 					      video_output_get_height(obs_get_video()));
 	}
 
-	const char *rate_control =
-		obs_data_get_string(useStreamEncoder ? streamEncSettings : recordEncSettings, "rate_control");
+	obs_data_t *activeRecSettings = useStreamEncoder ? streamEncSettings : recordEncSettings;
+	const char *rate_control = obs_data_get_string(activeRecSettings, "rate_control");
 	if (!rate_control) {
 		rate_control = "";
 	}
 	usesBitrate = astrcmpi(rate_control, "CBR") == 0 || astrcmpi(rate_control, "VBR") == 0 ||
 		      astrcmpi(rate_control, "ABR") == 0;
+#ifdef __ANDROID__
+	const char *activeRecEncId = useStreamEncoder ? streamEncoder : recordEncoder;
+	if (!usesBitrate && activeRecEncId && strncmp(activeRecEncId, "android_mediacodec_", 19) == 0) {
+		const long long rateMode = obs_data_has_user_value(activeRecSettings, "rate_mode")
+						   ? obs_data_get_int(activeRecSettings, "rate_mode")
+						   : 2; // Default CBR
+		usesBitrate = (rateMode != 0);
+	}
+#endif
 
 	for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
 		char name[19];
@@ -886,9 +904,11 @@ bool AdvancedOutput::StartRecording()
 				SetupAutoRemux(actualRecFormat);
 			string ext = ffmpegRecording ? (actualRecFormat && *actualRecFormat ? actualRecFormat : "mkv")
 						     : GetFormatExt(actualRecFormat);
+			string sanitizedFormat = GetFormatString(filenameFormat, nullptr, nullptr);
 			obs_data_set_string(settings, ffmpegRecording ? "url" : "path", "");
 			obs_data_set_string(settings, "directory", path);
-			obs_data_set_string(settings, "format", filenameFormat);
+			obs_data_set_string(settings, "format",
+					    sanitizedFormat.empty() ? filenameFormat : sanitizedFormat.c_str());
 			obs_data_set_string(settings, "extension", ext.c_str());
 			obs_data_set_bool(settings, "allow_spaces", !noSpace);
 			obs_data_set_bool(settings, "allow_overwrite", overwriteIfExists);

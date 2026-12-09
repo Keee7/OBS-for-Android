@@ -99,27 +99,45 @@ void OBSBasic::AutoRemux(QString input, bool no_show)
 
 #ifdef __ANDROID__
 	if (input.startsWith(QStringLiteral("content://"))) {
-		if (strcmp(format, "mp4") != 0 && strcmp(format, "mkv") != 0)
+		if (strcmp(format, "hls") == 0 || strcmp(format, "hybrid_mp4") == 0 ||
+		    strcmp(format, "hybrid_mov") == 0)
 			return;
 		const QString directory = QString::fromUtf8(GetCurrentOutputPath());
 		if (!obsAndroidStorageManaged(directory))
 			return;
-		const QString targetExt =
-			vCodecName && strcmp(vCodecName, "prores") == 0 ? QStringLiteral("mov") : QStringLiteral("mp4");
 		QString docDisplayName;
 		QString docMimeType;
 		obsAndroidStorageDocumentInfo(input, &docDisplayName, &docMimeType);
 		const QFileInfo inputInfo(docDisplayName.isEmpty() ? input : docDisplayName);
 		const QString actualSuffix = inputInfo.suffix();
+		if (actualSuffix.compare(QStringLiteral("avi"), Qt::CaseInsensitive) == 0)
+			return;
+		const bool isFragmented = strncmp(format, "fragmented", 10) == 0;
+		QString targetExt;
+		if (isFragmented) {
+			const QString baseExt = actualSuffix.isEmpty()
+							? (strcmp(format, "fragmented_mov") == 0
+								   ? QStringLiteral("mov")
+								   : QStringLiteral("mp4"))
+							: actualSuffix;
+			targetExt = QStringLiteral("remuxed.") + baseExt;
+		} else if (vCodecName && strcmp(vCodecName, "prores") == 0) {
+			targetExt = QStringLiteral("mov");
+		} else {
+			targetExt = QStringLiteral("mp4");
+		}
 		bool alreadyTargetContainer = false;
-		if (!actualSuffix.isEmpty()) {
-			alreadyTargetContainer = (actualSuffix.compare(targetExt, Qt::CaseInsensitive) == 0);
-		} else if (!docMimeType.isEmpty()) {
-			alreadyTargetContainer =
-				(targetExt == QStringLiteral("mp4") &&
-				 docMimeType.compare(QStringLiteral("video/mp4"), Qt::CaseInsensitive) == 0) ||
-				(targetExt == QStringLiteral("mov") &&
-				 docMimeType.compare(QStringLiteral("video/quicktime"), Qt::CaseInsensitive) == 0);
+		if (!isFragmented) {
+			if (!actualSuffix.isEmpty()) {
+				alreadyTargetContainer = (actualSuffix.compare(targetExt, Qt::CaseInsensitive) == 0);
+			} else if (!docMimeType.isEmpty()) {
+				alreadyTargetContainer =
+					(targetExt == QStringLiteral("mp4") &&
+					 docMimeType.compare(QStringLiteral("video/mp4"), Qt::CaseInsensitive) == 0) ||
+					(targetExt == QStringLiteral("mov") &&
+					 docMimeType.compare(QStringLiteral("video/quicktime"), Qt::CaseInsensitive) ==
+						 0);
+			}
 		}
 		if (alreadyTargetContainer)
 			return;

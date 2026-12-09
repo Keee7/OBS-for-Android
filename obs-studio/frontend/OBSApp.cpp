@@ -1462,6 +1462,8 @@ string OBSApp::GetVersionString(bool platform) const
 		ver << "openbsd)";
 #elif __FreeBSD__
 		ver << "freebsd)";
+#elif defined(__ANDROID__)
+		ver << "android)";
 #else /* assume linux for the time being */
 		ver << "linux)";
 #endif

@@ -508,17 +508,6 @@ void OBSBasicSettings::LoadServices(bool showAll)
 		}
 	}
 
-#ifdef __ANDROID__
-	/* 阶段 4 P-2 判据（LoadServices 这一侧）：这条走 logcat，插件里那些 blog() 走 OBS 自己的日志
-	   文件（…/.config/obs-studio/logs/），两边对起来才分得清"下拉为什么空"。02:41 实测：
-	   rtmp_common=0 不是没读到 JSON —— 插件那侧报 JSON 条目=83、协议闸门放行=0，因为注册
-	   RTMP/RTMPS 的是 obs-outputs，它要到 P-5 才进白名单。⇒ 本阶段空列表是预期中间态。 */
-	obsAndroidDisplayLog("P-2 服务列表：showAll=%d rtmp_common=%zu 下拉=%d 当前='%s' 首=%s 末=%s", (int)showAll,
-			     services_count, ui->service->count(), ui->service->currentText().toUtf8().constData(),
-			     services_count ? obs_property_list_item_string(services, 0) : "",
-			     services_count ? obs_property_list_item_string(services, services_count - 1) : "");
-#endif
-
 	ui->service->blockSignals(false);
 }
 
@@ -1550,6 +1539,12 @@ static QString get_adv_fallback(const QString &enc)
 	if (enc == "obs_qsv11_av1") {
 		return "obs_qsv11";
 	}
+#ifdef __ANDROID__
+	if (enc == "android_mediacodec_hevc" || enc == "android_mediacodec_hevc_main10" ||
+	    enc == "android_mediacodec_av1" || enc == "android_mediacodec_vp9") {
+		return EncoderAvailable("android_mediacodec_h264") ? "android_mediacodec_h264" : "obs_x264";
+	}
+#endif
 	return "obs_x264";
 }
 
@@ -1585,6 +1580,13 @@ static QString get_simple_fallback(const QString &enc)
 	if (enc == SIMPLE_ENCODER_QSV_AV1) {
 		return SIMPLE_ENCODER_QSV;
 	}
+#ifdef __ANDROID__
+	if (enc == SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC || enc == SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10 ||
+	    enc == SIMPLE_ENCODER_ANDROID_MEDIACODEC_AV1 || enc == SIMPLE_ENCODER_ANDROID_MEDIACODEC_VP9) {
+		return EncoderAvailable("android_mediacodec_h264") ? SIMPLE_ENCODER_ANDROID_MEDIACODEC
+								   : SIMPLE_ENCODER_X264;
+	}
+#endif
 	return SIMPLE_ENCODER_X264;
 }
 

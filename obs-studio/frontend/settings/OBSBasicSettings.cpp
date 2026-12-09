@@ -5724,6 +5724,15 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 
 	bool varRateControl = (astrcmpi(rateControl, "CBR") == 0 || astrcmpi(rateControl, "VBR") == 0 ||
 			       astrcmpi(rateControl, "ABR") == 0);
+#ifdef __ANDROID__
+	QString activeEncId = useStream ? GetComboData(ui->advOutEncoder) : GetComboData(ui->advOutRecEncoder);
+	if (!varRateControl && activeEncId.startsWith(QStringLiteral("android_mediacodec_"))) {
+		const long long rateMode = obs_data_has_user_value(settings, "rate_mode")
+						   ? obs_data_get_int(settings, "rate_mode")
+						   : 2; // Default CBR
+		varRateControl = (rateMode != 0);
+	}
+#endif
 	if (vbitrate == 0) {
 		varRateControl = false;
 	}

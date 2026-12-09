@@ -243,9 +243,9 @@ void OBSRemux::AutoRemux(QString inFile, QString outFile, const QString &documen
 
 void OBSRemux::remuxNextEntry()
 {
-	QString inputPath, outputPath;
-	if (queueModel->beginNextEntry(inputPath, outputPath)) {
-		emit remux(inputPath, outputPath);
+	QString inputPath, outputPath, documentName;
+	if (queueModel->beginNextEntry(inputPath, outputPath, &documentName)) {
+		emit remux(inputPath, outputPath, documentName);
 	} else {
 		queueModel->autoRemux = autoRemux;
 		queueModel->endProcessing();

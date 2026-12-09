@@ -25,7 +25,10 @@
 #include <utility/OBSTranslator.hpp>
 #include <utility/platform.hpp>
 #ifdef __ANDROID__
+#include <QJniObject>
+#include <unistd.h>
 #include <utility/AndroidRuntimeBootstrap.hpp>
+static QJniObject s_androidRestartContext;
 #endif
 
 #include <qt-wrappers.hpp>
@@ -526,7 +529,7 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 	}
 #endif
 
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 	/* NOTE: Users blindly set this, but this theme is incompatible with Qt6 and
 	 * crashes loading saved geometry. Just turn off this theme and let users complain OBS
 	 * looks ugly instead of crashing. */
@@ -611,7 +614,7 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 		/* --------------------------------------- */
 	run:
 
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__FreeBSD__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__ANDROID__)
 		// Mounted by termina during chromeOS linux container startup
 		// https://chromium.googlesource.com/chromiumos/overlays/board-overlays/+/master/project-termina/chromeos-base/termina-lxd-scripts/files/lxd_setup.sh
 		os_dir_t *crosDir = os_opendir("/opt/google/cros-containers");
@@ -708,6 +711,9 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 	}
 
 	if (restart || restart_safe) {
+#ifdef __ANDROID__
+		s_androidRestartContext = QNativeInterface::QAndroidApplication::context();
+#endif
 		arguments = qApp->arguments();
 
 		if (restart_safe) {
@@ -1134,8 +1140,40 @@ int main(int argc, char *argv[])
 	base_set_log_handler(nullptr, nullptr);
 
 	if (restart || restart_safe) {
+#ifdef __ANDROID__
+		if (s_androidRestartContext.isValid()) {
+			const QJniObject pm = s_androidRestartContext.callObjectMethod(
+				"getPackageManager", "()Landroid/content/pm/PackageManager;");
+			const QJniObject pkg =
+				s_androidRestartContext.callObjectMethod("getPackageName", "()Ljava/lang/String;");
+			if (pm.isValid() && pkg.isValid()) {
+				const QJniObject launch = pm.callObjectMethod(
+					"getLaunchIntentForPackage",
+					"(Ljava/lang/String;)Landroid/content/Intent;", pkg.object<jstring>());
+				if (launch.isValid()) {
+					const QJniObject cn = launch.callObjectMethod(
+						"getComponent", "()Landroid/content/ComponentName;");
+					if (cn.isValid()) {
+						const QJniObject restartIntent = QJniObject::callStaticObjectMethod(
+							"android/content/Intent", "makeRestartActivityTask",
+							"(Landroid/content/ComponentName;)Landroid/content/Intent;",
+							cn.object<jobject>());
+						if (restartIntent.isValid()) {
+							s_androidRestartContext.callMethod<void>(
+								"startActivity", "(Landroid/content/Intent;)V",
+								restartIntent.object<jobject>());
+							s_androidRestartContext = QJniObject();
+							_exit(0);
+						}
+					}
+				}
+			}
+			s_androidRestartContext = QJniObject();
+		}
+#else
 		auto executable = arguments.takeFirst();
 		QProcess::startDetached(executable, arguments);
+#endif
 	}
 
 	return ret;

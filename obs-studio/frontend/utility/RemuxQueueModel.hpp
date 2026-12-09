@@ -53,7 +53,7 @@ public:
 	bool checkForErrors() const;
 	void beginProcessing();
 	void endProcessing();
-	bool beginNextEntry(QString &inputPath, QString &outputPath);
+	bool beginNextEntry(QString &inputPath, QString &outputPath, QString *documentName = nullptr);
 	void finishEntry(bool success);
 	bool canClearFinished() const;
 	void clearFinished();
@@ -67,6 +67,9 @@ private:
 
 		QString sourcePath;
 		QString targetPath;
+#ifdef __ANDROID__
+		QString documentName;
+#endif
 	};
 
 	QList<RemuxQueueEntry> queue;

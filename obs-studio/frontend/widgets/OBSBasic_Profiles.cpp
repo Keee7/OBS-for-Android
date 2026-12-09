@@ -815,6 +815,15 @@ void OBSBasic::CheckForSimpleModeX264Fallback()
 #endif
 	bool amd_av1_supported = false;
 	bool apple_supported = false;
+#ifdef __ANDROID__
+	bool mc_h264_supported = false;
+	bool mc_hevc_supported = false;
+	bool mc_hevc_main10_supported = false;
+	bool mc_av1_supported = false;
+	bool mc_vp9_supported = false;
+	bool sw_hevc_supported = false;
+	bool sw_av1_supported = false;
+#endif
 	bool changed = false;
 	size_t idx = 0;
 	const char *id;
@@ -844,6 +853,23 @@ void OBSBasic::CheckForSimpleModeX264Fallback()
 #ifdef ENABLE_HEVC
 		else if (strcmp(id, "com.apple.videotoolbox.videoencoder.ave.hevc") == 0) {
 			apple_hevc_supported = true;
+		}
+#endif
+#ifdef __ANDROID__
+		else if (strcmp(id, "android_mediacodec_h264") == 0) {
+			mc_h264_supported = true;
+		} else if (strcmp(id, "android_mediacodec_hevc") == 0) {
+			mc_hevc_supported = true;
+		} else if (strcmp(id, "android_mediacodec_hevc_main10") == 0) {
+			mc_hevc_main10_supported = true;
+		} else if (strcmp(id, "android_mediacodec_av1") == 0) {
+			mc_av1_supported = true;
+		} else if (strcmp(id, "android_mediacodec_vp9") == 0) {
+			mc_vp9_supported = true;
+		} else if (strcmp(id, "ffmpeg_x265") == 0) {
+			sw_hevc_supported = true;
+		} else if (strcmp(id, "ffmpeg_aom_av1") == 0 || strcmp(id, "ffmpeg_svt_av1") == 0) {
+			sw_av1_supported = true;
 		}
 #endif
 	}
@@ -913,6 +939,50 @@ void OBSBasic::CheckForSimpleModeX264Fallback()
 				return false;
 			}
 #endif
+#ifdef __ANDROID__
+		} else if (strcmp(name, SIMPLE_ENCODER_ANDROID_MEDIACODEC) == 0) {
+			if (!mc_h264_supported) {
+				changed = true;
+				name = SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC) == 0) {
+			if (!mc_hevc_supported) {
+				changed = true;
+				name = mc_h264_supported ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10) == 0) {
+			if (!mc_hevc_main10_supported) {
+				changed = true;
+				name = mc_h264_supported ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_ANDROID_MEDIACODEC_AV1) == 0) {
+			if (!mc_av1_supported) {
+				changed = true;
+				name = mc_h264_supported ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_ANDROID_MEDIACODEC_VP9) == 0) {
+			if (!mc_vp9_supported) {
+				changed = true;
+				name = mc_h264_supported ? SIMPLE_ENCODER_ANDROID_MEDIACODEC : SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_SOFTWARE_HEVC) == 0) {
+			if (!sw_hevc_supported) {
+				changed = true;
+				name = SIMPLE_ENCODER_X264;
+				return false;
+			}
+		} else if (strcmp(name, SIMPLE_ENCODER_SOFTWARE_AV1) == 0) {
+			if (!sw_av1_supported) {
+				changed = true;
+				name = SIMPLE_ENCODER_X264;
+				return false;
+			}
+#endif
 		}
 
 		return true;
@@ -940,7 +1010,7 @@ struct ErrorDetails {
 };
 using CheckResult = std::optional<ErrorDetails>;
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ANDROID__)
 CheckResult CheckNVENCInternal(const std::unordered_set<std::string_view> &missing_encoders)
 {
 	const std::vector<std::pair<std::string_view, std::string_view>> nvencFailureReasons = {
@@ -1107,7 +1177,7 @@ void OBSBasic::CheckForMissingEncoders()
 
 		if (encoder.find("x264") != std::string_view::npos) {
 			res = CheckX264();
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ANDROID__)
 		} else if (encoder.find("nvenc") != std::string_view::npos) {
 			res = CheckNVENC(missing_encoders);
 #endif
