@@ -57,6 +57,10 @@ on:
         description: '构建成功后创建 GitHub Release 并上传 APK'
         type: boolean
         default: false
+      release_tag:
+        description: '手动创建 Release 时的 tag 名（留空则自动按 AndroidManifest.xml 使用 v<versionName>）'
+        type: string
+        default: ''
 
 # 同一 ref 的重复触发取消旧任务。tag 不取消：避免发出半截 Release。
 concurrency:
@@ -223,13 +227,25 @@ jobs:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
         run: |
           set -euo pipefail
           if [ -z "${KEYSTORE_B64:-}" ]; then
+            if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
+              echo "FATAL: 发版构建（tag / create_release）必须配置 ANDROID_KEYSTORE_BASE64 等签名 Secrets" >&2
+              exit 1
+            fi
             echo "未配置 ANDROID_KEYSTORE_BASE64 —— 本次将只产出未签名 APK"
             echo "available=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          for var in STORE_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!var:-}" ]; then
+              echo "FATAL: 已配置 ANDROID_KEYSTORE_BASE64，但缺少对应的签名 Secret（$var）" >&2
+              exit 1
+            fi
+          done
           # tr -d 去掉换行：粘贴 Secrets 时很容易带回车，解码出来就是坏文件。
           printf '%s' "$KEYSTORE_B64" | tr -d '\n\r' | base64 -d > "$RUNNER_TEMP/release.jks"
           chmod 600 "$RUNNER_TEMP/release.jks"
@@ -257,6 +273,9 @@ jobs:
 
       - name: Locate APK and checksum
         id: apk
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
         run: |
           set -euo pipefail
           # 脚本把最终产物路径写在这个文件里（签名过就是签名包，否则是未签名包）。
@@ -271,11 +290,25 @@ jobs:
           if [ "$(basename "$APK_FILE")" = "OBS-Android-arm64-v8a-release.apk" ]; then
             SIGNED="yes"
           fi
+          RELEASE_TAG=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+          elif [ "${CREATE_RELEASE:-false}" = "true" ]; then
+            if [ -n "${INPUT_RELEASE_TAG:-}" ]; then
+              RELEASE_TAG="$INPUT_RELEASE_TAG"
+            else
+              VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
+              if [ -n "$VER_NAME" ]; then
+                RELEASE_TAG="v$VER_NAME"
+              fi
+            fi
+          fi
           {
             echo "path=$APK_FILE"
             echo "name=$(basename "$APK_FILE")"
             echo "sha256=$SHA"
             echo "signed=$SIGNED"
+            echo "release_tag=$RELEASE_TAG"
           } >> "$GITHUB_OUTPUT"
           echo "APK       : $APK_FILE"
           echo "SHA-256   : $SHA"
@@ -296,9 +329,7 @@ jobs:
       - name: Upload APK artifact
         if: |
           github.event_name != 'schedule' &&
-          !(steps.apk.outputs.signed == 'yes' &&
-            (startsWith(github.ref, 'refs/tags/v') ||
-             (github.event_name == 'workflow_dispatch' && inputs.create_release)))
+          !(steps.apk.outputs.signed == 'yes' && steps.apk.outputs.release_tag != '')
         uses: actions/upload-artifact@v4
         with:
           name: obs-android-apk-${{ github.sha }}
@@ -309,13 +340,13 @@ jobs:
 
       - name: Create GitHub Release
         # 只在打 v* tag 时发布（手动触发要先勾 create_release）；
-        # 且必须真的签过名 —— 发一个装不上的包比不发更糟。
+        # 且必须真的签过名并有有效 tag_name —— 发一个装不上的包比不发更糟。
         if: |
           steps.apk.outputs.signed == 'yes' &&
-          (startsWith(github.ref, 'refs/tags/v') ||
-           (github.event_name == 'workflow_dispatch' && inputs.create_release))
+          steps.apk.outputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.apk.outputs.release_tag }}
           files: ${{ steps.apk.outputs.path }}
           generate_release_notes: true
           body: |

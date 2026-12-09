@@ -234,6 +234,8 @@ def package_apk(args: argparse.Namespace) -> Path:
             sys.executable,
             str(scripts_dir / "verify-android-apk.py"),
             str(unsigned_apk),
+            "--native-dir",
+            str(build_dir),
             "--aapt",
             str(args.sdk.resolve() / "build-tools" / args.build_tools / f"aapt{_exe_suffix()}"),
             "--readelf",

@@ -215,8 +215,10 @@ def main():
     build_tools = versions.get('BUILD_TOOLS_VERSION', '36.0.0')
     ndk_version = versions.get('NDK_VERSION', 'r30')
     sdk = default_sdk_dir(args.tools_root, build_tools) / 'build-tools' / build_tools
-    aapt = args.aapt or sdk / 'aapt.exe'
-    readelf = args.readelf or default_ndk_dir(args.tools_root, ndk_version, build_tools) / 'toolchains' / 'llvm' / 'prebuilt' / 'windows-x86_64' / 'bin' / 'llvm-readelf.exe'
+    exe = '.exe' if os.name == 'nt' else ''
+    host_tag = 'windows-x86_64' if os.name == 'nt' else 'linux-x86_64'
+    aapt = args.aapt or sdk / f'aapt{exe}'
+    readelf = args.readelf or default_ndk_dir(args.tools_root, ndk_version, build_tools) / 'toolchains' / 'llvm' / 'prebuilt' / host_tag / 'bin' / f'llvm-readelf{exe}'
     errors = []
     try:
         print('APK SHA-256:', hashlib.sha256(args.apk.read_bytes()).hexdigest())

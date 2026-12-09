@@ -202,10 +202,14 @@ $manifestPath = Join-Path $packageSource 'AndroidManifest.xml'
 $manifestText = [IO.File]::ReadAllText($manifestPath)
 $manifestText = ([regex]'(?<=\bpackage=")[^"]+(?=")').Replace($manifestText, $packageId, 1)
 [IO.File]::WriteAllText($manifestPath, $manifestText, [Text.UTF8Encoding]::new($false))
-$servicePath = Join-Path $packageSource 'java/com/obsproject/studio/ObsForegroundService.java'
-$serviceText = [IO.File]::ReadAllText($servicePath)
-$serviceText = ([regex]'import com\.(?:obsproject\.studio|antutu\.ABenchMark)\.R;').Replace($serviceText, "import $packageId.R;", 1)
-[IO.File]::WriteAllText($servicePath, $serviceText, [Text.UTF8Encoding]::new($false))
+$javaSourceDir = Join-Path $packageSource 'java/com/obsproject/studio'
+Get-ChildItem -LiteralPath $javaSourceDir -Filter '*.java' -File | ForEach-Object {
+    $javaText = [IO.File]::ReadAllText($_.FullName)
+    $updatedText = ([regex]'import com\.(?:obsproject\.studio|antutu\.ABenchMark)\.R;').Replace($javaText, "import $packageId.R;")
+    if ($updatedText -ne $javaText) {
+        [IO.File]::WriteAllText($_.FullName, $updatedText, [Text.UTF8Encoding]::new($false))
+    }
+}
 # Ensure AGP/Gradle can locate android.ndkVersion under $sdk/ndk/<revision>
 # when $ndk comes from ANDROID_NDK_ROOT or legacy build-tools/ndk/android-ndk-*.
 $revisionLine = Get-Content -LiteralPath "$ndk/source.properties" | Where-Object { $_ -match '^Pkg\.Revision\s*=' } | Select-Object -First 1
@@ -249,6 +253,25 @@ if ($ccache) {
 
 $wsSource = if ($env:OBS_ANDROID_WEBSOCKET_SOURCE) { $env:OBS_ANDROID_WEBSOCKET_SOURCE } else { Join-Path $tools 'sources/obs-websocket' }
 $wsDepsDir = if ($env:OBS_ANDROID_WEBSOCKET_DEPS_DIR) { $env:OBS_ANDROID_WEBSOCKET_DEPS_DIR } else { Join-Path $tools 'sources/obs-websocket-deps' }
+$ldcSource = $env:OBS_ANDROID_LIBDATACHANNEL_SOURCE
+if (!$ldcSource) {
+    $ldcDir = Get-ChildItem -Path (Join-Path $tools 'sources') -Directory -Filter 'libdatachannel*' -ErrorAction SilentlyContinue |
+        Sort-Object { Get-VersionSortKey $_.Name } -Descending | Select-Object -First 1
+    if ($ldcDir) { $ldcSource = $ldcDir.FullName }
+}
+$hasLdc = [bool]($ldcSource -and (Test-Path -LiteralPath (Join-Path $ldcSource 'CMakeLists.txt') -PathType Leaf))
+$opensslDir = ''
+$prefixOpenSsl = Join-Path $prefix 'lib/cmake/OpenSSL'
+if (Test-Path -LiteralPath $prefixOpenSsl -PathType Container) {
+    $opensslDir = $prefixOpenSsl
+} else {
+    $opensslRoot = Get-ChildItem -Path $tools -Directory -Filter 'android-openssl-*' -ErrorAction SilentlyContinue |
+        Sort-Object { Get-VersionSortKey $_.Name } -Descending | Select-Object -First 1
+    if ($opensslRoot) {
+        $cand = Join-Path $opensslRoot.FullName 'arm64-v8a/lib/cmake/OpenSSL'
+        if (Test-Path -LiteralPath $cand -PathType Container) { $opensslDir = $cand }
+    }
+}
 $cacheFile = Join-Path $build 'CMakeCache.txt'
 $expectedCcache = if ($ccache) { Normalize-CachePath $ccache } else { '' }
 $needConfigure = $Action -in @('configure','all') -or !(Test-Path -LiteralPath $cacheFile)
@@ -266,6 +289,12 @@ if (!$needConfigure) {
         'CMAKE_C_COMPILER_LAUNCHER' = $expectedCcache
         'CMAKE_CXX_COMPILER_LAUNCHER' = $expectedCcache
     }
+    if ($hasLdc) {
+        $expectedCache['OBS_ANDROID_LIBDATACHANNEL_SOURCE'] = Normalize-CachePath $ldcSource
+    }
+    if ($opensslDir) {
+        $expectedCache['OpenSSL_DIR'] = Normalize-CachePath $opensslDir
+    }
     foreach ($entry in $expectedCache.GetEnumerator()) {
         $pattern = "(?m)^$([regex]::Escape($entry.Key)):[^=]*=(.*)$"
         $m = [regex]::Match($cacheText, $pattern)
@@ -280,13 +309,20 @@ if ($needConfigure) {
     $argsConfigure = @('-S', "$repo/obs-studio", '-B', $build, '-G', 'Ninja',
         "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
         '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-29', '-DANDROID_STL=c++_shared',
-        '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DCMAKE_PREFIX_PATH=$prefix;$qt", "-DQT_HOST_PATH=$hostQt",
-        '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DENABLE_PLUGINS=ON', '-DENABLE_FRONTEND=ON',
+        '-DCMAKE_BUILD_TYPE=RelWithDebInfo', '-DHAS_INTERPROCEDURAL_OPTIMIZATION=OFF',
+        "-DCMAKE_PREFIX_PATH=$prefix;$qt", "-DQT_HOST_PATH=$hostQt",
+        '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DENABLE_CORE_MODULES=ON', '-DENABLE_FRONTEND=ON',
         '-DENABLE_SCRIPTING=ON', '-DENABLE_SCRIPTING_LUA=ON', '-DENABLE_SCRIPTING_PYTHON=OFF',
         '-DENABLE_LIBFDK=ON', '-DENABLE_HEVC=ON', "-DANDROID_SDK_ROOT=$sdk", "-DCMAKE_INSTALL_PREFIX=$build/install")
     $argsConfigure += "-DOBS_ANDROID_COMPILE_SDK_VERSION=$CompileSdkVersion"
     $argsConfigure += "-DOBS_ANDROID_PACKAGE_NAME=$packageId", "-DOBS_ANDROID_PACKAGE_SOURCE_DIR=$($packageSource.Replace('\','/'))"
     $argsConfigure += '-DENABLE_WEBSOCKET=ON', "-DOBS_ANDROID_WEBSOCKET_SOURCE=$($wsSource.Replace('\','/'))", "-DOBS_ANDROID_WEBSOCKET_DEPS_DIR=$($wsDepsDir.Replace('\','/'))"
+    if ($hasLdc) {
+        $argsConfigure += '-DENABLE_WEBRTC=ON', "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$($ldcSource.Replace('\','/'))"
+    }
+    if ($opensslDir) {
+        $argsConfigure += "-DOpenSSL_DIR=$($opensslDir.Replace('\','/'))"
+    }
     if ($ccache) {
         $ccachePath = $ccache.Replace('\', '/')
         $argsConfigure += "-DCMAKE_C_COMPILER_LAUNCHER=$ccachePath", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccachePath"
@@ -315,6 +351,7 @@ if ($Action -in @('package','all')) {
         '--gradle', $gradle,
         '--android-platform', "android-$CompileSdkVersion",
         '--build-tools', $BuildToolsVersion,
+        '--clean-intermediates',
         '--unsigned-apk-out', $unsignedApkPathFile
     )
     if ($SkipVerify) { $packageArgs += '--skip-lint' }
@@ -341,10 +378,13 @@ if ($Action -in @('package','all')) {
     if (!$SkipVerify) {
         Invoke-BuildTool "$sdk/build-tools/$BuildToolsVersion/apksigner.bat" @('verify','--verbose',$signed) 'verify-signature.log'
         Invoke-BuildTool "$sdk/build-tools/$BuildToolsVersion/zipalign.exe" @('-c','-P','16','-v','4',$signed) 'verify-alignment.log'
-        Invoke-BuildTool $python @("$PSScriptRoot/verify-android-apk.py", $signed, '--tools-root', $tools,
+        $verifyArgs = @("$PSScriptRoot/verify-android-apk.py", $signed, '--tools-root', $tools,
             '--native-dir', $build, '--expected-package', $packageId,
             '--aapt', "$sdk/build-tools/$BuildToolsVersion/aapt.exe",
-            '--readelf', "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe") 'strict-apk-check.log'
+            '--readelf', "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe",
+            '--require-nondebuggable')
+        if ($hasLdc) { $verifyArgs += '--require-whip' }
+        Invoke-BuildTool $python $verifyArgs 'strict-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/qt-android-ime/verify-runtime-apk.py", $signed) 'qt-runtime-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/android-plugin-bundle.py", 'verify', $signed) 'plugin-bundle-apk.log'
     }

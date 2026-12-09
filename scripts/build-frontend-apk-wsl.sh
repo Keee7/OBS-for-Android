@@ -173,6 +173,23 @@ else
   )
 fi
 
+LIBDATACHANNEL_SOURCE="${OBS_ANDROID_LIBDATACHANNEL_SOURCE:-}"
+if [ -z "$LIBDATACHANNEL_SOURCE" ]; then
+  for d in "$ROOT/../build-tools/sources"/libdatachannel*; do
+    [ -f "$d/CMakeLists.txt" ] && LIBDATACHANNEL_SOURCE="$d"
+  done
+fi
+WEBRTC_CMAKE_ARGS=()
+if [ -n "$LIBDATACHANNEL_SOURCE" ] && [ -f "$LIBDATACHANNEL_SOURCE/CMakeLists.txt" ]; then
+  WEBRTC_CMAKE_ARGS=(
+    -DENABLE_WEBRTC=ON
+    "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$LIBDATACHANNEL_SOURCE"
+  )
+fi
+if [ -d "$ROOT/deps-android/prebuilt/$ABI/lib/cmake/OpenSSL" ]; then
+  WEBRTC_CMAKE_ARGS+=("-DOpenSSL_DIR=$ROOT/deps-android/prebuilt/$ABI/lib/cmake/OpenSSL")
+fi
+
 cmake -S "$ROOT/obs-studio" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI="$ABI" \
@@ -183,7 +200,7 @@ cmake -S "$ROOT/obs-studio" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_PREFIX_PATH="$ROOT/deps-android/prebuilt/$ABI;$QT/android_arm64_v8a" \
   -DQT_HOST_PATH="$HOST" \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DENABLE_PLUGINS=ON \
+  -DENABLE_CORE_MODULES=ON \
   -DENABLE_FRONTEND=ON \
   -DENABLE_SCRIPTING=ON \
   -DENABLE_SCRIPTING_LUA=ON \
@@ -193,6 +210,7 @@ cmake -S "$ROOT/obs-studio" -B "$BUILD_DIR" -G Ninja \
   -DENABLE_WEBSOCKET=ON \
   -DOBS_ANDROID_WEBSOCKET_SOURCE="${OBS_ANDROID_WEBSOCKET_SOURCE:-$ROOT/../build-tools/sources/obs-websocket}" \
   -DOBS_ANDROID_WEBSOCKET_DEPS_DIR="${OBS_ANDROID_WEBSOCKET_DEPS_DIR:-$ROOT/../build-tools/sources/obs-websocket-deps}" \
+  "${WEBRTC_CMAKE_ARGS[@]}" \
   -DANDROID_SDK_ROOT="$SDK" \
   -DOBS_ANDROID_COMPILE_SDK_VERSION="$COMPILE_SDK_VERSION" \
   -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" \
@@ -233,7 +251,10 @@ PKG_ARGS=(
 if [ "$SKIP_VERIFY" = "1" ]; then
   PKG_ARGS+=(--skip-lint)
 else
-  PKG_ARGS+=(--verify-unsigned)
+  PKG_ARGS+=(--verify-unsigned --require-nondebuggable)
+  if [ ${#WEBRTC_CMAKE_ARGS[@]} -gt 0 ] && [ -n "$LIBDATACHANNEL_SOURCE" ] && [ -f "$LIBDATACHANNEL_SOURCE/CMakeLists.txt" ]; then
+    PKG_ARGS+=(--require-whip)
+  fi
 fi
 python3 "${PKG_ARGS[@]}" || exit 1
 
