@@ -327,25 +327,6 @@ static void add_services(obs_property_t *list, json_t *root, bool show_all, cons
 		obs_property_list_insert_string(list, 0, cur_service, cur_service);
 		obs_property_list_item_disable(list, 0, true);
 	}
-
-#ifdef __ANDROID__
-	/* 阶段 4 P-2 排查：这里能跑进来说明 services.json 已经读到了（root 来自
-	   open_services_file），于是"列表为空"就只剩一个来源 —— 下面这道协议闸门把条目全滤掉了。
-	   闸门查的是 obs_is_output_protocol_registered()，而注册 RTMP/RTMPS 的是 obs-outputs，
-	   它在 Android 白名单里要到 P-5 才放行。没有这条日志就分不开"没读到文件"和"读到了但被滤空"。 */
-	size_t total = json_array_size(root);
-	size_t pass = 0;
-
-	json_array_foreach (root, index, service) {
-		if (is_protocol_available(service))
-			pass++;
-	}
-	blog(LOG_WARNING,
-	     "rtmp-common.c: [add_services] 服务列表为空（JSON 总条目=%zu，可用协议匹配=%zu，已添加=%zu，"
-	     "RTMP=%d，RTMPS=%d，show_all=%d）",
-	     total, pass, obs_property_list_item_count(list), (int)obs_is_output_protocol_registered("RTMP"),
-	     (int)obs_is_output_protocol_registered("RTMPS"), (int)show_all);
-#endif
 }
 
 static json_t *open_json_file(const char *file)

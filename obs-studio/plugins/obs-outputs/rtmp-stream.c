@@ -1434,13 +1434,14 @@ static bool init_connect(struct rtmp_stream *stream)
 		}
 
 		obs_data_t *settings = obs_encoder_get_settings(enc);
+#ifdef __ANDROID__
 		const char *encoder_id = obs_encoder_get_id(enc);
-		if (encoder_id && (!strcmp(encoder_id, "android_mediacodec_h264") ||
-				   !strcmp(encoder_id, "android_mediacodec_hevc")) &&
+		if (encoder_id && strncmp(encoder_id, "android_mediacodec_", 19) == 0 &&
 		    obs_data_get_int(settings, "rate_mode") == 0) {
 			dbr_capable = false;
 			info("Dynamic bitrate disabled. The Android MediaCodec encoder uses constant quality mode.");
 		}
+#endif
 		long long bitrate = obs_data_get_int(settings, "bitrate");
 		overall_video_bitrate += bitrate;
 		dbr_point->bitrates[i] = (long)bitrate;

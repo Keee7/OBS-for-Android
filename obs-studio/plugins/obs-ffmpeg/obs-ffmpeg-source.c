@@ -1496,11 +1496,6 @@ static obs_missing_files_t *ffmpeg_source_missingfiles(void *data)
 	obs_missing_files_t *files = obs_missing_files_create();
 
 	if (s->is_local_file && s->input && *s->input) {
-#ifdef __ANDROID__
-		/* A document URI is not a filesystem path; stat cannot validate it. */
-		if (strncmp(s->input, "content://", 10) == 0)
-			return files;
-#endif
 		if (!os_file_exists(s->input)) {
 			obs_missing_file_t *file = obs_missing_file_create(s->input, missing_file_callback,
 									   OBS_MISSING_FILE_SOURCE, s->source, NULL);

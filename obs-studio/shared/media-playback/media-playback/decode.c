@@ -221,8 +221,8 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 #ifdef __ANDROID__
 		if (id == AV_CODEC_ID_AV1)
 			d->codec = avcodec_find_decoder_by_name("libaom-av1");
-		else
 #endif
+		if (!d->codec)
 			d->codec = avcodec_find_decoder(id);
 	}
 

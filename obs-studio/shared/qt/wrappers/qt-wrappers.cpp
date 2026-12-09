@@ -84,9 +84,22 @@ QMessageBox::StandardButton OBSMessageBox::question(QWidget *parent, const QStri
 {
 #ifdef __ANDROID__
 	if (androidAppIsBackground()) {
-		blog(LOG_WARNING, "[Android-BG-Dialog] Skipped question '%s': %s", title.toUtf8().constData(),
-		     text.toUtf8().constData());
-		return defaultButton;
+		QMessageBox::StandardButton fallback = defaultButton;
+		if (fallback == QMessageBox::NoButton) {
+			if (buttons & QMessageBox::Cancel)
+				fallback = QMessageBox::Cancel;
+			else if (buttons & QMessageBox::No)
+				fallback = QMessageBox::No;
+			else if (buttons & QMessageBox::Abort)
+				fallback = QMessageBox::Abort;
+			else if (buttons & QMessageBox::Close)
+				fallback = QMessageBox::Close;
+			else if (buttons & QMessageBox::Ignore)
+				fallback = QMessageBox::Ignore;
+		}
+		blog(LOG_WARNING, "[Android-BG-Dialog] Skipped question '%s' (returning 0x%x): %s",
+		     title.toUtf8().constData(), (unsigned)fallback, text.toUtf8().constData());
+		return fallback;
 	}
 #endif
 	QMessageBox mb(QMessageBox::Question, title, text, QMessageBox::NoButton, parent);

@@ -1,7 +1,7 @@
 #include "whip-output.h"
 #include "whip-utils.h"
 #ifdef __ANDROID__
-#include <util/platform.h>
+#include <util/curl/curl-helper.h>
 #endif
 
 #include <obs.hpp>
@@ -662,10 +662,7 @@ bool WHIPOutput::Connect()
 
 	CURL *c = curl_easy_init();
 #ifdef __ANDROID__
-	const char *systemCaPath = os_file_exists("/apex/com.android.conscrypt/cacerts")
-					   ? "/apex/com.android.conscrypt/cacerts"
-					   : "/system/etc/security/cacerts";
-	curl_easy_setopt(c, CURLOPT_CAPATH, systemCaPath);
+	curl_obs_set_android_ca_path(c);
 #endif
 	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_writefunction);
 	curl_easy_setopt(c, CURLOPT_WRITEDATA, (void *)&read_buffer);
@@ -929,10 +926,7 @@ void WHIPOutput::SendDelete()
 
 	CURL *c = curl_easy_init();
 #ifdef __ANDROID__
-	const char *systemCaPath = os_file_exists("/apex/com.android.conscrypt/cacerts")
-					   ? "/apex/com.android.conscrypt/cacerts"
-					   : "/system/etc/security/cacerts";
-	curl_easy_setopt(c, CURLOPT_CAPATH, systemCaPath);
+	curl_obs_set_android_ca_path(c);
 #endif
 	curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(c, CURLOPT_URL, resource_url.c_str());
