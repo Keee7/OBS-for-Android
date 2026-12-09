@@ -148,8 +148,17 @@ WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	  bearer_token(),
 	  resource_url(),
 	  running(false),
-	  start_stop_mutex(),
-	  start_stop_thread(),
+	  lifecycle_mutex(),
+	  lifecycle_cv(),
+	  lifecycle_thread(),
+	  worker_busy(false),
+	  start_requested(false),
+	  stop_requested(false),
+	  stop_signal(false),
+	  stop_error_code(OBS_OUTPUT_SUCCESS),
+	  destroying(false),
+	  session_active(false),
+	  session_generation(0),
 	  base_ssrc(generate_random_u32()),
 	  peer_connection(nullptr),
 	  audio_track(nullptr),
@@ -160,24 +169,94 @@ WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	  last_audio_timestamp(0),
 	  has_audio_timestamp(false)
 {
+	lifecycle_thread = std::thread(&WHIPOutput::LifecycleLoop, this);
 }
 
 WHIPOutput::~WHIPOutput()
 {
-	Stop();
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		destroying = true;
+		stop_requested = true;
+		stop_signal = true;
+		start_requested = false;
+	}
+	lifecycle_cv.notify_all();
 
-	std::lock_guard<std::mutex> l(start_stop_mutex);
-	if (start_stop_thread.joinable()) {
-		start_stop_thread.join();
+	if (lifecycle_thread.joinable()) {
+		lifecycle_thread.join();
+	}
+}
+
+void WHIPOutput::RequestStop(bool signal, int error_code, uint64_t generation)
+{
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		if (generation != 0 && generation != session_generation) {
+			return;
+		}
+		stop_requested = true;
+		if (signal) {
+			stop_signal = true;
+			stop_error_code = OBS_OUTPUT_SUCCESS;
+		} else if (!stop_signal && stop_error_code == OBS_OUTPUT_SUCCESS && error_code != OBS_OUTPUT_SUCCESS) {
+			stop_error_code = error_code;
+		}
+	}
+	lifecycle_cv.notify_all();
+}
+
+void WHIPOutput::LifecycleLoop()
+{
+	for (;;) {
+		bool do_start = false;
+		bool do_stop = false;
+		bool do_signal = false;
+		int err_code = OBS_OUTPUT_SUCCESS;
+
+		{
+			std::unique_lock<std::mutex> l(lifecycle_mutex);
+			lifecycle_cv.wait(l, [this]() { return start_requested || stop_requested || destroying; });
+
+			if (stop_requested) {
+				do_stop = true;
+				do_signal = stop_signal;
+				err_code = stop_error_code;
+				stop_requested = false;
+				stop_signal = false;
+				stop_error_code = OBS_OUTPUT_SUCCESS;
+				if (destroying) {
+					start_requested = false;
+				}
+			} else if (start_requested) {
+				do_start = true;
+				start_requested = false;
+			} else if (destroying) {
+				break;
+			}
+			worker_busy = true;
+		}
+
+		if (do_stop) {
+			StopThread(do_signal, err_code);
+		} else if (do_start) {
+			StartThread();
+		}
+
+		{
+			std::lock_guard<std::mutex> l(lifecycle_mutex);
+			worker_busy = false;
+		}
+		lifecycle_cv.notify_all();
 	}
 }
 
 bool WHIPOutput::Start()
 {
-	std::lock_guard<std::mutex> l(start_stop_mutex);
-
-	if (start_stop_thread.joinable()) {
-		start_stop_thread.join();
+	std::unique_lock<std::mutex> l(lifecycle_mutex);
+	lifecycle_cv.wait(l, [this]() { return (!worker_busy && !start_requested && !stop_requested) || destroying; });
+	if (destroying) {
+		return false;
 	}
 
 	{
@@ -211,26 +290,22 @@ bool WHIPOutput::Start()
 		return false;
 	}
 
-	start_stop_thread = std::thread(&WHIPOutput::StartThread, this);
+	start_requested = true;
+	l.unlock();
+	lifecycle_cv.notify_all();
 
 	return true;
 }
 
 void WHIPOutput::Stop(bool signal)
 {
-	std::lock_guard<std::mutex> l(start_stop_mutex);
-	if (start_stop_thread.joinable()) {
-		start_stop_thread.join();
-	}
-
-	start_stop_thread = std::thread(&WHIPOutput::StopThread, this, signal);
+	RequestStop(signal, OBS_OUTPUT_SUCCESS);
 }
 
 void WHIPOutput::Data(struct encoder_packet *packet)
 {
 	if (!packet) {
-		Stop(false);
-		obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		RequestStop(false, OBS_OUTPUT_ENCODE_ERROR);
 		return;
 	}
 
@@ -248,8 +323,7 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 		auto layerState = (it != videoLayerStates.end()) ? it->second : nullptr;
 		if (layerState == nullptr) {
 			lock.unlock();
-			Stop(false);
-			obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+			RequestStop(false, OBS_OUTPUT_ENCODE_ERROR);
 			return;
 		}
 
@@ -443,31 +517,36 @@ bool WHIPOutput::Setup()
 	cfg.disableAutoGathering = true;
 #endif
 
+	uint64_t gen = 0;
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		gen = ++session_generation;
+		session_active = true;
+	}
+
 	peer_connection = std::make_shared<rtc::PeerConnection>(cfg);
 
-	peer_connection->onStateChange([this](rtc::PeerConnection::State state) {
+	peer_connection->onStateChange([this, gen](rtc::PeerConnection::State state) {
 		switch (state) {
 		case rtc::PeerConnection::State::New:
 			do_log(LOG_INFO, "PeerConnection state is now: New");
 			break;
 		case rtc::PeerConnection::State::Connecting:
 			do_log(LOG_INFO, "PeerConnection state is now: Connecting");
-			start_time_ns = os_gettime_ns();
+			start_time_ns.store(os_gettime_ns());
 			break;
 		case rtc::PeerConnection::State::Connected:
 			do_log(LOG_INFO, "PeerConnection state is now: Connected");
-			connect_time_ms = (int)((os_gettime_ns() - start_time_ns) / 1000000.0);
+			connect_time_ms = (int)((os_gettime_ns() - start_time_ns.load()) / 1000000.0);
 			do_log(LOG_INFO, "Connect time: %dms", connect_time_ms.load());
 			break;
 		case rtc::PeerConnection::State::Disconnected:
 			do_log(LOG_INFO, "PeerConnection state is now: Disconnected");
-			Stop(false);
-			obs_output_signal_stop(output, OBS_OUTPUT_DISCONNECTED);
+			RequestStop(false, OBS_OUTPUT_DISCONNECTED, gen);
 			break;
 		case rtc::PeerConnection::State::Failed:
 			do_log(LOG_INFO, "PeerConnection state is now: Failed");
-			Stop(false);
-			obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+			RequestStop(false, OBS_OUTPUT_ERROR, gen);
 			break;
 		case rtc::PeerConnection::State::Closed:
 			do_log(LOG_INFO, "PeerConnection state is now: Closed");
@@ -760,10 +839,14 @@ bool WHIPOutput::Connect()
 void WHIPOutput::StartThread()
 {
 	if (!Init()) {
+		std::lock_guard<std::mutex> ml(media_mutex);
+		videoLayerStates.clear();
 		return;
 	}
 
 	if (!Setup()) {
+		std::lock_guard<std::mutex> ml(media_mutex);
+		videoLayerStates.clear();
 		return;
 	}
 
@@ -780,11 +863,22 @@ void WHIPOutput::StartThread()
 			last_audio_timestamp = 0;
 			has_audio_timestamp = false;
 		}
+		{
+			std::lock_guard<std::mutex> l(lifecycle_mutex);
+			session_active = false;
+		}
 		if (pc != nullptr) {
 			pc->onStateChange(nullptr);
 			pc->close();
 		}
 		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		if (stop_requested || destroying) {
+			return;
+		}
 	}
 
 	obs_output_begin_data_capture(output, 0);
@@ -848,8 +942,16 @@ void WHIPOutput::SendDelete()
 	doCleanup();
 }
 
-void WHIPOutput::StopThread(bool signal)
+void WHIPOutput::StopThread(bool signal, int error_code)
 {
+	bool was_active = false;
+	{
+		std::lock_guard<std::mutex> l(lifecycle_mutex);
+		was_active = session_active;
+		session_active = false;
+		++session_generation;
+	}
+
 	std::shared_ptr<rtc::PeerConnection> pc;
 	{
 		std::lock_guard<std::mutex> ml(media_mutex);
@@ -881,11 +983,13 @@ void WHIPOutput::StopThread(bool signal)
 	if (running && signal) {
 		obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
 		running = false;
+	} else if (was_active && error_code != OBS_OUTPUT_SUCCESS) {
+		obs_output_signal_stop(output, error_code);
 	}
 
 	total_bytes_sent = 0;
 	connect_time_ms = 0;
-	start_time_ns = 0;
+	start_time_ns.store(0);
 }
 
 void WHIPOutput::Send(void *data, uintptr_t size, int64_t duration, std::shared_ptr<rtc::Track> track,

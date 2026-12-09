@@ -8,6 +8,7 @@
 
 #include <string>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -45,7 +46,9 @@ private:
 	bool Connect();
 	void StartThread();
 	void SendDelete();
-	void StopThread(bool signal);
+	void StopThread(bool signal, int error_code);
+	void RequestStop(bool signal, int error_code, uint64_t generation = 0);
+	void LifecycleLoop();
 	void ParseLinkHeader(std::string linkHeader, std::vector<rtc::IceServer> &iceServers);
 	void Send(void *data, uintptr_t size, int64_t duration, std::shared_ptr<rtc::Track> track,
 		  std::shared_ptr<rtc::RtcpSrReporter> rtcp_sr_reporter);
@@ -58,8 +61,18 @@ private:
 
 	std::atomic<bool> running;
 
-	std::mutex start_stop_mutex;
-	std::thread start_stop_thread;
+	std::mutex lifecycle_mutex;
+	std::condition_variable lifecycle_cv;
+	std::thread lifecycle_thread;
+	bool worker_busy;
+	bool start_requested;
+	bool stop_requested;
+	bool stop_signal;
+	int stop_error_code;
+	bool destroying;
+	bool session_active;
+	uint64_t session_generation;
+
 	std::mutex media_mutex;
 
 	uint32_t base_ssrc;
@@ -73,7 +86,7 @@ private:
 
 	std::atomic<size_t> total_bytes_sent;
 	std::atomic<int> connect_time_ms;
-	int64_t start_time_ns;
+	std::atomic<int64_t> start_time_ns;
 	int64_t last_audio_timestamp;
 	bool has_audio_timestamp;
 };
