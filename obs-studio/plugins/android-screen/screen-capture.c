@@ -1104,7 +1104,6 @@ static obs_properties_t *screen_properties(void *data)
 	obs_property_list_add_int(fps, "24 fps", 24);
 	obs_property_list_add_int(fps, "15 fps", 15);
 	obs_property_list_add_int(fps, obs_module_text("FpsMode.Custom"), -1);
-	obs_property_set_long_description(fps, obs_module_text("FpsMode.Description"));
 	obs_property_set_modified_callback(fps, on_fps_mode_modified);
 
 	obs_property_t *cfps =

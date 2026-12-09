@@ -397,11 +397,8 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	floatingControlsEnabled =
 		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsEnabled"), ui->groupBox_16);
 	floatingControlsEnabled->setObjectName(QStringLiteral("floatingControlsEnabled"));
-	floatingControlsHideOnScreenCapture = new QCheckBox(
-		QTStr(obsAndroidFloatingControlsSupportsSingleAppCapture()
-			      ? "Basic.Settings.General.FloatingControlsHideOnScreenCapture.Api34"
-			      : "Basic.Settings.General.FloatingControlsHideOnScreenCapture"),
-		ui->groupBox_16);
+	floatingControlsHideOnScreenCapture =
+		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsHideOnScreenCapture"), ui->groupBox_16);
 	floatingControlsHideOnScreenCapture->setObjectName(QStringLiteral("floatingControlsHideOnScreenCapture"));
 	if (ui->formLayout_2) {
 		ui->formLayout_2->addRow(QString(), keepScreenOnDuringCapture);

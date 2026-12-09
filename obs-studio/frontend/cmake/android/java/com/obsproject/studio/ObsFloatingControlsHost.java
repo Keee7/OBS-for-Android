@@ -54,7 +54,7 @@ public final class ObsFloatingControlsHost {
     private static final float LOW_PROFILE_TUCK_ALPHA = 0.38f;
 
     private static volatile boolean desiredEnabled = false;
-    private static volatile boolean desiredHideOnScreenCapture = true;
+    private static volatile boolean desiredHideOnScreenCapture = false;
     private static volatile int currentActionFlags = 0;
     private static volatile String appLocale = "";
 
