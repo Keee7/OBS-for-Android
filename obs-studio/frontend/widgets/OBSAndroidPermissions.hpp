@@ -21,3 +21,6 @@ void obsAndroidPermissionsRegisterCameraBus();
 
 // 注册屏幕采集的授权弹窗和开发者选项入口。采集插件直接查询并控制投影会话。
 void obsAndroidPermissionsRegisterScreenBus();
+
+// 通知主窗口已完成首次显示与 Surface 创建，可以安全派发启动期延后的录屏授权弹窗。
+void obsAndroidPermissionsNotifyMainWindowReady();

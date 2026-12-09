@@ -1757,6 +1757,13 @@ void OBSBasic::OBSInit()
 		activateWindow();
 	}
 
+#ifdef __ANDROID__
+	/* Defer any startup MediaProjection consent Activity until Qt has created its
+	 * initial EGL surface and painted the first frame; occluding QtActivity before
+	 * createSurface() can leave eglSurface() blocked indefinitely in wait(). */
+	QTimer::singleShot(300, this, [] { obsAndroidPermissionsNotifyMainWindowReady(); });
+#endif
+
 	App()->handlePluginLoadState();
 }
 

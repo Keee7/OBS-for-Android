@@ -170,15 +170,35 @@ void obsAndroidPermissionsRegisterCameraBus()
 
 /* User-facing Activity entry points stay in the frontend. */
 static const char kProjectionClass[] = "com/obsproject/studio/ObsProjectionHost";
+static std::atomic_bool g_mainWindowReady{false};
+static std::atomic_bool g_deferredScreenConsent{false};
 
-static int screenRequestConsent(void *param)
+static int launchScreenConsentNow()
 {
-	(void)param;
 	const QJniObject ctx = obsAndroidContext();
 	if (!ctx.isValid())
 		return -1;
 	return QJniObject::callStaticMethod<jint>(kProjectionClass, "requestConsent",
 						"(Landroid/content/Context;)I", ctx.object<jobject>());
+}
+
+static int screenRequestConsent(void *param)
+{
+	(void)param;
+	if (!g_mainWindowReady.load(std::memory_order_acquire)) {
+		g_deferredScreenConsent.store(true, std::memory_order_release);
+		return 1;
+	}
+	return launchScreenConsentNow();
+}
+
+void obsAndroidPermissionsNotifyMainWindowReady()
+{
+	g_mainWindowReady.store(true, std::memory_order_release);
+	if (g_deferredScreenConsent.exchange(false, std::memory_order_acq_rel)) {
+		const int r = launchScreenConsentNow();
+		blog(LOG_INFO, "OBSAndroidPermissions[Android]: 主窗口就绪后派发延后的录屏授权请求（返回值=%d）", r);
+	}
 }
 
 static bool screenOpenDevSettings(void *)
