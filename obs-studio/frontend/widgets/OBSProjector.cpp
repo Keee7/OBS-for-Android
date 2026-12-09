@@ -445,9 +445,7 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 {
 	OBSQTDisplay::mousePressEvent(event);
 
-	if (event->button() == Qt::RightButton) {
-		ShowProjectorContextMenu(event->globalPosition().toPoint());
-	} else if (event->button() == Qt::LeftButton) {
+	if (event->button() == Qt::LeftButton) {
 #ifdef __ANDROID__
 		if (IsAndroidWindowedMovable()) {
 			androidDragMode = HitTestAndroidDrag(event->pos());

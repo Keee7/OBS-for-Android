@@ -181,9 +181,16 @@ bool RemuxQueueModel::setData(const QModelIndex &index, const QVariant &value, i
 				success = true;
 				break;
 			case RemuxEntryColumn::OutputPath:
-				queue[index.row()].targetPath = value.toString();
 #ifdef __ANDROID__
-				queue[index.row()].documentName.clear();
+				if (!queue[index.row()].documentName.isEmpty() && !path.contains('/') &&
+				    !path.startsWith(QStringLiteral("content://"))) {
+					queue[index.row()].documentName = path;
+				} else {
+					queue[index.row()].targetPath = path;
+					queue[index.row()].documentName.clear();
+				}
+#else
+				queue[index.row()].targetPath = path;
 #endif
 				emit dataChanged(index, index);
 				success = true;
@@ -309,6 +316,16 @@ QFileInfoList RemuxQueueModel::checkForOverwrites() const
 
 	for (const RemuxQueueEntry &entry : queue) {
 		if (entry.state == RemuxEntryState::Ready) {
+#ifdef __ANDROID__
+			if (!entry.documentName.isEmpty()) {
+				if (entry.targetPath.startsWith(QStringLiteral("content://")))
+					continue;
+				QFileInfo fileInfo(QDir(entry.targetPath).filePath(entry.documentName));
+				if (fileInfo.exists())
+					list.append(fileInfo);
+				continue;
+			}
+#endif
 			QFileInfo fileInfo(entry.targetPath);
 			if (fileInfo.exists()) {
 				list.append(fileInfo);
