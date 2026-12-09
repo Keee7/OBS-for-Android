@@ -308,12 +308,6 @@ OBSAndroidSoftwareFallbackReason OBSAndroidSoftwareFallbackForVideo(const char *
 	return reason;
 }
 
-bool OBSAndroidEncoderUsesSoftwareFallback(const char *id, video_colorspace space, bool cbr)
-{
-	return OBSAndroidSoftwareFallbackForVideo(id, space, OBSAndroidVideoColorRange(), cbr) !=
-	       OBSAndroidSoftwareFallbackReason::None;
-}
-
 const char *OBSAndroidEncoderForVideo(const char *id, bool cbr, bool *fellBackToSoftware,
 				      OBSAndroidSoftwareFallbackReason *reasonOut)
 {
@@ -434,20 +428,7 @@ static void queryControls(void *, calldata_t *cd)
 
 void OBSAndroidRegisterCodecQuery()
 {
-	QJniEnvironment env;
-	JavaVM *vm = nullptr;
-	if (env.isValid() && env->GetJavaVM(&vm) == JNI_OK)
-		obs_android_set_java_vm(vm);
-
-	if (!obs_android_get_app_context()) {
-		const QJniObject ctx = obsAndroidContext();
-		if (ctx.isValid()) {
-			QJniObject app = ctx.callObjectMethod("getApplicationContext", "()Landroid/content/Context;");
-			jobject target = app.isValid() ? app.object<jobject>() : ctx.object<jobject>();
-			if (target && env.isValid())
-				obs_android_set_app_context(env->NewGlobalRef(target));
-		}
-	}
+	obsAndroidRegisterLibobsJniContext();
 
 	proc_handler_add(obs_get_proc_handler(), "void android_mediacodec_encoder_available(string mime, int profile, bool p010, out bool supported)",
 		queryEncoderAvailability, nullptr);

@@ -27,6 +27,7 @@
 
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
+#include <utility/AndroidJniContext.hpp>
 #include "OBSAndroidAudio.hpp"
 #include "OBSAndroidPath.hpp"
 #include "OBSAndroidDisplay.hpp" // 3-4 校形探针日志（logcat tag OBS-display）
@@ -294,6 +295,9 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	};
 	androidProjectionEvents = projectionClass && env->RegisterNatives(projectionClass, &projectionChanged, 1) == JNI_OK;
 	env.checkAndClearExceptions();
+
+	/* 显式注册全局 JavaVM 与 ApplicationContext 给 libobs，供所有 Android 插件使用。 */
+	obsAndroidRegisterLibobsJniContext();
 
 	/* P-17：先把相机权限总线接进 libobs，再弹首启那一批申请框 —— 采集源插件只链 libobs，
 	 * 没有这一句它就问不到 CAMERA（obs_android_camera_ready() 恒 false）。 */

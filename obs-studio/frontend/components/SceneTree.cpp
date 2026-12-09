@@ -1,4 +1,7 @@
 #include "SceneTree.hpp"
+#ifdef __ANDROID__
+#include <utility/android-layout-policy.hpp>
+#endif
 
 #include <QScrollBar>
 #include <QTimer>
@@ -26,7 +29,7 @@ void SceneTree::SetGridMode(bool grid)
 		setViewMode(QListView::ListMode);
 		setResizeMode(QListView::Fixed);
 #ifdef __ANDROID__
-		const int rowHeight = property("androidCompactLayout").toBool() ? 32 : 48;
+		const int rowHeight = OBSAndroidLayout::touchRowHeight(property("androidCompactLayout").toBool());
 		setStyleSheet(QStringLiteral("QListView::item { min-height: %1px; padding-top: 0px; padding-bottom: 0px; }")
 				      .arg(rowHeight));
 #else

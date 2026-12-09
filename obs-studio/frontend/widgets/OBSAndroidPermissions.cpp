@@ -141,26 +141,7 @@ void obsAndroidPermissionsRegisterCameraBus()
 		return;
 	s_bus_registered = true;
 
-	if (!obs_android_get_java_vm() || !obs_android_get_app_context()) {
-		QJniEnvironment env;
-		if (env.isValid()) {
-			if (!obs_android_get_java_vm()) {
-				JavaVM *vm = nullptr;
-				if (env->GetJavaVM(&vm) == JNI_OK)
-					obs_android_set_java_vm(vm);
-			}
-			if (!obs_android_get_app_context()) {
-				const QJniObject ctx = obsAndroidContext();
-				if (ctx.isValid()) {
-					QJniObject app = ctx.callObjectMethod("getApplicationContext",
-									      "()Landroid/content/Context;");
-					jobject target = app.isValid() ? app.object<jobject>() : ctx.object<jobject>();
-					if (target)
-						obs_android_set_app_context(env->NewGlobalRef(target));
-				}
-			}
-		}
-	}
+	obsAndroidRegisterLibobsJniContext();
 
 	/* 先按"现在这一刻"的态起头，再挂信号：注册发生在建窗口之后（OBSBasic 构造里），
 	 * 那时可能还没 Active，

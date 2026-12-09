@@ -16,7 +16,6 @@ bool OBSAndroidHevcMain10Available(bool pq, bool cbr);
 bool OBSAndroidHardwareFullRangeSupported(const char *id, video_colorspace space = VIDEO_CS_709, bool cbr = false);
 OBSAndroidSoftwareFallbackReason OBSAndroidSoftwareFallbackForVideo(const char *id, video_colorspace space,
 								    video_range_type range, bool cbr);
-bool OBSAndroidEncoderUsesSoftwareFallback(const char *id, video_colorspace space, bool cbr);
 video_colorspace OBSAndroidVideoColorSpace();
 video_range_type OBSAndroidVideoColorRange();
 const char *OBSAndroidEncoderForVideo(const char *id, bool cbr = false, bool *fellBackToSoftware = nullptr,

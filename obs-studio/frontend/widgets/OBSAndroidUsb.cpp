@@ -35,7 +35,12 @@ static void copyField(char *dst, size_t dstLen, const QString &src)
 		return;
 	const QByteArray utf8 = src.toUtf8();
 	const size_t cap = dstLen - 1;
-	const size_t n = (size_t)utf8.size() < cap ? (size_t)utf8.size() : cap;
+	size_t n = (size_t)utf8.size() < cap ? (size_t)utf8.size() : cap;
+	if (n < (size_t)utf8.size()) {
+		/* Avoid splitting a multi-byte UTF-8 sequence at the truncation boundary. */
+		while (n > 0 && ((unsigned char)utf8[n] & 0xC0) == 0x80)
+			--n;
+	}
 	memcpy(dst, utf8.constData(), n);
 	dst[n] = '\0';
 }
