@@ -866,9 +866,9 @@ void OBSBasic::CheckForSimpleModeX264Fallback()
 			mc_av1_supported = true;
 		} else if (strcmp(id, "android_mediacodec_vp9") == 0) {
 			mc_vp9_supported = true;
-		} else if (strcmp(id, "ffmpeg_x265") == 0) {
+		} else if (strcmp(id, get_simple_output_encoder(SIMPLE_ENCODER_SOFTWARE_HEVC)) == 0) {
 			sw_hevc_supported = true;
-		} else if (strcmp(id, "ffmpeg_aom_av1") == 0 || strcmp(id, "ffmpeg_svt_av1") == 0) {
+		} else if (strcmp(id, get_simple_output_encoder(SIMPLE_ENCODER_SOFTWARE_AV1)) == 0) {
 			sw_av1_supported = true;
 		}
 #endif

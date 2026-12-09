@@ -27,8 +27,10 @@
 #ifdef __ANDROID__
 #include <QJniObject>
 #include <unistd.h>
+#include <utility/AndroidJniContext.hpp>
 #include <utility/AndroidRuntimeBootstrap.hpp>
 static QJniObject s_androidRestartContext;
+static constexpr const char *kAndroidRestartSafeModeExtra = "org.obsproject.studio.RESTART_SAFE_MODE";
 #endif
 
 #include <qt-wrappers.hpp>
@@ -547,6 +549,24 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 	qputenv("QT_NO_SUBTRACTOPAQUESIBLINGS", "1");
 
 	OBSApp program(argc, argv, profilerNameStore.get());
+#ifdef __ANDROID__
+	if (!safe_mode) {
+		const QJniObject activity = obsAndroidActivity();
+		if (activity.isValid()) {
+			const QJniObject intent = activity.callObjectMethod("getIntent", "()Landroid/content/Intent;");
+			if (intent.isValid()) {
+				const QJniObject key =
+					QJniObject::fromString(QString::fromLatin1(kAndroidRestartSafeModeExtra));
+				if (intent.callMethod<jboolean>("getBooleanExtra", "(Ljava/lang/String;Z)Z",
+								key.object<jstring>(), jboolean(JNI_FALSE))) {
+					safe_mode = true;
+					intent.callMethod<void>("removeExtra", "(Ljava/lang/String;)V",
+								key.object<jstring>());
+				}
+			}
+		}
+	}
+#endif
 	try {
 		QAccessible::installFactory(accessibleFactory);
 		QFontDatabase::addApplicationFont(":/fonts/OpenSans-Regular.ttf");
@@ -1159,6 +1179,13 @@ int main(int argc, char *argv[])
 							"(Landroid/content/ComponentName;)Landroid/content/Intent;",
 							cn.object<jobject>());
 						if (restartIntent.isValid()) {
+							if (restart_safe) {
+								const QJniObject key = QJniObject::fromString(
+									QString::fromLatin1(kAndroidRestartSafeModeExtra));
+								restartIntent.callObjectMethod(
+									"putExtra", "(Ljava/lang/String;Z)Landroid/content/Intent;",
+									key.object<jstring>(), jboolean(JNI_TRUE));
+							}
 							s_androidRestartContext.callMethod<void>(
 								"startActivity", "(Landroid/content/Intent;)V",
 								restartIntent.object<jobject>());

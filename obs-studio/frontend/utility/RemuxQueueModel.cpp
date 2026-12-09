@@ -317,14 +317,11 @@ QFileInfoList RemuxQueueModel::checkForOverwrites() const
 	for (const RemuxQueueEntry &entry : queue) {
 		if (entry.state == RemuxEntryState::Ready) {
 #ifdef __ANDROID__
-			if (!entry.documentName.isEmpty()) {
-				if (entry.targetPath.startsWith(QStringLiteral("content://")))
-					continue;
-				QFileInfo fileInfo(QDir(entry.targetPath).filePath(entry.documentName));
-				if (fileInfo.exists())
-					list.append(fileInfo);
+			/* Both SAF content:// trees and MediaStore-managed directories (e.g. Movies/OBS)
+			 * create a new deduplicated entry via createDocument()/MediaStore.insert() and
+			 * never overwrite an existing file. */
+			if (!entry.documentName.isEmpty())
 				continue;
-			}
 #endif
 			QFileInfo fileInfo(entry.targetPath);
 			if (fileInfo.exists()) {

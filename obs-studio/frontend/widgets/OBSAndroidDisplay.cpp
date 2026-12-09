@@ -3,6 +3,7 @@
 
 #ifdef __ANDROID__
 
+#include <QCoreApplication>
 #include <QJniEnvironment>
 #include <QObject>
 #include <QPointer>
@@ -34,94 +35,55 @@ std::mutex targetsMutex;
 std::unordered_map<qint64, DisplayTarget> targets;
 qint64 nextId = 0;
 
-void nativeSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint generation)
+template<typename Fn>
+void dispatchToQtMainThread(jlong id, Fn &&fn)
 {
-	QPointer<QObject> ctx;
-	{
-		std::lock_guard lock(targetsMutex);
-		const auto target = targets.find(id);
-		if (target == targets.end())
-			return;
-		ctx = target->second.context;
-	}
-	if (!ctx)
+	std::lock_guard lock(targetsMutex);
+	if (targets.find(id) == targets.end())
+		return;
+	QCoreApplication *app = QCoreApplication::instance();
+	if (!app || QCoreApplication::closingDown())
 		return;
 
-	// Keep both the queue target and the Java Surface alive during handoff.
-	// The Android UI thread must never wait for the Qt or OBS render thread.
+	// Post to QCoreApplication (lifetime-stable on the Qt main thread) rather than a
+	// per-window QObject pointer, so destroying the widget concurrently on the Qt thread
+	// can never race with invokeMethod(). Re-lookup by id on the Qt main thread.
 	QMetaObject::invokeMethod(
-		ctx.data(),
-		[id, surface = QJniObject(surface), generation] {
+		app,
+		[id, fn = std::forward<Fn>(fn)]() mutable {
 			OBSAndroidDisplay *display;
 			{
-				std::lock_guard lock(targetsMutex);
+				std::lock_guard innerLock(targetsMutex);
 				const auto target = targets.find(id);
 				if (target == targets.end())
 					return;
 				display = target->second.display;
 			}
-			display->surfaceChanged(surface, generation);
+			fn(display);
 		},
 		Qt::QueuedConnection);
+}
+
+void nativeSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint generation)
+{
+	// Keep the Java Surface alive across the JNI -> Qt main thread handoff.
+	// The Android UI thread must never wait for the Qt or OBS render thread.
+	dispatchToQtMainThread(id, [surface = QJniObject(surface), generation](OBSAndroidDisplay *display) {
+		display->surfaceChanged(surface, generation);
+	});
 }
 
 void nativePresentationSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint width, jint height,
 				      jint generation)
 {
-	QPointer<QObject> ctx;
-	{
-		std::lock_guard lock(targetsMutex);
-		const auto target = targets.find(id);
-		if (target == targets.end())
-			return;
-		ctx = target->second.context;
-	}
-	if (!ctx)
-		return;
-
-	QMetaObject::invokeMethod(
-		ctx.data(),
-		[id, surface = QJniObject(surface), width, height, generation] {
-			OBSAndroidDisplay *display;
-			{
-				std::lock_guard lock(targetsMutex);
-				const auto target = targets.find(id);
-				if (target == targets.end())
-					return;
-				display = target->second.display;
-			}
-			display->surfaceChanged(surface, generation, QSize(width, height));
-		},
-		Qt::QueuedConnection);
+	dispatchToQtMainThread(id, [surface = QJniObject(surface), width, height, generation](OBSAndroidDisplay *display) {
+		display->surfaceChanged(surface, generation, QSize(width, height));
+	});
 }
 
 void nativePresentationDismissed(JNIEnv *, jclass, jlong id)
 {
-	QPointer<QObject> ctx;
-	{
-		std::lock_guard lock(targetsMutex);
-		const auto target = targets.find(id);
-		if (target == targets.end())
-			return;
-		ctx = target->second.context;
-	}
-	if (!ctx)
-		return;
-
-	QMetaObject::invokeMethod(
-		ctx.data(),
-		[id] {
-			OBSAndroidDisplay *display;
-			{
-				std::lock_guard lock(targetsMutex);
-				const auto target = targets.find(id);
-				if (target == targets.end())
-					return;
-				display = target->second.display;
-			}
-			display->dismissed();
-		},
-		Qt::QueuedConnection);
+	dispatchToQtMainThread(id, [](OBSAndroidDisplay *display) { display->dismissed(); });
 }
 
 bool registerSurfaceCallback()
