@@ -32,7 +32,7 @@ You can configure background quick controls under **Settings → General**:
 
 * **Notification Quick Actions**: Control streaming, recording, pause/resume, and replay saves directly from the persistent foreground notification (enabled by default).
 * **Floating Quick Controls**: After granting overlay permission (`SYSTEM_ALERT_WINDOW`), displays a floating bubble/control pill over other apps.
-* **Auto-hide floating controls while capturing screen**: **Off by default** (the bubble stays visible in a low-profile edge-tucked style during screen capture). Enable this option if you capture the full screen and want the bubble completely hidden from the recording.
+* **Auto-hide floating controls while capturing screen**: **Off by default** (on Android 13 and below, the bubble automatically dims to `0.38` opacity in edge-tucked mode during screen capture; on Android 14+, it keeps the standard `0.66` edge-tucked opacity for quick access). Enable this option if you capture the full screen and want the bubble completely hidden from the recording.
 
 > [!WARNING]
 > Due to Android privacy enforcement, **Built-in Camera (Camera2)** must yield camera hardware and pause frames when OBS moves to the background, resuming automatically once you bring OBS back to the front. Only **Screen Capture**, **USB/UVC capture cards**, and **Media Sources** continue delivering video while backgrounded.

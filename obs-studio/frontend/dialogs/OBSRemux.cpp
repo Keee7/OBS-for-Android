@@ -27,6 +27,10 @@
 #include <QDirIterator>
 #include <QDropEvent>
 #include <QMimeData>
+#ifdef __ANDROID__
+#include <QPointer>
+#include <QTimer>
+#endif
 #include <QPushButton>
 
 #include "moc_OBSRemux.cpp"
@@ -180,8 +184,21 @@ void OBSRemux::dropEvent(QDropEvent *ev)
 	}
 
 	if (urlList.empty()) {
+#ifdef __ANDROID__
+		/* Avoid modal QMessageBox::exec() inside dropEvent() while Android UI thread waits on drag delivery. */
+		QPointer<OBSRemux> self(this);
+		QTimer::singleShot(0, this, [self] {
+			if (!self)
+				return;
+			auto *box = new QMessageBox(QMessageBox::Information, QTStr("Remux.NoFilesAddedTitle"),
+						    QTStr("Remux.NoFilesAdded"), QMessageBox::Ok, self);
+			box->setAttribute(Qt::WA_DeleteOnClose);
+			box->open();
+		});
+#else
 		QMessageBox::information(nullptr, QTStr("Remux.NoFilesAddedTitle"), QTStr("Remux.NoFilesAdded"),
 					 QMessageBox::Ok);
+#endif
 	} else if (!autoRemux) {
 		QModelIndex insertIndex = queueModel->index(queueModel->rowCount() - 1, RemuxEntryColumn::InputPath);
 		queueModel->setData(insertIndex, urlList, RemuxEntryRole::NewPathsToProcessRole);

@@ -1260,8 +1260,12 @@ void OBSApp::checkForUncleanShutdown()
 	if (hasUncleanShutdown) {
 		UncleanLaunchAction launchAction = handleUncleanShutdown(hasNewCrashLog);
 
+#ifdef __ANDROID__
 		if (launchAction.useSafeMode)
 			safe_mode = true;
+#else
+		safe_mode = launchAction.useSafeMode;
+#endif
 
 #ifndef __ANDROID__
 		if (launchAction.sendCrashReport) {

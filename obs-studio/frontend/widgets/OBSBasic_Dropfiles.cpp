@@ -23,6 +23,10 @@
 
 #include <QFileInfo>
 #include <QMimeData>
+#ifdef __ANDROID__
+#include <QPointer>
+#include <QTimer>
+#endif
 #ifdef _WIN32
 #include <QSettings>
 #endif
@@ -241,11 +245,67 @@ void OBSBasic::dragMoveEvent(QDragMoveEvent *event)
 	event->acceptProposedAction();
 }
 
+#ifdef __ANDROID__
+static bool isHttpOrHttpsUrl(const QString &url)
+{
+	return url.left(7).compare("http://", Qt::CaseInsensitive) == 0 ||
+	       url.left(8).compare("https://", Qt::CaseInsensitive) == 0;
+}
+
+static void showDropUrlConfirmQueue(QPointer<OBSBasic> self, QStringList urls, int index,
+				    std::function<void(const QString &)> onConfirmed)
+{
+	if (!self || index >= urls.size())
+		return;
+
+	const QString url = urls.at(index);
+	self->activateWindow();
+
+	QString msg = QTStr("AddUrl.Text");
+	msg += "\n\n";
+	msg += QTStr("AddUrl.Text.Url").arg(url);
+
+	auto *messageBox = new QMessageBox(self);
+	messageBox->setAttribute(Qt::WA_DeleteOnClose);
+	messageBox->setWindowTitle(QTStr("AddUrl.Title"));
+	messageBox->setText(msg);
+
+	QPushButton *yesButton = messageBox->addButton(QTStr("Yes"), QMessageBox::YesRole);
+	QPushButton *noButton = messageBox->addButton(QTStr("No"), QMessageBox::NoRole);
+	messageBox->setDefaultButton(yesButton);
+	messageBox->setEscapeButton(noButton);
+	messageBox->setIcon(QMessageBox::Question);
+
+	QObject::connect(messageBox, &QDialog::finished, self,
+			 [self, messageBox, yesButton, urls, index, url, onConfirmed](int) {
+				 if (self && messageBox->clickedButton() == yesButton && onConfirmed)
+					 onConfirmed(url);
+				 if (self && index + 1 < urls.size())
+					 showDropUrlConfirmQueue(self, urls, index + 1, onConfirmed);
+			 });
+	messageBox->open();
+}
+#endif
+
 void OBSBasic::ConfirmDropUrl(const QString &url)
 {
 	if (url.left(7).compare("http://", Qt::CaseInsensitive) == 0 ||
 	    url.left(8).compare("https://", Qt::CaseInsensitive) == 0) {
-
+#ifdef __ANDROID__
+		/* Android QAndroidPlatformDrag waits on the UI thread for dropEvent() to
+		 * return; running modal QMessageBox::exec() synchronously here deadlocks
+		 * touch delivery. Always confirm asynchronously via open(). */
+		QPointer<OBSBasic> self(this);
+		const QStringList singleUrl{url};
+		QTimer::singleShot(0, this, [self, singleUrl] {
+			if (!self)
+				return;
+			showDropUrlConfirmQueue(self, singleUrl, 0, [self](const QString &confirmedUrl) {
+				if (self)
+					self->AddDropSource(QT_TO_UTF8(confirmedUrl), DropType_Url);
+			});
+		});
+#else
 		activateWindow();
 
 		QString msg = QTStr("AddUrl.Text");
@@ -266,6 +326,7 @@ void OBSBasic::ConfirmDropUrl(const QString &url)
 		if (messageBox.clickedButton() == yesButton) {
 			AddDropSource(QT_TO_UTF8(url), DropType_Url);
 		}
+#endif
 	}
 }
 
@@ -275,6 +336,9 @@ void OBSBasic::dropEvent(QDropEvent *event)
 
 	if (mimeData->hasUrls()) {
 		QList<QUrl> urls = mimeData->urls();
+#ifdef __ANDROID__
+		QStringList pendingDropUrls;
+#endif
 
 		for (int i = 0; i < urls.size(); i++) {
 			QUrl url = urls[i];
@@ -282,7 +346,13 @@ void OBSBasic::dropEvent(QDropEvent *event)
 			QFileInfo fileInfo(file);
 
 			if (!fileInfo.exists()) {
+#ifdef __ANDROID__
+				const QString rawUrl = url.url();
+				if (isHttpOrHttpsUrl(rawUrl))
+					pendingDropUrls.append(rawUrl);
+#else
 				ConfirmDropUrl(url.url());
+#endif
 				continue;
 			}
 
@@ -331,6 +401,20 @@ void OBSBasic::dropEvent(QDropEvent *event)
 
 #undef CHECK_SUFFIX
 		}
+#ifdef __ANDROID__
+		if (!pendingDropUrls.isEmpty()) {
+			event->acceptProposedAction();
+			QPointer<OBSBasic> self(this);
+			QTimer::singleShot(0, this, [self, pendingDropUrls] {
+				if (!self)
+					return;
+				showDropUrlConfirmQueue(self, pendingDropUrls, 0, [self](const QString &confirmedUrl) {
+					if (self)
+						self->AddDropSource(QT_TO_UTF8(confirmedUrl), DropType_Url);
+				});
+			});
+		}
+#endif
 	} else if (mimeData->hasText()) {
 		AddDropSource(QT_TO_UTF8(mimeData->text()), DropType_RawText);
 	} else if (event->mimeData()->hasFormat("application/x-obs-source-uuid")) {
