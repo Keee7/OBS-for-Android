@@ -484,9 +484,12 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 	if (acquire_fence_fd < 0)
 		return true;
 	if (t->native_fence_sync && (t->wait_sync || t->client_wait_sync)) {
-		/* Duplicate acquire_fence_fd for eglCreateSyncKHR. Per EGL_ANDROID_native_fence_sync,
-		 * EGL takes ownership of egl_fd only on success; on failure we must close egl_fd
-		 * ourselves before falling back to poll() on acquire_fence_fd. */
+		/* Duplicate acquire_fence_fd for eglCreateSyncKHR. Per Khronos
+		 * EGL_ANDROID_native_fence_sync (Issue 2), ownership of the passed fd
+		 * transfers to EGL upon calling eglCreateSyncKHR regardless of whether
+		 * it succeeds or fails. Do NOT close egl_fd on failure (closing a fd
+		 * already closed by the driver risks closing a reused fd in another
+		 * thread); we still hold our untouched acquire_fence_fd for poll(). */
 		const int egl_fd = dup(acquire_fence_fd);
 		if (egl_fd >= 0) {
 			const EGLint attribs[] = {
@@ -532,7 +535,6 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 				return ready;
 			}
 			const EGLint create_err = eglGetError();
-			close(egl_fd);
 			if (should_log_throttled(&t->fence_create_log)) {
 				blog(LOG_WARNING,
 				     "Android interop: eglCreateSyncKHR(acquire fence) failed (0x%x count=%u); falling back to poll",
