@@ -704,6 +704,7 @@ public final class ObsProjectionHost {
     private static synchronized void giveUpToken(Context app, String why) {
         projection = null;
         wantProjection = false;
+        consentRequestPending = false;
         Log.w(TAG, "屏幕投影已中止（" + why + "），已更新前台服务状态");
         ObsForegroundService.releaseProjectionForeground(app);
         notifyProjectionChanged();
@@ -716,13 +717,13 @@ public final class ObsProjectionHost {
         if (changed) notifyProjectionChanged();
     }
 
-    private static synchronized void abortConsent(int generation) {
+    static synchronized void abortConsent(int generation) {
         if (generation == consentGen)
             consentRequestFailed();
     }
 
-    static void projectionForegroundFailed() {
-        if (wantProjection && consentRequestPending)
+    static synchronized void projectionForegroundFailed() {
+        if (consentRequestPending)
             consentRequestFailed();
     }
 }

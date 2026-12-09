@@ -365,7 +365,8 @@ public final class ObsForegroundService extends Service {
             return false;
         }
         final Context app = ctx.getApplicationContext();
-        if (!appIsForeground() && instance == null && (cameraSourceActive || microphoneSourceActive)) {
+        if (!appIsForeground() && instance == null && actionFlags == 0 && "capturing".equals(state)
+                && (cameraSourceActive || microphoneSourceActive)) {
             lastError = "Capture foreground service start deferred until app is foreground";
             return false;
         }
@@ -568,6 +569,9 @@ public final class ObsForegroundService extends Service {
         } else if (pending != null) {
             Log.e(TAG, "切换为 MEDIA_PROJECTION 前台服务类型失败，授权流程中止");
             releaseProjectionForeground(getApplicationContext());
+        }
+        if (!promoted) {
+            return START_NOT_STICKY;
         }
         return START_STICKY;
     }

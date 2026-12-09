@@ -41,6 +41,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.obsproject.studio.R;
+
 import java.util.Locale;
 
 public final class ObsFloatingControlsHost {

@@ -19,6 +19,7 @@ public final class ObsProjectionConsentActivity extends Activity {
 
     /** 本实例出生时的那一代。 */
     private int myGen = 0;
+    private boolean resultDelivered = false;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -49,8 +50,17 @@ public final class ObsProjectionConsentActivity extends Activity {
     protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
         if (req == REQUEST_CODE) {
+            resultDelivered = true;
             ObsProjectionHost.onConsentActivityResult(getApplicationContext(), myGen, result, data);
         }
         finish(); // 透明代理，交完手就走（后续那一步用的是静态字段）
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isFinishing() && !resultDelivered) {
+            ObsProjectionHost.abortConsent(myGen);
+        }
+        super.onDestroy();
     }
 }
