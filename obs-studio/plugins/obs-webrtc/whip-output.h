@@ -8,6 +8,7 @@
 
 #include <string>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -15,10 +16,11 @@
 #include <rtc/rtc.hpp>
 
 struct videoLayerState {
-	uint16_t sequenceNumber;
-	uint32_t rtpTimestamp;
-	int64_t lastVideoTimestamp;
-	uint32_t ssrc;
+	uint16_t sequenceNumber = 0;
+	uint32_t rtpTimestamp = 0;
+	int64_t lastVideoTimestamp = 0;
+	bool hasLastVideoTimestamp = false;
+	uint32_t ssrc = 0;
 	std::string rid;
 };
 
@@ -45,7 +47,7 @@ private:
 	void SendDelete();
 	void StopThread(bool signal);
 	void ParseLinkHeader(std::string linkHeader, std::vector<rtc::IceServer> &iceServers);
-	void Send(void *data, uintptr_t size, uint64_t duration, std::shared_ptr<rtc::Track> track,
+	void Send(void *data, uintptr_t size, int64_t duration, std::shared_ptr<rtc::Track> track,
 		  std::shared_ptr<rtc::RtcpSrReporter> rtcp_sr_reporter);
 
 	obs_output_t *output;
@@ -58,6 +60,7 @@ private:
 
 	std::mutex start_stop_mutex;
 	std::thread start_stop_thread;
+	std::mutex media_mutex;
 
 	uint32_t base_ssrc;
 	std::shared_ptr<rtc::PeerConnection> peer_connection;
@@ -72,6 +75,7 @@ private:
 	std::atomic<int> connect_time_ms;
 	int64_t start_time_ns;
 	int64_t last_audio_timestamp;
+	bool has_audio_timestamp;
 };
 
 void register_whip_output();

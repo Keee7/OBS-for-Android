@@ -157,7 +157,8 @@ WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	  total_bytes_sent(0),
 	  connect_time_ms(0),
 	  start_time_ns(0),
-	  last_audio_timestamp(0)
+	  last_audio_timestamp(0),
+	  has_audio_timestamp(false)
 {
 }
 
@@ -175,29 +176,41 @@ bool WHIPOutput::Start()
 {
 	std::lock_guard<std::mutex> l(start_stop_mutex);
 
-	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
-		auto encoder = obs_output_get_video_encoder2(output, idx);
-		if (encoder == nullptr) {
-			break;
-		}
-
-		auto v = std::make_shared<videoLayerState>();
-		// base_ssrc is ssrc for audio track. We do `+ 1` for the video, then idx for each Simulcast layer.
-		v->ssrc = base_ssrc + 1 + idx;
-		v->rid = std::to_string(idx);
-		videoLayerStates[encoder] = v;
-	}
-
-	if (!obs_output_can_begin_data_capture(output, 0)) {
-		return false;
-	}
-	if (!obs_output_initialize_encoders(output, 0)) {
-		return false;
-	}
-
 	if (start_stop_thread.joinable()) {
 		start_stop_thread.join();
 	}
+
+	{
+		std::lock_guard<std::mutex> ml(media_mutex);
+		videoLayerStates.clear();
+		last_audio_timestamp = 0;
+		has_audio_timestamp = false;
+
+		for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
+			auto encoder = obs_output_get_video_encoder2(output, idx);
+			if (encoder == nullptr) {
+				break;
+			}
+
+			auto v = std::make_shared<videoLayerState>();
+			// base_ssrc is ssrc for audio track. We do `+ 1` for the video, then idx for each Simulcast layer.
+			v->ssrc = base_ssrc + 1 + idx;
+			v->rid = std::to_string(idx);
+			videoLayerStates[encoder] = v;
+		}
+	}
+
+	if (!obs_output_can_begin_data_capture(output, 0)) {
+		std::lock_guard<std::mutex> ml(media_mutex);
+		videoLayerStates.clear();
+		return false;
+	}
+	if (!obs_output_initialize_encoders(output, 0)) {
+		std::lock_guard<std::mutex> ml(media_mutex);
+		videoLayerStates.clear();
+		return false;
+	}
+
 	start_stop_thread = std::thread(&WHIPOutput::StartThread, this);
 
 	return true;
@@ -221,24 +234,32 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 		return;
 	}
 
-	if (audio_track && packet->type == OBS_ENCODER_AUDIO) {
-		int64_t duration = packet->dts_usec - last_audio_timestamp;
+	std::unique_lock<std::mutex> lock(media_mutex);
+
+	if (audio_track && audio_sr_reporter && packet->type == OBS_ENCODER_AUDIO) {
+		int64_t duration = has_audio_timestamp ? std::max<int64_t>(0, packet->dts_usec - last_audio_timestamp)
+						       : 0;
 		Send(packet->data, packet->size, duration, audio_track, audio_sr_reporter);
 		last_audio_timestamp = packet->dts_usec;
-	} else if (video_track && packet->type == OBS_ENCODER_VIDEO) {
+		has_audio_timestamp = true;
+	} else if (video_track && video_sr_reporter && packet->type == OBS_ENCODER_VIDEO) {
 		auto rtp_config = video_sr_reporter->rtpConfig;
-		auto videoLayerState = videoLayerStates[packet->encoder];
-		if (videoLayerState == nullptr) {
+		auto it = videoLayerStates.find(packet->encoder);
+		auto layerState = (it != videoLayerStates.end()) ? it->second : nullptr;
+		if (layerState == nullptr) {
+			lock.unlock();
 			Stop(false);
 			obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
 			return;
 		}
 
-		rtp_config->sequenceNumber = videoLayerState->sequenceNumber;
-		rtp_config->ssrc = videoLayerState->ssrc;
-		rtp_config->rid = videoLayerState->rid;
-		rtp_config->timestamp = videoLayerState->rtpTimestamp;
-		int64_t duration = packet->dts_usec - videoLayerState->lastVideoTimestamp;
+		rtp_config->sequenceNumber = layerState->sequenceNumber;
+		rtp_config->ssrc = layerState->ssrc;
+		rtp_config->rid = layerState->rid;
+		rtp_config->timestamp = layerState->rtpTimestamp;
+		int64_t duration = layerState->hasLastVideoTimestamp
+					   ? std::max<int64_t>(0, packet->dts_usec - layerState->lastVideoTimestamp)
+					   : 0;
 
 #ifdef __ANDROID__
 		std::vector<uint8_t> patched;
@@ -250,9 +271,10 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 		Send(packet->data, packet->size, duration, video_track, video_sr_reporter);
 #endif
 
-		videoLayerState->sequenceNumber = rtp_config->sequenceNumber;
-		videoLayerState->lastVideoTimestamp = packet->dts_usec;
-		videoLayerState->rtpTimestamp = rtp_config->timestamp;
+		layerState->sequenceNumber = rtp_config->sequenceNumber;
+		layerState->lastVideoTimestamp = packet->dts_usec;
+		layerState->hasLastVideoTimestamp = true;
+		layerState->rtpTimestamp = rtp_config->timestamp;
 	}
 }
 
@@ -632,7 +654,12 @@ bool WHIPOutput::Connect()
 		return false;
 	}
 
-	CURLU *url_builder = curl_url();
+	std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url_builder(curl_url(), &curl_url_cleanup);
+	if (!url_builder) {
+		do_log(LOG_ERROR, "Failed to allocate URL builder");
+		doCleanup(true);
+		return false;
+	}
 
 	// Parse Link headers to extract STUN/TURN server configuration URLs
 	std::vector<rtc::IceServer> iceServers;
@@ -661,15 +688,15 @@ bool WHIPOutput::Connect()
 			return false;
 		}
 
-		curl_url_set(url_builder, CURLUPART_URL, effective_url, 0);
-		curl_url_set(url_builder, CURLUPART_PATH, last_location_header.c_str(), 0);
-		curl_url_set(url_builder, CURLUPART_QUERY, "", 0);
+		curl_url_set(url_builder.get(), CURLUPART_URL, effective_url, 0);
+		curl_url_set(url_builder.get(), CURLUPART_PATH, last_location_header.c_str(), 0);
+		curl_url_set(url_builder.get(), CURLUPART_QUERY, "", 0);
 	} else {
-		curl_url_set(url_builder, CURLUPART_URL, last_location_header.c_str(), 0);
+		curl_url_set(url_builder.get(), CURLUPART_URL, last_location_header.c_str(), 0);
 	}
 
 	char *url = nullptr;
-	CURLUcode rc = curl_url_get(url_builder, CURLUPART_URL, &url, CURLU_NO_DEFAULT_PORT);
+	CURLUcode rc = curl_url_get(url_builder.get(), CURLUPART_URL, &url, CURLU_NO_DEFAULT_PORT);
 	if (rc) {
 		do_log(LOG_ERROR, "WHIP server provided a invalid resource URL via the Location header");
 		doCleanup(true);
@@ -679,7 +706,7 @@ bool WHIPOutput::Connect()
 	resource_url = url;
 	curl_free(url);
 	do_log(LOG_DEBUG, "WHIP Resource URL is: %s", resource_url.c_str());
-	curl_url_cleanup(url_builder);
+	url_builder.reset();
 
 #ifdef DEBUG_SDP
 	do_log(LOG_DEBUG, "Answer SDP:\n%s", read_buffer.c_str());
@@ -699,8 +726,8 @@ bool WHIPOutput::Connect()
 		}
 	}
 
-	rtc::Description answer(response, "answer");
 	try {
+		rtc::Description answer(response, "answer");
 		peer_connection->setRemoteDescription(answer);
 	} catch (const std::invalid_argument &err) {
 		do_log(LOG_ERROR, "WHIP server responded with invalid SDP: %s", err.what());
@@ -741,10 +768,22 @@ void WHIPOutput::StartThread()
 	}
 
 	if (!Connect()) {
-		peer_connection->close();
-		peer_connection = nullptr;
-		audio_track = nullptr;
-		video_track = nullptr;
+		std::shared_ptr<rtc::PeerConnection> pc;
+		{
+			std::lock_guard<std::mutex> ml(media_mutex);
+			pc = std::move(peer_connection);
+			audio_track = nullptr;
+			video_track = nullptr;
+			audio_sr_reporter = nullptr;
+			video_sr_reporter = nullptr;
+			videoLayerStates.clear();
+			last_audio_timestamp = 0;
+			has_audio_timestamp = false;
+		}
+		if (pc != nullptr) {
+			pc->onStateChange(nullptr);
+			pc->close();
+		}
 		return;
 	}
 
@@ -811,11 +850,22 @@ void WHIPOutput::SendDelete()
 
 void WHIPOutput::StopThread(bool signal)
 {
-	if (peer_connection != nullptr) {
-		peer_connection->close();
-		peer_connection = nullptr;
+	std::shared_ptr<rtc::PeerConnection> pc;
+	{
+		std::lock_guard<std::mutex> ml(media_mutex);
+		pc = std::move(peer_connection);
 		audio_track = nullptr;
 		video_track = nullptr;
+		audio_sr_reporter = nullptr;
+		video_sr_reporter = nullptr;
+		videoLayerStates.clear();
+		last_audio_timestamp = 0;
+		has_audio_timestamp = false;
+	}
+
+	if (pc != nullptr) {
+		pc->onStateChange(nullptr);
+		pc->close();
 	}
 
 	SendDelete();
@@ -836,15 +886,16 @@ void WHIPOutput::StopThread(bool signal)
 	total_bytes_sent = 0;
 	connect_time_ms = 0;
 	start_time_ns = 0;
-	last_audio_timestamp = 0;
-	videoLayerStates.clear();
 }
 
-void WHIPOutput::Send(void *data, uintptr_t size, uint64_t duration, std::shared_ptr<rtc::Track> track,
+void WHIPOutput::Send(void *data, uintptr_t size, int64_t duration, std::shared_ptr<rtc::Track> track,
 		      std::shared_ptr<rtc::RtcpSrReporter> rtcp_sr_reporter)
 {
 	if (track == nullptr || !track->isOpen()) {
 		return;
+	}
+	if (duration < 0) {
+		duration = 0;
 	}
 
 	std::vector<rtc::byte> sample{(rtc::byte *)data, (rtc::byte *)data + size};
