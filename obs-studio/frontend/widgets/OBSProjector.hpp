@@ -27,11 +27,13 @@ private:
 
 	void mousePressEvent(QMouseEvent *event) override;
 	void mouseDoubleClickEvent(QMouseEvent *event) override;
+	void contextMenuEvent(QContextMenuEvent *event) override;
 #ifdef __ANDROID__
 	void mouseMoveEvent(QMouseEvent *event) override;
 	void mouseReleaseEvent(QMouseEvent *event) override;
 #endif
 	void closeEvent(QCloseEvent *event) override;
+	void ShowProjectorContextMenu(const QPoint &globalPos);
 
 	bool isAlwaysOnTop;
 	bool isAlwaysOnTopOverridden = false;

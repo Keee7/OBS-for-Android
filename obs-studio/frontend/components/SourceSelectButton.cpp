@@ -74,8 +74,6 @@ SourceSelectButton::SourceSelectButton(OBSWeakSource weak, QWidget *parent) : QA
 				    &SourceSelectButton::obsSourceRemoved, this);
 	signalHandlers.emplace_back(obs_source_get_signal_handler(source), "rename",
 				    &SourceSelectButton::obsSourceRenamed, this);
-
-	connect(this, &QAbstractButton::pressed, this, &SourceSelectButton::buttonPressed);
 }
 
 SourceSelectButton::~SourceSelectButton() {}
@@ -139,9 +137,10 @@ void SourceSelectButton::leaveEvent(QEvent *)
 	update();
 }
 
-void SourceSelectButton::buttonPressed()
+void SourceSelectButton::mousePressEvent(QMouseEvent *event)
 {
-	dragStartPosition = mapFromGlobal(QCursor::pos());
+	dragStartPosition = event->pos();
+	QAbstractButton::mousePressEvent(event);
 }
 
 void SourceSelectButton::obsSourceRemoved(void *data, calldata_t *)

@@ -70,6 +70,7 @@ private:
 	std::unique_ptr<OBSAndroidDisplay> androidDisplay;
 	QList<QPointer<QWidget>> androidWatchedAncestors;
 	bool androidSyncingGeometry = false;
+	bool androidPausedByWindowHide = false;
 	int androidExternalDisplayId = -1;
 	QSize androidExternalFallbackSize;
 	std::function<void()> androidExternalDismissed;

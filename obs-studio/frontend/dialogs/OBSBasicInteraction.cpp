@@ -420,13 +420,6 @@ bool OBSBasicInteraction::HandleMouseClickEvent(QMouseEvent *event)
 			suppressNextLeftRelease = false;
 			if (longPressTimer)
 				longPressTimer->stop();
-			if (insideSource && !twoFingerActive && event->type() == QEvent::MouseButtonPress &&
-			    event->source() != Qt::MouseEventNotSynthesized && longPressTimer) {
-				longPressWidgetPos = pos;
-				longPressRelX = mouseEvent.x;
-				longPressRelY = mouseEvent.y;
-				longPressTimer->start();
-			}
 		}
 	} else if (longPressTimer) {
 		longPressTimer->stop();

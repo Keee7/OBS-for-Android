@@ -68,13 +68,19 @@ void nativeSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint gene
 void nativePresentationSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surface, jint width, jint height,
 				      jint generation)
 {
-	std::lock_guard lock(targetsMutex);
-	const auto target = targets.find(id);
-	if (target == targets.end())
+	QPointer<QObject> ctx;
+	{
+		std::lock_guard lock(targetsMutex);
+		const auto target = targets.find(id);
+		if (target == targets.end())
+			return;
+		ctx = target->second.context;
+	}
+	if (!ctx)
 		return;
 
 	QMetaObject::invokeMethod(
-		target->second.context,
+		ctx.data(),
 		[id, surface = QJniObject(surface), width, height, generation] {
 			OBSAndroidDisplay *display;
 			{
@@ -91,13 +97,19 @@ void nativePresentationSurfaceChanged(JNIEnv *, jclass, jlong id, jobject surfac
 
 void nativePresentationDismissed(JNIEnv *, jclass, jlong id)
 {
-	std::lock_guard lock(targetsMutex);
-	const auto target = targets.find(id);
-	if (target == targets.end())
+	QPointer<QObject> ctx;
+	{
+		std::lock_guard lock(targetsMutex);
+		const auto target = targets.find(id);
+		if (target == targets.end())
+			return;
+		ctx = target->second.context;
+	}
+	if (!ctx)
 		return;
 
 	QMetaObject::invokeMethod(
-		target->second.context,
+		ctx.data(),
 		[id] {
 			OBSAndroidDisplay *display;
 			{

@@ -60,6 +60,11 @@ void OBSBasic::on_resetDocks_triggered(bool force)
 		}
 	}
 
+#ifdef __ANDROID__
+#define RESET_DOCKLIST(dockList)                       \
+	for (int i = dockList.size() - 1; i >= 0; i--) \
+		dockList[i]->setVisible(false);
+#else
 #define RESET_DOCKLIST(dockList)                                                                               \
 	for (int i = dockList.size() - 1; i >= 0; i--) {                                                       \
 		dockList[i]->setVisible(true);                                                                 \
@@ -67,6 +72,7 @@ void OBSBasic::on_resetDocks_triggered(bool force)
 		dockList[i]->move(frameGeometry().topLeft() + rect().center() - dockList[i]->rect().center()); \
 		dockList[i]->setVisible(false);                                                                \
 	}
+#endif
 
 	RESET_DOCKLIST(extraDocks)
 	RESET_DOCKLIST(extraCustomDocks)
@@ -129,33 +135,25 @@ void OBSBasic::on_lockDocks_toggled(bool lock)
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 渲染期把 dock 浮成独立原生窗口会销毁当前 Surface：makeCurrent() 拿不到
-	 * EGLSurface → QRhiGles2 初始化失败 → SIGSEGV（PORTING.md「浮动 dock 崩溃」），
-	 * 小屏上浮动后也找不回。仅去掉 Floatable，Movable/Closable 按上游原值保留；
-	 * 桌面不受影响。放在 mainFeatures 派生之前，几个主 dock 一并生效。 */
-	features &= ~QDockWidget::DockWidgetFloatable;
+	/* 渲染期把 dock 浮成或原生拖拽成独立原生窗口会销毁当前 Surface：makeCurrent() 拿不到
+	 * EGLSurface → QRhiGles2 初始化失败 → SIGSEGV（PORTING.md「浮动 dock 崩溃」）。
+	 * Qt 的原生拖拽即使禁用 DockWidgetFloatable 仍会分离临时原生窗口，因此 Android 上
+	 * 统一对主 dock 与所有 extra/custom/browser dock 禁用 Floatable 和 Movable，主 dock
+	 * 走受控窗口内拖拽。 */
+	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
+	if (lock)
+		CancelAndroidDockDrag();
 #endif
 
 	QDockWidget::DockWidgetFeatures mainFeatures = features;
 	mainFeatures &= ~QDockWidget::QDockWidget::DockWidgetClosable;
-#ifdef __ANDROID__
-	// Main dock moves stay inside the Android window. Qt's usual drag detaches
-	// a temporary native window even with DockWidgetFloatable disabled.
-	mainFeatures &= ~QDockWidget::DockWidgetMovable;
-	if (lock)
-		CancelAndroidDockDrag();
-#endif
 
 	ui->scenesDock->setFeatures(mainFeatures);
 	ui->sourcesDock->setFeatures(mainFeatures);
 	ui->mixerDock->setFeatures(mainFeatures);
 	ui->transitionsDock->setFeatures(mainFeatures);
 	controlsDock->setFeatures(mainFeatures);
-#ifdef __ANDROID__
-	statsDock->setFeatures(features & ~QDockWidget::DockWidgetMovable);
-#else
 	statsDock->setFeatures(features);
-#endif
 
 	for (int i = extraDocks.size() - 1; i >= 0; i--) {
 		extraDocks[i]->setFeatures(features);
@@ -192,8 +190,8 @@ void OBSBasic::AddDockWidget(QDockWidget *dock, Qt::DockWidgetArea area, bool ex
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上不给新增 dock 浮动能力。 */
-	features &= ~QDockWidget::DockWidgetFloatable;
+	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上禁用新增 dock 的浮动和原生拖拽。 */
+	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
 #endif
 
 	setupDockAction(dock);
@@ -266,8 +264,8 @@ void OBSBasic::AddCustomDockWidget(QDockWidget *dock)
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上不给新增 dock 浮动能力。 */
-	features &= ~QDockWidget::DockWidgetFloatable;
+	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上禁用自定义 dock 的浮动和原生拖拽。 */
+	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
 #endif
 
 	dock->setFeatures(features);

@@ -85,8 +85,10 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 #endif
 		if (!visible) {
 #ifdef __ANDROID__
-			if (display)
+			if (display && obs_display_enabled(display)) {
 				obs_display_set_enabled(display, false);
+				androidPausedByWindowHide = true;
+			}
 #elif !defined(_WIN32) && !defined(__APPLE__)
 			releaseDisplay();
 #endif
@@ -97,7 +99,10 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 			CreateDisplay();
 		} else {
 #ifdef __ANDROID__
-			obs_display_set_enabled(display, true);
+			if (androidPausedByWindowHide) {
+				obs_display_set_enabled(display, true);
+				androidPausedByWindowHide = false;
+			}
 #endif
 			QSize size = GetPixelSize(this);
 			obs_display_resize(display, size.width(), size.height());
@@ -105,6 +110,10 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 	};
 
 	auto screenChanged = [this](QScreen *) {
+#ifdef __ANDROID__
+		if (androidExternalDisplayId >= 0)
+			return;
+#endif
 		CreateDisplay();
 
 		if (display) {
@@ -229,6 +238,7 @@ void OBSQTDisplay::CreateDisplay()
 	info.zsformat = GS_ZS_NONE;
 	info.window.surface = nativeWindow;
 	display = obs_display_create(&info, backgroundColor);
+	androidPausedByWindowHide = false;
 	ANativeWindow_release(nativeWindow);
 	if (!display)
 		return;
@@ -291,6 +301,8 @@ void OBSQTDisplay::resizeEvent(QResizeEvent *event)
 	QWidget::resizeEvent(event);
 
 #ifdef __ANDROID__
+	if (androidExternalDisplayId >= 0)
+		return;
 	SyncAndroidWindowGeometry();
 #endif
 	CreateDisplay();

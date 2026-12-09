@@ -14,6 +14,7 @@
 #include <qt-wrappers.hpp>
 
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QMouseEvent>
 #include <QScreen>
 #include <QWindow>
@@ -166,11 +167,8 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	}
 
 #ifdef __ANDROID__
-	if (IsAndroidExternalDisplay()) {
-		if (GetDisplay())
-			addDrawCallback();
+	if (IsAndroidExternalDisplay())
 		return;
-	}
 #endif
 
 	show();
@@ -408,38 +406,47 @@ void OBSProjector::mouseDoubleClickEvent(QMouseEvent *event)
 	}
 }
 
+void OBSProjector::ShowProjectorContextMenu(const QPoint &globalPos)
+{
+	QMenu *projectorMenu = new QMenu(QTStr("Fullscreen"));
+	OBSBasic::AddProjectorMenuMonitors(projectorMenu, this, &OBSProjector::OpenFullScreenProjector);
+
+	QMenu popup(this);
+	popup.addMenu(projectorMenu);
+
+	if (GetMonitor() > -1) {
+		popup.addAction(QTStr("Windowed"), this, &OBSProjector::OpenWindowedProjector);
+
+	} else if (!this->isMaximized()) {
+		popup.addAction(QTStr("Projector.ResizeWindowToContent"), this, &OBSProjector::ResizeToContent);
+	}
+
+	QAction *alwaysOnTopButton = new QAction(QTStr("Basic.MainMenu.View.AlwaysOnTop"), this);
+	alwaysOnTopButton->setCheckable(true);
+	alwaysOnTopButton->setChecked(isAlwaysOnTop);
+
+	connect(alwaysOnTopButton, &QAction::toggled, this, &OBSProjector::AlwaysOnTopToggled);
+
+	popup.addAction(alwaysOnTopButton);
+
+	popup.addAction(QTStr("Close"), this, &OBSProjector::EscapeTriggered);
+	/* 使用事件自带全局坐标而非 QCursor::pos()：Android 上触摸不更新光标缓存，
+	 * 且桌面端鼠标/上下文菜单事件全局坐标与光标一致。 */
+	popup.exec(globalPos);
+}
+
+void OBSProjector::contextMenuEvent(QContextMenuEvent *event)
+{
+	ShowProjectorContextMenu(event->globalPos());
+	event->accept();
+}
+
 void OBSProjector::mousePressEvent(QMouseEvent *event)
 {
 	OBSQTDisplay::mousePressEvent(event);
 
 	if (event->button() == Qt::RightButton) {
-		QMenu *projectorMenu = new QMenu(QTStr("Fullscreen"));
-		OBSBasic::AddProjectorMenuMonitors(projectorMenu, this, &OBSProjector::OpenFullScreenProjector);
-
-		QMenu popup(this);
-		popup.addMenu(projectorMenu);
-
-		if (GetMonitor() > -1) {
-			popup.addAction(QTStr("Windowed"), this, &OBSProjector::OpenWindowedProjector);
-
-		} else if (!this->isMaximized()) {
-			popup.addAction(QTStr("Projector.ResizeWindowToContent"), this, &OBSProjector::ResizeToContent);
-		}
-
-		QAction *alwaysOnTopButton = new QAction(QTStr("Basic.MainMenu.View.AlwaysOnTop"), this);
-		alwaysOnTopButton->setCheckable(true);
-		alwaysOnTopButton->setChecked(isAlwaysOnTop);
-
-		connect(alwaysOnTopButton, &QAction::toggled, this, &OBSProjector::AlwaysOnTopToggled);
-
-		popup.addAction(alwaysOnTopButton);
-
-		popup.addAction(QTStr("Close"), this, &OBSProjector::EscapeTriggered);
-		/* 用这发右键自己的全局坐标，不用 QCursor::pos()：Android 上触摸不更新那个光标缓存、
-		 * setPos 又是空操作（19:03 实测 setPos(533,333) 后 pos() 仍是上一次 tap 的 377,279），
-		 * 菜单会弹到手指之外去 —— 而这个菜单是投影仪唯一能触摸关掉它的入口。
-		 * 桌面端鼠标按下点 == 光标点，语义不变。 */
-		popup.exec(event->globalPosition().toPoint());
+		ShowProjectorContextMenu(event->globalPosition().toPoint());
 	} else if (event->button() == Qt::LeftButton) {
 #ifdef __ANDROID__
 		if (IsAndroidWindowedMovable()) {
@@ -791,7 +798,7 @@ void OBSProjector::RenameProjector(QString oldName, QString newName)
 
 void OBSProjector::OpenFullScreenProjector()
 {
-	if (!isFullScreen()) {
+	if (!isFullScreen() && savedMonitor == -1) {
 		prevGeometry = geometry();
 	}
 

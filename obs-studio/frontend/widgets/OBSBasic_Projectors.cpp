@@ -151,14 +151,6 @@ QList<QString> OBSBasic::GetProjectorMenuMonitorsFormatted()
 					   QString::number(screenGeometry.x()), QString::number(screenGeometry.y()));
 		projectorsFormatted.push_back(str);
 	}
-#ifdef __ANDROID__
-	const QList<ObsAndroidExternalDisplay> extDisplays = obsAndroidExternalDisplays();
-	for (const auto &ext : extDisplays) {
-		QString str = QString("%1 (HDMI/DP): %2x%3")
-				      .arg(ext.name, QString::number(ext.width), QString::number(ext.height));
-		projectorsFormatted.push_back(str);
-	}
-#endif
 	return projectorsFormatted;
 }
 

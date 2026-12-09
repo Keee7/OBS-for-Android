@@ -353,7 +353,9 @@ bool OBSStudioAPI::obs_frontend_add_dock_by_id(const char *id, const char *title
 	main->AddDockWidget(dock, Qt::RightDockWidgetArea);
 
 	dock->setVisible(false);
+#ifndef __ANDROID__
 	dock->setFloating(true);
+#endif
 
 	return true;
 }
