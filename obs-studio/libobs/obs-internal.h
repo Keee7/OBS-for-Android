@@ -864,6 +864,9 @@ struct obs_source {
 	uint64_t last_sys_timestamp;
 	uint64_t async_target_buffer_ns;
 	uint64_t async_max_latency_ns;
+#ifdef __ANDROID__
+	struct android_uvc_cadence *android_uvc_cadence;
+#endif
 	bool async_rendered;
 
 	/* audio */

@@ -876,6 +876,9 @@ static void obs_source_destroy_defer(struct obs_source *source)
 		bfree((void *)source->info.unversioned_id);
 	}
 
+#ifdef __ANDROID__
+	bfree(source->android_uvc_cadence);
+#endif
 	bfree(source);
 }
 
@@ -1364,6 +1367,85 @@ void process_media_actions(obs_source_t *source)
 	}
 }
 
+#ifdef __ANDROID__
+struct android_uvc_cadence {
+	uint64_t start, selected, empty, waiting, skipped, catchup_skipped;
+	uint32_t delay_us[320];
+	uint16_t delay_count;
+	bool valid, showing, active, has_data;
+};
+
+static uint32_t uvc_compute_p95_us(uint32_t *samples, uint16_t count)
+{
+	if (!samples || count == 0)
+		return 0;
+	for (uint16_t i = 1; i < count; i++) {
+		uint32_t key = samples[i];
+		int j = (int)i - 1;
+		while (j >= 0 && samples[j] > key) {
+			samples[j + 1] = samples[j];
+			j--;
+		}
+		samples[j + 1] = key;
+	}
+	uint16_t idx = (uint16_t)(((uint32_t)(count - 1) * 95U) / 100U);
+	return samples[idx];
+}
+
+static void android_uvc_cadence_record(obs_source_t *source, uint64_t sys_time, size_t queued_before,
+				       size_t catchup_dropped)
+{
+	struct android_uvc_cadence *c = source->android_uvc_cadence;
+	if (!c) {
+		c = bzalloc(sizeof(*c));
+		source->android_uvc_cadence = c;
+	}
+	const bool showing = os_atomic_load_long(&source->show_refs) != 0;
+	const bool active = os_atomic_load_long(&source->activate_refs) != 0;
+	const bool has_data = source->async_active;
+	if (!c->valid || sys_time < c->start || showing != c->showing || active != c->active ||
+	    has_data != c->has_data) {
+		c->valid = true;
+		c->start = sys_time;
+		c->selected = c->empty = c->waiting = c->skipped = c->catchup_skipped = 0;
+		c->delay_count = 0;
+		c->showing = showing;
+		c->active = active;
+		c->has_data = has_data;
+	}
+	const size_t selected = source->cur_async_frame ? 1 : 0;
+	const size_t total_removed =
+		queued_before >= source->async_frames.num + selected ? queued_before - source->async_frames.num - selected
+								     : 0;
+	const size_t cadence_skipped = total_removed >= catchup_dropped ? total_removed - catchup_dropped : 0;
+	c->selected += selected;
+	c->empty += !selected && !queued_before;
+	c->waiting += !selected && queued_before;
+	c->skipped += cadence_skipped;
+	c->catchup_skipped += catchup_dropped;
+	if (source->cur_async_frame && c->delay_count < 320) {
+		const uint64_t fts = source->cur_async_frame->timestamp;
+		const uint64_t delay_us = sys_time > fts ? (sys_time - fts) / 1000ULL : 0ULL;
+		c->delay_us[c->delay_count++] = delay_us > UINT32_MAX ? UINT32_MAX : (uint32_t)delay_us;
+	}
+	if (sys_time - c->start >= 5000000000ULL) {
+		const uint32_t delay_p95_us = uvc_compute_p95_us(c->delay_us, c->delay_count);
+		const unsigned target_ms = (unsigned)(source->async_target_buffer_ns / 1000000ULL);
+		const unsigned budget_ms = (unsigned)(source->async_max_latency_ns / 1000000ULL);
+		blog(LOG_INFO,
+		     "uvc: event=cadence_select selected=%llu no_frame_empty=%llu no_frame_waiting=%llu "
+		     "skipped=%llu catchup_skipped=%llu queued=%zu delay_p95_us=%u target_ms=%u budget_ms=%u "
+		     "showing=%d active=%d async_active=%d",
+		     (unsigned long long)c->selected, (unsigned long long)c->empty, (unsigned long long)c->waiting,
+		     (unsigned long long)c->skipped, (unsigned long long)c->catchup_skipped, source->async_frames.num,
+		     delay_p95_us, target_ms, budget_ms, showing, active, has_data);
+		c->start = sys_time;
+		c->selected = c->empty = c->waiting = c->skipped = c->catchup_skipped = 0;
+		c->delay_count = 0;
+	}
+}
+#endif
+
 static void async_tick(obs_source_t *source)
 {
 	uint64_t sys_time = obs->video.video_time;
@@ -1378,10 +1460,19 @@ static void async_tick(obs_source_t *source)
 			source->cur_async_frame = NULL;
 		}
 
+		size_t catchup_dropped = 0;
+#ifdef __ANDROID__
+		const bool uvc_cadence = strcmp(source->info.id, "android_video_input") == 0;
+		const size_t queued_before = uvc_cadence ? source->async_frames.num : 0;
+#endif
 		if (source->async_max_latency_ns > 0 && !source->async_unbuffered)
-			source->cur_async_frame = get_closest_frame_bounded(source, sys_time, NULL);
+			source->cur_async_frame = get_closest_frame_bounded(source, sys_time, &catchup_dropped);
 		else
 			source->cur_async_frame = get_closest_frame(source, sys_time);
+#ifdef __ANDROID__
+		if (uvc_cadence)
+			android_uvc_cadence_record(source, sys_time, queued_before, catchup_dropped);
+#endif
 	}
 
 	source->last_sys_timestamp = sys_time;
