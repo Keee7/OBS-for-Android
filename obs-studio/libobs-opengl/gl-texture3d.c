@@ -18,12 +18,20 @@
 #include "gl-subsystem.h"
 
 static bool gl_init_volume(GLenum type, uint32_t num_levels, GLenum format, GLint internal_format, bool compressed,
-			   uint32_t width, uint32_t height, uint32_t depth, const uint8_t *const **p_data)
+			   uint32_t width, uint32_t height, uint32_t depth, const uint8_t *const **p_data, bool swap_rb)
 {
 	bool success = true;
 	const uint8_t *const *data = p_data ? *p_data : NULL;
+	uint8_t *swap_buf = NULL;
 	uint32_t i;
 	const uint32_t bpp = gs_get_format_bpp(format);
+
+#if defined(__ANDROID__)
+	if (swap_rb && data && !compressed)
+		swap_buf = bmalloc((size_t)width * height * depth * 4);
+#else
+	UNUSED_PARAMETER(swap_rb);
+#endif
 
 	for (i = 0; i < num_levels; i++) {
 		if (compressed) {
@@ -34,8 +42,15 @@ static bool gl_init_volume(GLenum type, uint32_t num_levels, GLenum format, GLin
 				success = false;
 
 		} else {
+			const uint8_t *vol_data = data ? *data : NULL;
+#if defined(__ANDROID__)
+			if (swap_buf && vol_data) {
+				gl_swap_rb_bgra(swap_buf, vol_data, (size_t)width * height * depth);
+				vol_data = swap_buf;
+			}
+#endif
 			glTexImage3D(GL_TEXTURE_3D, i, internal_format, width, height, depth, 0, format, type,
-				     data ? *data : NULL);
+				     vol_data);
 			if (!gl_success("glTexImage3D"))
 				success = false;
 		}
@@ -51,6 +66,7 @@ static bool gl_init_volume(GLenum type, uint32_t num_levels, GLenum format, GLin
 			depth /= 2;
 	}
 
+	bfree(swap_buf);
 	if (data)
 		*p_data = data;
 	return success;
@@ -69,7 +85,8 @@ static bool upload_texture_3d(struct gs_texture_3d *tex, const uint8_t *const *d
 		return false;
 
 	success = gl_init_volume(tex->base.gl_type, num_levels, tex->base.gl_format, tex->base.gl_internal_format,
-				 compressed, tex->width, tex->height, tex->depth, &data);
+				 compressed, tex->width, tex->height, tex->depth, &data,
+				 gs_format_needs_rb_swap(tex->base.format));
 
 	if (!gl_tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, num_levels - 1))
 		success = false;
@@ -129,11 +146,10 @@ gs_texture_t *device_voltexture_create(gs_device_t *device, uint32_t width, uint
 	tex->base.type = GS_TEXTURE_3D;
 	tex->base.format = color_format;
 	tex->base.levels = levels;
-	/* 故意不用 convert_gs_upload_format：gl_init_volume 没有换序参数，而 3D 纹理唯一的调用者
-	 * （obs-filters/color-grade-filter）只请求 GS_RGBA 与 GS_RGBA16F。真出现 BGRA 音量纹理时，
-	 * format=GL_BGRA_EXT 配 sized internal format 会被 GLES 驱动直接拒成 INVALID_OPERATION，
-	 * 也就是显式失败而不是静默错色。 */
-	tex->base.gl_format = convert_gs_format(color_format);
+	/* PNG LUT（color-grade-filter）经 gs_image_file 解码后为 GS_BGRA，在 GLES 上必须用
+	 * convert_gs_upload_format(GL_RGBA) 并在 gl_init_volume 中执行 R/B 交换，否则
+	 * glTexImage3D(GL_SRGB8_ALPHA8, GL_BGRA_EXT) 会返回 GL_INVALID_OPERATION(0x502)。 */
+	tex->base.gl_format = convert_gs_upload_format(color_format);
 	tex->base.gl_internal_format = internal_format;
 	tex->base.gl_type = get_gl_format_type(color_format);
 	tex->base.gl_target = GL_TEXTURE_3D;
@@ -159,7 +175,7 @@ gs_texture_t *device_voltexture_create(gs_device_t *device, uint32_t width, uint
 
 		bool compressed = gs_is_compressed_format(tex->base.format);
 		bool did_init = gl_init_volume(tex->base.gl_type, 1, tex->base.gl_format, tex->base.gl_internal_format,
-					       compressed, tex->width, tex->height, tex->depth, NULL);
+					       compressed, tex->width, tex->height, tex->depth, NULL, false);
 		did_init = gl_tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, 0);
 
 		bool did_unbind = gl_bind_texture(GL_TEXTURE_3D, 0);
