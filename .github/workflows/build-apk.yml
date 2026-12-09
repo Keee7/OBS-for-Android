@@ -222,15 +222,47 @@ jobs:
         if: |
           github.event_name != 'pull_request' &&
           github.event_name != 'schedule' &&
-          (github.event_name != 'workflow_dispatch' || inputs.sign)
+          (github.event_name != 'workflow_dispatch' || inputs.sign || inputs.create_release)
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
         run: |
           set -euo pipefail
+          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_CREATE_RELEASE:-false}" = "true" ] && [ "${INPUT_SIGN:-false}" != "true" ]; then
+            echo "FATAL: 手动发布 Release（create_release=true）必须同时勾选 sign=true" >&2
+            exit 1
+          fi
+          if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
+            RELEASE_TAG=""
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+            elif [ -n "${INPUT_RELEASE_TAG:-}" ]; then
+              RELEASE_TAG="$INPUT_RELEASE_TAG"
+            else
+              VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
+              [ -n "$VER_NAME" ] && RELEASE_TAG="v$VER_NAME"
+            fi
+            if [ -z "$RELEASE_TAG" ]; then
+              echo "FATAL: 无法解析本次 Release 的 tag 名" >&2
+              exit 1
+            fi
+            if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+              PEEL_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG^{}" | awk '{print $1}')"
+              DIRECT_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | awk '{print $1}')"
+              EXISTING_SHA="${PEEL_SHA:-$DIRECT_SHA}"
+              if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+                echo "FATAL: 远端 tag '$RELEASE_TAG' 已指向 $EXISTING_SHA，与当前构建提交 $GITHUB_SHA 不一致" >&2
+                exit 1
+              fi
+            fi
+          fi
           if [ -z "${KEYSTORE_B64:-}" ]; then
             if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
               echo "FATAL: 发版构建（tag / create_release）必须配置 ANDROID_KEYSTORE_BASE64 等签名 Secrets" >&2
@@ -302,6 +334,19 @@ jobs:
                 RELEASE_TAG="v$VER_NAME"
               fi
             fi
+            if [ -z "$RELEASE_TAG" ]; then
+              echo "FATAL: 无法解析本次 Release 的 tag 名" >&2
+              exit 1
+            fi
+            if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+              PEEL_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG^{}" | awk '{print $1}')"
+              DIRECT_SHA="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" | awk '{print $1}')"
+              EXISTING_SHA="${PEEL_SHA:-$DIRECT_SHA}"
+              if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" != "$GITHUB_SHA" ]; then
+                echo "FATAL: 远端 tag '$RELEASE_TAG' 已指向 $EXISTING_SHA，与当前构建提交 $GITHUB_SHA 不一致" >&2
+                exit 1
+              fi
+            fi
           fi
           {
             echo "path=$APK_FILE"
@@ -347,6 +392,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.apk.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           files: ${{ steps.apk.outputs.path }}
           generate_release_notes: true
           body: |

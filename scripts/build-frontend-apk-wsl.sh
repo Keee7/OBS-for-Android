@@ -179,13 +179,14 @@ if [ -z "$LIBDATACHANNEL_SOURCE" ]; then
     [ -f "$d/CMakeLists.txt" ] && LIBDATACHANNEL_SOURCE="$d"
   done
 fi
-WEBRTC_CMAKE_ARGS=()
-if [ -n "$LIBDATACHANNEL_SOURCE" ] && [ -f "$LIBDATACHANNEL_SOURCE/CMakeLists.txt" ]; then
-  WEBRTC_CMAKE_ARGS=(
-    -DENABLE_WEBRTC=ON
-    "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$LIBDATACHANNEL_SOURCE"
-  )
+if [ -z "$LIBDATACHANNEL_SOURCE" ] || [ ! -f "$LIBDATACHANNEL_SOURCE/CMakeLists.txt" ]; then
+  echo "FATAL: 未找到 WHIP 所需的 libdatachannel 源码；请设置 OBS_ANDROID_LIBDATACHANNEL_SOURCE 或放到 $ROOT/../build-tools/sources/libdatachannel*" >&2
+  exit 1
 fi
+WEBRTC_CMAKE_ARGS=(
+  -DENABLE_WEBRTC=ON
+  "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$LIBDATACHANNEL_SOURCE"
+)
 if [ -d "$ROOT/deps-android/prebuilt/$ABI/lib/cmake/OpenSSL" ]; then
   WEBRTC_CMAKE_ARGS+=("-DOpenSSL_DIR=$ROOT/deps-android/prebuilt/$ABI/lib/cmake/OpenSSL")
 fi
@@ -251,10 +252,7 @@ PKG_ARGS=(
 if [ "$SKIP_VERIFY" = "1" ]; then
   PKG_ARGS+=(--skip-lint)
 else
-  PKG_ARGS+=(--verify-unsigned --require-nondebuggable)
-  if [ ${#WEBRTC_CMAKE_ARGS[@]} -gt 0 ] && [ -n "$LIBDATACHANNEL_SOURCE" ] && [ -f "$LIBDATACHANNEL_SOURCE/CMakeLists.txt" ]; then
-    PKG_ARGS+=(--require-whip)
-  fi
+  PKG_ARGS+=(--verify-unsigned --require-whip --require-nondebuggable)
 fi
 python3 "${PKG_ARGS[@]}" || exit 1
 

@@ -259,7 +259,9 @@ if (!$ldcSource) {
         Sort-Object { Get-VersionSortKey $_.Name } -Descending | Select-Object -First 1
     if ($ldcDir) { $ldcSource = $ldcDir.FullName }
 }
-$hasLdc = [bool]($ldcSource -and (Test-Path -LiteralPath (Join-Path $ldcSource 'CMakeLists.txt') -PathType Leaf))
+if (!$ldcSource -or !(Test-Path -LiteralPath (Join-Path $ldcSource 'CMakeLists.txt') -PathType Leaf)) {
+    throw "Required libdatachannel source for WHIP not found. Set OBS_ANDROID_LIBDATACHANNEL_SOURCE or place libdatachannel* under '$tools/sources'."
+}
 $opensslDir = ''
 $prefixOpenSsl = Join-Path $prefix 'lib/cmake/OpenSSL'
 if (Test-Path -LiteralPath $prefixOpenSsl -PathType Container) {
@@ -282,15 +284,13 @@ if (!$needConfigure) {
         'OBS_ANDROID_COMPILE_SDK_VERSION' = "$CompileSdkVersion"
         'OBS_ANDROID_WEBSOCKET_SOURCE' = Normalize-CachePath $wsSource
         'OBS_ANDROID_WEBSOCKET_DEPS_DIR' = Normalize-CachePath $wsDepsDir
+        'OBS_ANDROID_LIBDATACHANNEL_SOURCE' = Normalize-CachePath $ldcSource
         'CMAKE_PREFIX_PATH' = "$(Normalize-CachePath $prefix);$(Normalize-CachePath $qt)"
         'CMAKE_TOOLCHAIN_FILE' = Normalize-CachePath "$ndk/build/cmake/android.toolchain.cmake"
         'ANDROID_SDK_ROOT' = Normalize-CachePath $sdk
         'CMAKE_MAKE_PROGRAM' = Normalize-CachePath $ninja
         'CMAKE_C_COMPILER_LAUNCHER' = $expectedCcache
         'CMAKE_CXX_COMPILER_LAUNCHER' = $expectedCcache
-    }
-    if ($hasLdc) {
-        $expectedCache['OBS_ANDROID_LIBDATACHANNEL_SOURCE'] = Normalize-CachePath $ldcSource
     }
     if ($opensslDir) {
         $expectedCache['OpenSSL_DIR'] = Normalize-CachePath $opensslDir
@@ -317,9 +317,7 @@ if ($needConfigure) {
     $argsConfigure += "-DOBS_ANDROID_COMPILE_SDK_VERSION=$CompileSdkVersion"
     $argsConfigure += "-DOBS_ANDROID_PACKAGE_NAME=$packageId", "-DOBS_ANDROID_PACKAGE_SOURCE_DIR=$($packageSource.Replace('\','/'))"
     $argsConfigure += '-DENABLE_WEBSOCKET=ON', "-DOBS_ANDROID_WEBSOCKET_SOURCE=$($wsSource.Replace('\','/'))", "-DOBS_ANDROID_WEBSOCKET_DEPS_DIR=$($wsDepsDir.Replace('\','/'))"
-    if ($hasLdc) {
-        $argsConfigure += '-DENABLE_WEBRTC=ON', "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$($ldcSource.Replace('\','/'))"
-    }
+    $argsConfigure += '-DENABLE_WEBRTC=ON', "-DOBS_ANDROID_LIBDATACHANNEL_SOURCE=$($ldcSource.Replace('\','/'))"
     if ($opensslDir) {
         $argsConfigure += "-DOpenSSL_DIR=$($opensslDir.Replace('\','/'))"
     }
@@ -382,8 +380,7 @@ if ($Action -in @('package','all')) {
             '--native-dir', $build, '--expected-package', $packageId,
             '--aapt', "$sdk/build-tools/$BuildToolsVersion/aapt.exe",
             '--readelf', "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe",
-            '--require-nondebuggable')
-        if ($hasLdc) { $verifyArgs += '--require-whip' }
+            '--require-whip', '--require-nondebuggable')
         Invoke-BuildTool $python $verifyArgs 'strict-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/qt-android-ime/verify-runtime-apk.py", $signed) 'qt-runtime-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/android-plugin-bundle.py", 'verify', $signed) 'plugin-bundle-apk.log'
