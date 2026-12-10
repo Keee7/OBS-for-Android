@@ -1698,6 +1698,8 @@ void OBSBasic::OBSInit()
 	ui->viewMenu->addSeparator();
 
 	connect(ui->viewMenu->menuAction(), &QAction::hovered, this, &OBSBasic::updateMultiviewProjectorMenu);
+	connect(ui->viewMenu, &QMenu::aboutToShow, this, &OBSBasic::updateMultiviewProjectorMenu);
+	connect(ui->multiviewProjectorMenu, &QMenu::aboutToShow, this, &OBSBasic::updateMultiviewProjectorMenu);
 	OBSBasic::updateMultiviewProjectorMenu();
 
 	ui->sources->UpdateIcons();
