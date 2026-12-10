@@ -4,14 +4,11 @@ Contributions of code, documentation, and device compatibility reports are welco
 
 ## 1. Filing Issues
 
-Bug reports, feature ideas, and device compatibility notes are all welcome—no heavy template required:
+When reporting a bug, please include (**attaching logs is strongly recommended**):
 
-1. **What happened**: What you were trying to do and what went wrong (screenshots or screen recordings are very helpful).
-2. **Device & version**: Phone/tablet model, Android version, and APK version (e.g., `v0.3.1`, shown in **About**).
-3. **Logs (optional)**: Export a log inside OBS via **`☰` → Help (H) → Log Files** if convenient; **remember to strip stream keys, account tokens, or private paths before uploading**.
-
-> [!TIP]
-> You don't need to know chipset internals, codec names, or `adb logcat`—just describe what you ran into and we can follow up if more detail is needed.
+1. **Device & version**: Device model, Android version, and APK version (shown in **About**).
+2. **Steps & behavior**: How to reproduce and what went wrong (screenshots or recordings help).
+3. **OBS log (strongly recommended)**: Export via **`☰` → Help (H) → Log Files** (use **Last Log** after a crash); strip any URLs containing stream keys/tokens or private paths before uploading.
 
 ## 2. Pull Requests
 

@@ -11,13 +11,11 @@ Contributions via Issues and Pull Requests are welcome in both English and Chine
 
 ### Reporting Issues
 
-Bug reports, feature requests, and device compatibility feedback are all welcome—no strict template is required. Just describe what happened in plain words:
+When reporting a bug, please include (**attaching logs is strongly recommended**):
 
-1. **What happened**: What you tried to do and what went wrong (screenshots or screen recordings help a lot).
-2. **Device & version**: Phone/tablet model, Android version, and APK version (e.g., `v0.3.1`, visible in **About**).
-3. **Logs (optional)**: If convenient, export a log via **`☰` → Help → Log Files** inside OBS. **Please remove stream keys, tokens, or private paths before posting.**
-
-> Don't worry if you're unsure about technical details like chipset or codec names—sharing what you observed is plenty to get started.
+1. **Device & version**: Device model, Android version, and APK version (shown in **About**).
+2. **Steps & behavior**: How to reproduce and what went wrong (screenshots or recordings help).
+3. **OBS log (strongly recommended)**: Export via **`☰` → Help → Log Files** (use **Last Log** after a crash); strip any URLs containing stream keys/tokens or private paths before uploading.
 
 ### Code & Contribution Guidelines
 
@@ -35,13 +33,11 @@ Bug reports, feature requests, and device compatibility feedback are all welcome
 
 ### 问题反馈 (Reporting Issues)
 
-欢迎反馈 Bug、提出功能建议或分享设备兼容性情况，不需要严格套用复杂模板，用自己的话把问题说清楚即可：
+提交 Bug 时请提供以下信息（**强烈建议附上日志**）：
 
-1. **遇到了什么问题**：大致操作步骤与异常现象（有截图或录屏更好）。
-2. **设备与版本**：手机/平板型号、Android 系统版本、使用的安装包版本（如 `v0.3.1`，可在「关于」查看）。
-3. **日志（可选）**：如果方便，可在应用内通过 **`☰` → 帮助 → 日志文件** 导出日志。**上传前请记得删掉推流码（Stream Key）、账号 Token 等隐私信息。**
-
-> 不清楚芯片型号、编码器名称等技术细节也没关系，先发出来我们一起排查即可。
+1. **设备与版本**：机型、Android 版本、APK 版本号（可在「关于」查看）。
+2. **复现步骤与现象**：触发方式与异常表现（可附截图或录屏）。
+3. **OBS 日志（强烈建议）**：通过 **`☰` → 帮助 → 日志文件** 导出当前或上一次日志（闪退重启后选「上一次日志」）；上传前请检查并移除含密钥的 URL、Token 或私密路径。
 
 ### 贡献规范 (Code & PR Guidelines)
 
