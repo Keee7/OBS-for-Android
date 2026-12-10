@@ -19,8 +19,8 @@
 # 查 MediaCodec 硬件编码状态
 adb logcat -v threadtime -d -s 'OBS-MediaCodec:*'
 
-# 查屏幕采集、USB UVC、存储桥与界面状态
-adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-storage:*' 'OBS-display:*'
+# 查屏幕采集、USB UVC、浏览器、相机、NDI、保活与界面状态
+adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
 ```
 
 ## 3. 通过插件管理器排查可选模块
@@ -37,6 +37,6 @@ adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-storage:*' 'OBS-d
 
 如果怀疑某个特定硬件采集模块引起冲突，可在这里先关闭对应开关、点 **保存** 并重启 OBS 验证。
 
-## 4. 提交 Bug 时建议附带的信息
+## 4. 提交问题时建议附带的信息
 
-请附上设备型号、Android 系统版本、APK 版本号、场景来源配置、复现步骤，以及脱敏后的 OBS 日志片段（详见 [参与贡献](../project/contributing.md)）。
+写清楚**怎么操作会触发、出现了什么现象**，再顺手附上**手机型号、Android 版本、APK 版本号**与脱敏后的应用日志即可（详见 [参与贡献](../project/contributing.md)）。

@@ -7,7 +7,8 @@ Using **UVC Camera (Android USB)**, you can feed HDMI video from a Nintendo Swit
 ## 1. Connection & USB Permission
 
 1. Use a **USB 3.0 hub with Power Delivery (PD)** or a short direct cable so long broadcasts don't drain your battery or drop power on the capture card.
-2. Add **UVC Camera (Android USB)** and open **Properties**. If the device dropdown displays `(unauthorized)`, tap **Request USB Permission** and allow the system dialog.
+2. Ensure **Camera (`CAMERA`)** permission is granted to OBS (Android 9+ requires Camera permission before granting USB permission to UVC video devices; if denied on first launch, enable **Camera** under Android **Settings → Apps → OBS Studio → Permissions**).
+3. Add **UVC Camera (Android USB)** and open **Properties**. If the device dropdown displays `(unauthorized)`, tap **Request USB Permission** and allow the system dialog.
 
 ## 2. Capture Backend, Video Modes & Formats
 

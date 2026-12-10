@@ -15,7 +15,7 @@ OBS for Android 优先排在列表顶部的是 **MediaCodec 硬件编码器**，
 | **Android MediaCodec HEVC Main10** | 10-bit 硬件编码 | **Android 13+ 10-bit HDR** | 需先在 **高级 → 视频** 启用 `Rec. 2100` 且设备硬件支持，否则不可选。 |
 | **Android MediaCodec AV1** | 硬件编码 | 推流 & Hybrid MP4 录制 | 仅部分新款旗舰芯片提供硬件 AV1 编码器。 |
 | **Android MediaCodec VP9** | 硬件编码 | Hybrid MP4 本地录制 | 部分机型可用，主要用于本地高效压缩存档。 |
-| **软件 (x264)** | CPU 软编 | 硬件编码不可用时的兜底 | 功耗和发热显著高于 MediaCodec，建议配合 `ultrafast` 预设使用。 |
+| **软件 (x264)** | CPU 软编 | 硬件编码不可用时的兜底 | 功耗和发热明显高于 MediaCodec，建议配合 `ultrafast` 预设使用。 |
 | **Software HEVC (x265)** / **Software AV1 (AOM)** | CPU 软编 | 无硬件 Main10 时的 10-bit (`I010`) 软编 | 负载较高，适合低分辨率或短时长 HDR 录制验证。 |
 
 ## 2. 推荐码率参考（CBR）

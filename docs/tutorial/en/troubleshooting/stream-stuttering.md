@@ -9,7 +9,7 @@ Stuttering, audio desync, or viewer buffering usually stems from software encodi
 3. **Excessive Capture or Compositor Load**:
    * Keep Screen Capture on **`1080p cap`**;
    * If thermal throttling starts, lower **Settings → Video → Output (Scaled) Resolution** to `1280x720` or reduce FPS from `60` to `30`.
-4. **High-FPS Browser Overlays**: Lower chat overlay **Max FPS** to `30` or `20`.
+4. **High-FPS Browser Overlays**: Check **Use custom frame rate** and lower **Maximum frame rate** to `30` or `20`; enable **Shutdown source when not visible** on inactive overlays.
 
 ## 2. Network Uplink Buffering (Status FPS Normal, Viewers Buffer)
 

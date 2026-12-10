@@ -1,6 +1,6 @@
 # Hardware Encoding
 
-OBS for Android features a mobile-tailored `android-mediacodec` plugin that delivers dramatic power savings and frame pacing stability over CPU software encoding.
+OBS for Android features a mobile-tailored `android-mediacodec` plugin that reduces power consumption and improves frame pacing compared to CPU software encoding.
 
 ## 1. Zero-Copy EGL Surface Architecture
 

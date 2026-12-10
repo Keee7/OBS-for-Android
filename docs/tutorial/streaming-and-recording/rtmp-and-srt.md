@@ -1,6 +1,6 @@
 # RTMP / SRT / WHIP 推流与协议说明
 
-依托自研的 Android **进程内 FFmpeg 封装器**、原生 `obs-outputs` 与 `obs-webrtc`，OBS for Android 在推流与拉流两端均已具备完整的现代直播协议支持：
+依托 Android **进程内 FFmpeg 封装器**、原生 `obs-outputs` 与 `obs-webrtc`，OBS for Android 在推流与拉流两端均具备现代直播协议支持：
 
 | 场景 | 支持协议 | 说明 |
 | --- | --- | --- |

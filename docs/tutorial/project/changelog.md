@@ -15,7 +15,7 @@
 ## v0.3.0
 
 * **升级至 OBS Studio 33.0.3**：同步上游 `33.0.3` 稳定基线。
-* **Android 进程内全格式封装、重封装与多协议推流**：自研进程内 FFmpeg 封装器（`android-inproc-mux`），打通 `SRT`、`RIST`、`WHIP`（WebRTC，原生 `obs-webrtc`）与 `HLS` 直播推流，恢复 `MKV` / `FLV` / `MP4` / `MOV` / `MPEG-TS` / 自定义 FFmpeg 录制、回放缓存以及适配 Android SAF 的**录像重封装（Remux）**。
+* **Android 进程内全格式封装、重封装与多协议推流**：实现进程内 FFmpeg 封装器（`android-inproc-mux`），支持 `SRT`、`RIST`、`WHIP`（WebRTC，原生 `obs-webrtc`）与 `HLS` 直播推流，恢复 `MKV` / `FLV` / `MP4` / `MOV` / `MPEG-TS` / 自定义 FFmpeg 录制、回放缓存以及适配 Android SAF 的**录像重封装（Remux）**。
 * **内置 Camera2 GPU 零拷贝与 60+ fps 高速采集**：新增 **GPU 零拷贝直通**（支持不兼容场景自动回退 CPU）与 Java 高速会话桥接（画布 ≥ 60 fps 时自动匹配高速档位）；新增光学焦段标签（超广角/广角/中焦/长焦）、无中断**实时变焦倍率**调节、自动分辨率/帧率实时回显与事件驱动动态重协商。
 * **obs-websocket、Lua 脚本与 FDK-AAC**：内置 **obs-websocket** 远程控制、**LuaJIT / `obslua`** 脚本引擎与 Android **自动场景切换器**，新增 **FDK-AAC** 音频编码器并补齐明文 HTTP 清单配置与 APK `DT_NEEDED` 依赖校验。
 * **外接 HDMI/DP 投影输出**：支持通过 Android `Presentation` 将全屏投影直接输出至外接 HDMI/DP 显示器并记忆显示器身份，同时支持窗口投影与悬浮统计窗口在主界面激活时保持置顶并自由拖拽。
@@ -43,7 +43,7 @@
 
 ## v0.2.9
 
-* **UVC 低延迟平滑缓冲**：新增按时间预算控制的异步缓冲与自动追帧，并升级批量帧时间戳平滑，显著提升采集流畅度并加快卡顿恢复。
+* **UVC 低延迟平滑缓冲**：新增按时间预算控制的异步缓冲与自动追帧，并升级批量帧时间戳平滑，提升采集稳定性并加快卡顿恢复。
 * **UVC 级联控制与 USB 安全弹出**：将 UVC 参数拆分为格式 → 分辨率 → 帧率级联选择，统一 `libuvc` 与原生后端锁帧行为，自动选设备时过滤非视频 USB 外设；为 UVC 与尼康源新增安全弹出 / 重连功能，并修复重复弹 USB 授权的问题。
 * **浏览器桌面模式**：浏览器源新增桌面模式（支持 Client Hints 与桌面视口）及适应宽度选项。
 * **NDI® 与常规维护**：NDI® 设置改为直连官方 NDI v6 Android SDK 压缩包，修复重复发现 NDI 源，加固 USB / 存储宿主桥并完善插件装载文档与 SPDX 声明。
@@ -59,7 +59,7 @@
 * **UVC 采集增强**：新增 UVC Isochronous（等时）传输采集支持，并强化 Bulk 传输与 USB 断开清理时的稳定性。
 * **SRT 媒体播放修复**：优化媒体源拉取 SRT 流时的 MediaCodec Surface 硬解与 GPU 同步稳定性。
 * **编码与色彩范围完善**：支持按色彩空间与码率模式探测 `Limited / Full` 色彩范围，硬件不支持 Full Range 或 HDR Main10 时自动回退至 ByteBuffer YUV 或软件编码器，并增加界面与状态栏提示。
-* **UI 渲染性能优化**：引入 Android RHI BackingStore 局部脏区合并上传，优化 `VolumeMeter`、`MediaControls` 与 `AbsoluteSlider` 局部重绘，显著降低空闲与高亮混音场景下的 CPU 占用。
+* **UI 渲染性能优化**：引入 Android RHI BackingStore 局部脏区合并上传，优化 `VolumeMeter`、`MediaControls` 与 `AbsoluteSlider` 局部重绘，降低空闲与高音量混音场景下的 CPU 占用。
 * **关于与视觉更新**：改进关于对话框信息展示与 `AUTHORS` 内置打包，更新 README 双语排版与 WebP 界面预览图。
 
 ## v0.2.6

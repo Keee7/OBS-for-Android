@@ -2,15 +2,16 @@
 
 Contributions of code, documentation, and device compatibility reports are welcome in either English or Chinese!
 
-## 1. Filing Bug Reports (Issues)
+## 1. Filing Issues
 
-Please provide the following details so maintainers can reproduce and diagnose quickly:
-1. **Device & OS**: Device model, SoC/chipset, Android version, and vendor ROM (HyperOS, ColorOS, OriginOS, One UI, etc.).
-2. **App Build**: APK release tag and Git commit SHA (from About or the top of the OBS log).
-3. **Encoder Details**: Actual MediaCodec hardware component reported in the OBS log.
-4. **Scene Configuration**: Active source types, canvas/output resolutions, and target FPS.
-5. **Reproduction Steps**: Clear steps and whether the issue occurs during preview, recording, or streaming.
-6. **Sanitized Logs**: OBS log exports or `adb logcat` output—**always strip stream keys, account tokens, private LAN IPs, and personal paths before uploading**.
+Bug reports, feature ideas, and device compatibility notes are all welcome—no heavy template required:
+
+1. **What happened**: What you were trying to do and what went wrong (screenshots or screen recordings are very helpful).
+2. **Device & version**: Phone/tablet model, Android version, and APK version (e.g., `v0.3.1`, shown in **About**).
+3. **Logs (optional)**: Export a log inside OBS via **`☰` → Help (H) → Log Files** if convenient; **remember to strip stream keys, account tokens, or private paths before uploading**.
+
+> [!TIP]
+> You don't need to know chipset internals, codec names, or `adb logcat`—just describe what you ran into and we can follow up if more detail is needed.
 
 ## 2. Pull Requests
 

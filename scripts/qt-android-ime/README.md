@@ -57,7 +57,7 @@ Set `OBS_ANDROID_IME_DIAGNOSTICS=1` or start OBS with `--android-ime-diagnostics
 
 1. **`QtInputDelegate` 多余弹起请求拦截**：
    * 在 Android 11+ 环境下，当软键盘已被系统确认为可见、当前编辑框焦点与输入选项未变时，跳过多余的 `InsetsController.show(ime)` 调用；
-   * 准确跟踪手柄所有权视图，在失焦、对话框关闭或视图解绑时自动清理光标手柄，杜绝残影。
+   * 准确跟踪手柄所有权视图，在失焦、对话框关闭或视图解绑时自动清理光标手柄，避免残影。
 2. **`QtRootLayout` 根布局尺寸同步**：
    * 注册应用状态监听器，在原生初始化完成后主动读取当前实际附加的非零根布局尺寸并上报给 Qt，解决系统分屏与小窗冷启动时的初始几何错位问题。
 3. **`QtWindowInsetsController` 手机横屏状态栏**

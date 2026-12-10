@@ -41,7 +41,7 @@ Beyond NDI®, OBS for Android brings three desktop-grade production and automati
 
 * **Video & Output**: `1920×1080 @ 60 FPS`, `Android MediaCodec H.264` (`5000 Kbps CBR`), **Hybrid MP4**.
 * **Layer Stack (Top to Bottom)**:
-  1. **Android Browser** (chat overlay URL + Transparent background)
+  1. **Android Browser** (chat overlay URL with built-in transparent background CSS)
   2. **AAudio Audio Input** (headset mic + `RNNoise` filter)
   3. **Screen Capture** (Android 14+ single-app sharing with internal audio)
 

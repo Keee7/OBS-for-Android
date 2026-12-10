@@ -19,8 +19,8 @@ With USB debugging connected to a computer:
 # Inspect MediaCodec hardware encoder events
 adb logcat -v threadtime -d -s 'OBS-MediaCodec:*'
 
-# Inspect screen capture, USB UVC, storage bridge, and display RHI
-adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-storage:*' 'OBS-display:*'
+# Inspect screen capture, USB UVC, browser, camera, NDI, keep-alive, and display RHI
+adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
 ```
 
 ## 3. Isolate Optional Plugins via Plugin Manager
@@ -37,6 +37,6 @@ Open `☰` → **Tools (T) → Plugin Manager** to toggle Android's 5 optional n
 
 If you suspect a specific module causes device-specific instability, disable it here, tap **Save**, and restart OBS to verify.
 
-## 4. What to Include in a Bug Report
+## 4. What to Include When Reporting an Issue
 
-Include your device model, Android version, APK version, scene sources/resolutions, exact reproduction steps, and sanitized log excerpts (see [Contributing](../project/contributing.md)).
+Describe **what you did and what happened**, along with your **device model, Android version, APK version**, and a sanitized log export if available (see [Contributing](../project/contributing.md)).

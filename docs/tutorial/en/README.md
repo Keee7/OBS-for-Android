@@ -16,7 +16,7 @@ Welcome to **OBS for Android**! This community port brings OBS Studio v33 to And
 * [Scene Management](scenes-and-sources/scene-management.md) — Source layering, Studio Mode, transitions, and filters
 * [Camera & Screen Capture](scenes-and-sources/camera-and-screen.md) — MediaProjection single-app sharing & touch cursor, Camera2 GPU zero-copy & 60+ fps zoom, and Nikon Z Series
 * [USB/UVC Capture Cards](scenes-and-sources/usb-uvc-capture.md) — USB permission, MJPEG/H.264/HEVC/YUV modes, low-latency smoothing, and auto-reconnect
-* [Android Browser & Chat Overlays](scenes-and-sources/browser-overlay.md) — Transparent WebView overlays, Desktop Mode, custom CSS, audio control, and pinch-to-zoom interaction
+* [Android Browser & Chat Overlays](scenes-and-sources/browser-overlay.md) — Transparent WebView overlays, Desktop Mode, lifecycle, custom FPS, page permissions, and touch interaction
 * [Network Media Sources & Media Playlist](scenes-and-sources/network-media-source.md) — Local playback, SAF folder playlists, and SRT / RIST / RTSP / HLS stream ingestion
 
 ### Streaming & Recording
@@ -24,7 +24,7 @@ Welcome to **OBS for Android**! This community port brings OBS Studio v33 to And
 * [Video Encoders](streaming-and-recording/video-encoders.md) — MediaCodec H.264/HEVC/AV1/VP9 vs. software encoder selection and bitrates
 * [Audio Settings](streaming-and-recording/audio-settings.md) — AAudio input presets, exclusive/low-latency modes, FDK-AAC, and RNNoise filters
 * [Local Recording](streaming-and-recording/local-recording.md) — Hybrid MP4/MOV, in-process full mux containers, Remux Recordings, and SAF shared storage
-* [Background Keep-Alive Guide](streaming-and-recording/background-keepalive.md) — Foreground service behavior and battery-optimization whitelist steps
+* [Background Keep-Alive Guide](streaming-and-recording/background-keepalive.md) — Foreground service behavior, notification/floating quick controls, and battery whitelist steps
 
 ### Advanced
 * [HDR & Color Spaces](advanced/hdr-and-colorspace.md) — Rec. 2100 PQ/HLG, P010 hardware vs. I010 software encoding, and SDR white level
@@ -44,6 +44,6 @@ Welcome to **OBS for Android**! This community port brings OBS Studio v33 to And
 * [Logs & Bug Reporting](troubleshooting/logs-and-feedback.md) — In-app logs, `adb logcat`, and Plugin Manager diagnostics
 
 ### Project
-* [Changelog](project/changelog.md) — Summary of v0.2.5 through v0.3.0 milestones
-* [Contributing](project/contributing.md) — Bug report checklist, PR rules, and log sanitization
+* [Changelog](project/changelog.md) — Summary of v0.2.5 through v0.3.1 milestones
+* [Contributing](project/contributing.md) — Issue reporting guide, PR rules, and log sanitization
 * [Licenses & Notices](project/license.md) — GPL-2.0-or-later, third-party dependencies, and trademark notices

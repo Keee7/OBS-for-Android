@@ -15,10 +15,11 @@ If the preview canvas or a specific source displays only black frames, inspect e
 
 ## 3. UVC Capture Card Shows Black
 
+* **Missing Camera (`CAMERA`) Permission**: Android requires Camera permission before granting USB access to UVC video devices. If denied, enable **Camera** under **Android Settings → Apps → OBS Studio → Permissions**, then request USB permission again.
 * **USB Permission Not Granted**: With the card plugged in, open UVC **Properties**, tap **Request USB Permission**, and accept the system dialog.
 * **No HDMI Input or YUV Mismatch**: Confirm the console or camera is powered on and outputting video. If the status or log reports an unsupported YUV format, uncheck **Lock selected YUV format** so OBS can negotiate MJPEG or another supported descriptor.
 
 ## 4. Android Browser (WebView) Shows Black or Opaque White
 
-* **Still Loading or Lost Surface**: Confirm the top status reads **"Browser is receiving frames"**, or tap **Refresh** at the bottom.
-* **Transparent Background Still Covers Scene**: Many web pages declare an opaque `body` background color. Add `body { background-color: transparent !important; }` under **Custom CSS**.
+* **Still Loading or Lost Surface**: If Properties shows a starting/retrying notice at the top, wait for loading to finish or tap **Refresh** at the bottom, and verify the URL or local file URI.
+* **Background Still Covers Scene**: Many web pages declare an opaque `body` background color. Add `body { background-color: transparent !important; }` under **Custom CSS**.

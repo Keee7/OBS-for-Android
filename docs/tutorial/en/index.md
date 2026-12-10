@@ -21,20 +21,20 @@ hero:
 
 features:
   - icon: ⚡
-    title: Zero-Copy MediaCodec Encoding
-    details: Hardware H.264 / HEVC / AV1 / VP9 via direct GPU Surface input, supporting CBR / VBR / CQ and smart software fallback.
-  - icon: 📱
-    title: Phone & Tablet Adaptive Layout
-    details: Full multi-dock workspace on tablets and compact touch-first layout on landscape phones, split-screen, and Freeform windows.
+    title: Zero-Copy MediaCodec & 10-bit HDR
+    details: Hardware H.264 / HEVC / AV1 / VP9 via direct GPU Surface input, supporting Rec. 2100 PQ/HLG, CBR / VBR / CQ, and software fallback.
+  - icon: 🎛️
+    title: Adaptive Layout & Quick Controls
+    details: Full multi-dock workspace on tablets and compact phone layout, plus notification quick actions, floating control pill, and edge-to-edge safe insets.
   - icon: 🎮
     title: Screen Capture & Single-App Mode
-    details: Zero-copy MediaProjection GPU capture with internal system audio; Android 14+ supports single-app sharing with auto-resize.
+    details: Native AImageReader MediaProjection GPU capture with continuous internal audio; Android 14+ supports single-app sharing with auto-resize.
   - icon: 💬
-    title: Android Browser & Transparent Chat
-    details: Built-in WebView source with RGBA alpha transparency, local HTML files, custom CSS, single-finger interaction, and OBS audio routing.
+    title: Android Browser & Page Permissions
+    details: Built-in WebView RGBA capture with default transparent CSS, local HTML, custom FPS, scene lifecycle hooks, and 6-tier window.obsstudio permissions.
   - icon: 🎥
-    title: UVC Capture & Camera2 GPU Passthrough
-    details: USB 3.0 UVC cards (H.264/HEVC HW decode, frame smoothing & auto UAC audio), plus Camera2 GPU zero-copy with 60+ fps high-speed zoom.
+    title: UVC Capture & Camera2 Passthrough
+    details: Dual-backend USB UVC (H.264/HEVC HW decode, frame smoothing & auto UAC audio), plus Camera2 GPU passthrough, high-speed sessions, and live zoom.
   - icon: 🌈
     title: Multi-Protocol, Projectors & Automation
     details: In-process mux for SRT / RIST / WHIP / HLS and full recording/remux formats, plus external HDMI/DP projectors, NDI®, obs-websocket & Lua.

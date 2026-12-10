@@ -1,6 +1,6 @@
 # 硬件编码
 
-OBS for Android 针对移动设备重新实现了 `android-mediacodec` 插件，相比传统软编或 CPU 拷贝路径，在功耗和帧率稳定性上有质的提升。
+OBS for Android 针对移动设备重新实现了 `android-mediacodec` 插件，相比 CPU 软编或帧回读路径，功耗更低且帧率输出更稳定。
 
 ## 1. 零拷贝 Surface 编码架构
 
@@ -33,4 +33,4 @@ OBS for Android 针对移动设备重新实现了 `android-mediacodec` 插件，
 adb logcat -v threadtime -d -s 'OBS-MediaCodec:*'
 ```
 
-只要日志包含 `event=started hardware=true software=false input=Surface` 与 `event=first-packet headers=valid keyframe=1`，且 `event=progress` 帧数与字节数持续递增，就说明 GPU 零拷贝硬件编码已完美工作。
+只要日志包含 `event=started hardware=true software=false input=Surface` 与 `event=first-packet headers=valid keyframe=1`，且 `event=progress` 帧数与字节数持续递增，就说明 GPU 零拷贝硬件编码已正常工作。

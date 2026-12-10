@@ -12,24 +12,29 @@ This document provides a technical overview of the architectural changes, hardwa
 ### 1. Hardware Video Acceleration Pipelines
 
 #### 1.1 MediaCodec Hardware Encoding (`android-mediacodec`)
-* **Direct Surface / GPU Texture Input**: libobs is extended with direct GPU texture encoding capabilities. Composited frames from the rendering pipeline are submitted directly to the MediaCodec input EGL Surface, eliminating CPU memory round-trips.
+* **Direct Surface / GPU Texture Input**: libobs is extended with direct GPU texture encoding capabilities. Composited frames from the rendering pipeline are submitted directly to the MediaCodec input EGL Surface, avoiding per-frame CPU memory round-trips.
 * **Shared EGL Context & Synchronization**: The encoder Surface uses an independent shared EGLContext with dual-direction GPU sync fences. Blocking `eglSwapBuffers` calls do not lock or stall the primary OBS rendering loop.
 * **Rate Control & Quality Mapping**: Supports CBR, VBR, and CQ (Constant Quality) modes. Abstract quality presets (Automatic, Low, Medium, High) are dynamically mapped to the device component's complexity and quality ranges.
 * **Session Lifetime & Robustness**: Implements generational session identifiers and protected state transitions to prevent obsolete asynchronous callbacks from interfering with newly initialized encoder instances.
 
 #### 1.2 GPU Screen Capture (`android-screen`)
-* **MediaProjection Pipeline**: Video frames captured via MediaProjection are bound to a `SurfaceTexture` / OES texture and fed directly into the OBS compositing pipeline.
-* **Session Lifecycle**: Complies with Android 14+ specifications by maintaining a single persistent `VirtualDisplay` instance per authorization. Screen rotations and resolution changes resize and rebind surfaces dynamically without re-prompting the user.
-* **Alpha Channel & Transparent Compositing**: Integrates with Android 14+ `onCapturedContentResize` callbacks. Provides Straight Alpha and Premultiplied Alpha compositing modes for transparent window capture (e.g., avatar capture tools and transparent UI overlays).
+* **Native `AImageReader` GPU Pipeline & CPU Fallback**: `screen-capture.c` acquires `AHardwareBuffer` frames natively via `AImageReader (RGBA_8888)` and samples them as fenced `EGLImage` external textures (`gs_android_external_texture`), automatically falling back to CPU `AImageReader` readback (with unpremultiplied RGBA conversion) on sustained GPU capture failures.
+* **Session Lifecycle & Direct JNI (`screen-jni.cpp` ↔ `ObsProjectionHost`)**: Complies with Android 14+ specifications by maintaining a single persistent `VirtualDisplay` instance per authorization. Screen rotations and resolution changes resize and rebind surfaces dynamically without re-prompting the user, while `ObsProjectionAudio` keeps system audio running continuously across surface rebuilds and drains callbacks before unload.
+* **Automatic Alpha Preservation**: Integrates with Android 14+ `onCapturedContentResize` callbacks and preserves premultiplied alpha supplied by Android during transparent window compositing.
 
 #### 1.3 WebView Browser Source (`android-browser`)
-* **Rendering Path**: Hosts the Android System WebView in a dedicated virtual display and converts output to an OBS-compatible GPU texture.
-* **Zero-Copy Transparent Background**: In transparent mode, utilizes `ImageReader (RGBA_8888)` + `AHardwareBuffer` sampled via EGLImage. SurfaceFlinger compositing retains alpha transparency with zero CPU memory copying.
-* **JNI Audio Push & Desktop Mode**: Routes WebView audio directly through JNI (preserving Web Audio sample rates) and supports Desktop Mode (Client Hints + 160 dpi viewport) and two-finger pinch-to-zoom.
+* **Unified `AImageReader` RGBA Pipeline**: Hosts Android System WebView inside an app-owned `VirtualDisplay` + `Presentation` (`PixelFormat.TRANSLUCENT`) backed by `AImageReader (RGBA_8888)` + `AHardwareBuffer` sampled via fenced `EGLImage` (`gs_android_external_texture`), preserving alpha transparency with zero CPU memory copying and desktop-aligned default CSS.
+* **Direct JNI, Lifecycle & Page Permissions (`browser-jni.cpp` ↔ `ObsBrowserHost`)**: Pushes Web Audio/media PCM directly through JNI (preserving sample rates), supports Desktop Mode (Client Hints + `160 dpi` viewport), Fit Width, custom frame rate (`fps_custom`), scene lifecycle hooks (`shutdown`, `restart_when_active`), touch/pinch-to-zoom/right-click/wheel interaction, and all 6 OBS Browser page permission levels (`window.obsstudio` over HTTPS/loopback via `WebViewCompat.addWebMessageListener`).
 
-#### 1.4 Camera2 GPU Zero-Copy & High-Speed Sessions (`android-camera`)
-* **GPU Zero-Copy Passthrough**: Routes Camera2 frames directly to GPU `SurfaceTexture` / OES textures by default, automatically falling back to CPU YUV conversion when color overrides, deinterlacing, or async filters are active.
-* **Java High-Speed Session Bridge (`ObsCameraHighSpeedHost`)**: Isolates Android constrained high-speed capture sessions asynchronously to unlock 60+ fps GPU passthrough matching the OBS canvas FPS, with optical lens labels and uninterrupted live zoom ratio control.
+#### 1.4 Camera2 GPU Zero-Copy & Unified Java Hosting (`android-camera`)
+* **Unified Java Camera2 Bridge (`camera2-jni.cpp` ↔ `ObsCameraHost`)**: Replaces legacy NDK camera management with `ObsCameraHost`, isolating camera enumeration, executable mode tables, regular sessions, and constrained high-speed sessions per-camera on a dedicated Java `Handler` without linking `libcamera2ndk`.
+* **GPU Passthrough, Defaults & Live Zoom**: Routes Camera2 frames from `AImageReader` through zero-copy GPU `EGLImage` passthrough by default (falling back to CPU YUV conversion when color overrides, deinterlacing, or async filters are active), defaults to `1920×1080` at fixed `30 fps` with compatible fallback, and exposes optical lens labels and uninterrupted live zoom ratio control.
+
+#### 1.5 Shared Plugin Direct-JNI Architecture (`android-common/plugin-jni.hpp`)
+* **Decoupled Plugin-to-Java Bridge**: Shared `android_jni::Env` and `GlobalClass` helpers allow `android-camera`, `android-screen`, `android-browser`, and `android-ndi` to talk directly to their Java hosts (`ObsCameraHost`, `ObsProjectionHost`, `ObsBrowserHost`, `ObsNdiHost`), leaving `libobs` (`obs-android.h`) focused strictly on runtime permission and foreground-state buses.
+
+#### 1.6 OpenGL ES Rendering & 3D LUT Support (`libobs-opengl`)
+* **GLES3 Volume Textures & Sync Safety**: Adds GLES3 `sampler3D` shader support (`obs_load_3d`) and BGRA volume-texture uploads with R/B channel swap for PNG LUTs, alongside Khronos-compliant `eglCreateSyncKHR` / fence fd lifecycle handling.
 
 ---
 
@@ -52,15 +57,19 @@ This document provides a technical overview of the architectural changes, hardwa
 #### 3.1 Responsive Landscape Engine (`OBSAndroidLayout`)
 * **Breakpoint & Hysteresis**: Evaluates window geometry using Qt logical pixels (`952×552` breakpoint with a 48px hysteresis band). Smoothly transitions between a **compact landscape mode** (for smartphones, split-screen, and small floating windows) and a **spacious layout** (for tablets and large displays).
 * **Space Optimization**: Compact mode adjusts list row heights from 48px to 32px and automatically collapses idle toolbars to maximize video canvas preview area.
-* **Clamped Dialog Geometry (`fitLimit`)**: Constrains properties dialogs to the intersection of the visible window and screen geometry, preventing controls from extending off-screen.
+* **Clamped Dialog Geometry & Edge-to-Edge Safe Insets (`fitLimit` & `ObsWindowInsetsHost`)**: Constrains properties dialogs to the visible window/screen intersection (hardened for nested layouts such as `obs-websocket`), enables `ExpandedClientAreaHint`, and computes safe insets covering system bars, cutouts, and rounded corners while excluding system gesture zones.
 
-#### 3.2 Qt Window Coordinates & IME Handling
-* **Unified Window Geometry**: Standardizes parent and preview coordinates using `getLocationInWindow`, eliminating alignment offsets across fullscreen, split-screen, and floating window modes.
-* **IME Event De-duplication**: Filters redundant `showSoftInput` request storms triggered by certain soft keyboard backspace events while keeping text, cursor, and selection state fully synchronized.
+#### 3.2 Qt Window Coordinates, Startup Gating & IME Handling
+* **Unified Window Geometry & Startup Gating**: Standardizes parent and preview coordinates using `getLocationInWindow`, and defers startup permission/projection/USB dialogs until the Qt main window surface is exposed (`OBSAndroidPermissionsAttachMainWindowReadyGate`).
+* **Non-Blocking IME & Drag Dispatch (`qt-6.12.0-deadlock-protector.patch`)**: Filters redundant `showSoftInput` storms and replaces blocking `AndroidDeadlockProtector` + `BlockingQueuedConnection` calls in IME/drag/location QPA callbacks with bounded queued dispatch (paired with asynchronous drop dialogs in `OBSBasic` / `OBSRemux`) to prevent UI↔Qt deadlocks and `eglSurface()` `qFatal` aborts.
 
 #### 3.3 External HDMI/DP Presentation, obs-websocket & Lua Scripting
 * **External Display Presentation (`ObsPresentationHost`)**: Drives full-screen projectors directly on external HDMI/DP displays with saved display identity, while keeping draggable windowed projectors and Floating Stats above `OBSBasic` on activation.
 * **Automation & Remote Control**: Bundles **obs-websocket**, **LuaJIT / `obslua`** (`libobs-scripting` + `libobslua` verified via APK `DT_NEEDED` checks), and the Android **Automatic Scene Switcher**.
+
+#### 3.4 Notification Quick Actions, Floating Controls & Keep-Alive (`ObsForegroundService` / `ObsFloatingControlsHost`)
+* **Background Event Loop & Watchdog**: Runs Qt's background event loop (`QT_BLOCK_EVENT_LOOPS_WHEN_SUSPENDED=0` / `android.app.background_running=true`) so foreground-service notification actions and floating controls execute immediately while OBS is backgrounded, routing background warnings to non-modal Android notifications instead of blocking Qt dialogs.
+* **Dual-Window Floating Controls**: Uses separate fixed-size overlay windows for the `50dp` frosted bubble and expanded action pill (Stream, Record, Pause/Resume, Save Replay, Return to OBS, Collapse) to avoid SurfaceFlinger resize flicker, with idle edge-tucking (`0.38` low-profile opacity during screen capture on API ≤ 33, `0.66` on API 34+, or optional auto-hide).
 
 ---
 
@@ -99,23 +108,23 @@ Kept behaviour: MANIFEST SHA-256 verification (extraction path only), atomic dir
   * 编码停止时由最终活跃的输出通道统一下发 EOS，避免多路输出时过早关闭硬件编码器。
 
 #### 1.2 GPU 屏幕采集 (`android-screen`)
-* **架构设计**：基于 Android MediaProjection API，将采集缓冲区绑定到 `SurfaceTexture` / OES 纹理，直接挂载进 OBS 渲染管线。
-* **生命周期与自愈**：
-  * 严格遵循 Android 14+ 规范，单次系统授权仅对应单个 `VirtualDisplay` 实例；屏幕旋转或分辨率变更时，动态 resize / rebind Surface，不重复请求授权；
-  * 采集故障采用指数退避重试，避免异常时频繁拉起系统授权弹窗。
-* **Alpha 通道与透明合成**：
-  * 接入 Android 14+ `onCapturedContentResize` 回调，单应用窗口变化时自动匹配有效内容尺寸；
-  * 支持直通 Alpha（Straight）与预乘 Alpha（Premultiplied）合成模式，适用于虚拟主播动捕形象、透明 UI 浮层等叠加场景。
+* **原生 `AImageReader` GPU 管线与 CPU 回退**：`screen-capture.c` 直接通过 `AImageReader (RGBA_8888)` 获取 `AHardwareBuffer` 并经带 fence 同步的 `EGLImage`（`gs_android_external_texture`）接入 OBS 渲染管线；当 GPU 采集持续失败时自动切换至 CPU `AImageReader` 回读（含反预乘 RGBA 转换）。
+* **生命周期与插件直连 JNI (`screen-jni.cpp` ↔ `ObsProjectionHost`)**：严格遵循 Android 14+ 规范，单次系统授权仅对应单个持久 `VirtualDisplay` 实例；屏幕旋转或分辨率变更时动态调整与重绑 Surface，不重复弹窗；`ObsProjectionAudio` 在投影面重建期间保持系统内录不断流，并在卸载前排空回调。
+* **自动透明保留**：接入 Android 14+ `onCapturedContentResize` 回调，单应用窗口变化时自动匹配有效内容尺寸，并自动保留系统提供的预乘 Alpha 通道。
 
 #### 1.3 WebView 浏览器源 (`android-browser`)
-* **渲染路径**：在独立虚拟显示屏中托管 Android 系统 WebView，通过 GPU 纹理回传给 OBS。
-* **零拷贝透明支持**：
-  * 透明模式下通过 `ImageReader (RGBA_8888)` + `AHardwareBuffer` 经 EGLImage 直接采样，利用底层 SurfaceFlinger GPU 合成保留 Alpha 通道，实现零 CPU 内存拷贝；
-  * 支持桌面模式（Client Hints + 160 dpi 视口）、自定义 CSS、双指缩放交互及 JNI 音频直推（保留 Web Audio 原始采样率）。
+* **统一 `AImageReader` RGBA 管线**：在独立虚拟屏与 `Presentation`（`PixelFormat.TRANSLUCENT`）中托管系统 WebView，统一经 `AImageReader (RGBA_8888)` + `AHardwareBuffer` 和带 fence 同步的 `EGLImage` 采样，默认透明背景 CSS，零 CPU 内存拷贝即可保留完整透明通道。
+* **插件直连 JNI、生命周期与页面权限 (`browser-jni.cpp` ↔ `ObsBrowserHost`)**：通过 JNI 直推网页音频（保留 Web Audio 原始采样率），支持桌面模式（Client Hints + 160 dpi 视口）、适应宽度、自定义帧率（`fps_custom`）、场景生命周期控制（`shutdown` / `restart_when_active`）、单指/双指缩放/右键/滚轮交互，以及基于 `WebViewCompat.addWebMessageListener` 的六档 `window.obsstudio` 页面权限。
 
-#### 1.4 内置摄像头 GPU 零拷贝与高速会话 (`android-camera`)
-* **GPU 零拷贝直通**：默认将 Camera2 画面直通至 GPU `SurfaceTexture` / OES 纹理，大幅降低 CPU 占用与延迟；存在色彩覆盖、反交错、异步滤镜或设备不支持时自动回退 CPU 转换。
-* **Java 高速会话桥接 (`ObsCameraHighSpeedHost`)**：异步隔离 Android 受限高速采集会话，在画布 ≥ 60 fps 时自动启用 60+ fps GPU 直通，并支持光学焦段标签与无中断实时变焦倍率调节。
+#### 1.4 内置摄像头 GPU 零拷贝与统一 Java 宿主 (`android-camera`)
+* **统一 Java Camera2 桥接 (`camera2-jni.cpp` ↔ `ObsCameraHost`)**：由 `ObsCameraHost` 统一负责相机枚举、可执行模式表查询、常规会话及受限高速会话调度，按相机隔离在专用 Java `Handler` 上，不再链接 `libcamera2ndk`。
+* **GPU 直通、默认档位与实时变焦**：默认将 `AImageReader` 帧直通至 GPU 零拷贝 `EGLImage`（存在色彩覆盖、反交错、异步滤镜或设备不支持时自动回退 CPU 转换），默认首选 `1920×1080 @ 30 fps` 固定帧率并支持兼容回退，同时提供光学焦段标签与无中断实时变焦倍率调节。
+
+#### 1.5 Android 插件共用 JNI 基础 (`android-common/plugin-jni.hpp`)
+* **解耦插件直连架构**：通过共享 `android_jni::Env` 与 `GlobalClass` 工具，`android-camera`、`android-screen`、`android-browser` 与 `android-ndi` 均直接对接各自 Java 宿主（`ObsCameraHost`、`ObsProjectionHost`、`ObsBrowserHost`、`ObsNdiHost`），`libobs`（`obs-android.h`）仅保留权限与前后台状态总线。
+
+#### 1.6 OpenGL ES 渲染与 3D LUT 支持 (`libobs-opengl`)
+* **GLES3 体积纹理与同步安全**：补齐 GLES3 `sampler3D` 着色器支持（`obs_load_3d`）与 PNG LUT 的 BGRA R/B 通道交换上传，并按 Khronos 规范加固 `eglCreateSyncKHR` / fence 文件描述符生命周期管理。
 
 ---
 
@@ -123,7 +132,7 @@ Kept behaviour: MANIFEST SHA-256 verification (extraction path only), atomic dir
 
 #### 2.1 存储、进程内 FFmpeg 封装器与重封装
 * **SAF / MediaStore 桥接**：将公共文档路径（如 `Movies/OBS`、`Download/obs`）映射为系统可 seek 的文件描述符 (FD)，并完整保留 `content://` URI 的百分号编码。
-* **进程内 FFmpeg 封装器 (`android-inproc-mux`) 与 `obs-webrtc`**：绕开 Android 沙箱禁止拉起 `obs-ffmpeg-mux` 子进程的限制，在进程内直接完成封装——全面打通 `SRT`、`RIST`、`HLS` 与 `WHIP`（WebRTC，接入系统 CA 证书）推流，以及 `MKV`、`FLV`、`MP4`、`MOV`、`MPEG-TS`、自定义 FFmpeg 录制、回放缓存和适配 SAF 的**录像重封装（Remux）**。
+* **进程内 FFmpeg 封装器 (`android-inproc-mux`) 与 `obs-webrtc`**：绕开 Android 沙箱禁止拉起 `obs-ffmpeg-mux` 子进程的限制，在进程内直接完成封装——支持 `SRT`、`RIST`、`HLS` 与 `WHIP`（WebRTC，接入系统 CA 证书）推流，以及 `MKV`、`FLV`、`MP4`、`MOV`、`MPEG-TS`、自定义 FFmpeg 录制、回放缓存和适配 SAF 的**录像重封装（Remux）**。
 * **原生写入与容量检测**：Hybrid MP4/MOV 原地写入授权 FD；通过 `StatFs` 替代 `statvfs` 并设立 50 MiB 安全保护阈值。
 
 #### 2.2 UVC 采集卡高速数据通道
@@ -138,19 +147,22 @@ Kept behaviour: MANIFEST SHA-256 verification (extraction path only), atomic dir
 #### 3.1 手机与大屏横屏响应式布局 (`OBSAndroidLayout`)
 * **逻辑像素断点与滞回保护**：
   * 基于 Qt 逻辑像素（而非绑定特定物理型号），当可用宽度 `< 952` 或高度 `< 552` 时自动进入**紧凑模式**；当窗口扩大至 `≥ 1000 × 600` 时恢复**宽松模式**；
-  * 48px 滞回区间彻底消除窗口微调与分屏缩放时的界面抖动。
+  * 48px 滞回区间避免窗口微调与分屏缩放时的界面抖动。
 * **手机横屏空间利用率优化**：
   * 紧凑模式下触控行高压缩为 32px，并自动折叠未选中状态的上下文工具栏，最大化视频画布预览面积。
-* **弹窗边界约束 (`fitLimit`)**：
-  * 属性与设置对话框严格限制在窗口可视可用区内，避免在小屏或分屏模式下出现弹窗溢出。
+* **弹窗边界约束与全面屏安全区 (`fitLimit` & `ObsWindowInsetsHost`)**：属性与设置对话框严格限制在窗口可视可用区内（加固 `obs-websocket` 等嵌套布局包裹）；主窗口启用 `ExpandedClientAreaHint`，计算覆盖状态栏、刘海挖孔与圆角的安全边距并排除系统手势区域。
 
-#### 3.2 坐标几何与输入法适配
-* **统一坐标系统**：统一采用 `getLocationInWindow` 作为基准窗口坐标系计算，将 Qt 界面位置与 Android 原生父容器精准对齐，彻底解决悬浮小窗与分屏拖拽时的画面错位问题。
-* **软键盘优化**：针对部分输入法软键盘退格时多余触发的显示请求进行针对性防护，并完善光标手柄的焦点清理机制。
+#### 3.2 坐标几何、启动门控与输入法适配
+* **统一坐标与启动门控**：统一采用 `getLocationInWindow` 对齐 Qt 界面与 Android 原生容器，并通过 `OBSAndroidPermissionsAttachMainWindowReadyGate` 将启动期系统权限、录屏与 USB 授权弹窗统一延后至主窗口表面就绪后放行。
+* **非阻塞输入法与拖拽派发 (`qt-6.12.0-deadlock-protector.patch`)**：过滤多余 `showSoftInput` 请求，并将输入法/拖拽/位置 QPA 回调中的 `AndroidDeadlockProtector` + `BlockingQueuedConnection` 替换为有界队列派发（配合 `OBSBasic` / `OBSRemux` 异步拖放确认框），避免 UI↔Qt 互锁与 `eglSurface()` `qFatal` 闪退。
 
 #### 3.3 外接 HDMI/DP 投影、obs-websocket 与 Lua 脚本
 * **外接显示器投影 (`ObsPresentationHost`)**：通过 Android `Presentation` 直接驱动外接 HDMI/DP 显示器输出全屏投影并记忆显示器身份；窗口投影与独立悬浮统计窗口在主界面激活时保持置顶并支持拖拽。
 * **远程控制与脚本自动化**：内置 **obs-websocket**、**LuaJIT / `obslua`**（`libobs-scripting` 与 `libobslua` 随包打包并通过 APK `DT_NEEDED` 校验）以及 Android **自动场景切换器**。
+
+#### 3.4 通知栏快捷操作、悬浮窗与后台保活 (`ObsForegroundService` / `ObsFloatingControlsHost`)
+* **后台事件循环与看门狗**：启用 Qt 后台事件循环（`QT_BLOCK_EVENT_LOOPS_WHEN_SUSPENDED=0` 与 `android.app.background_running=true`），使通知栏与悬浮窗快捷操作在后台即可立即响应，并将后台告警转为非模态系统通知避免阻塞。
+* **双独立窗口悬浮控制**：悬浮球（`50dp` 磨砂球）与展开控制胶囊（直播/录制/暂停继续/保存回放/返回主界面/收起）采用双独立固定尺寸窗口，避免 SurfaceFlinger 缩放跳位，支持闲置吸边与录屏低透明避让（API ≤ 33 为 `0.38`，API 34+ 为 `0.66`，或按需勾选自动隐藏）。
 
 ---
 

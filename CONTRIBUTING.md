@@ -11,13 +11,13 @@ Contributions via Issues and Pull Requests are welcome in both English and Chine
 
 ### Reporting Issues
 
-When reporting a bug, please provide the following details to help us triage efficiently:
-1. **Device & OS**: Device model, SoC architecture, Android OS version (and OEM ROM version if applicable).
-2. **App Version**: APK version string and build Git commit SHA.
-3. **Codec Details**: Active MediaCodec hardware component name (available from logs).
-4. **Scene Configuration**: Source types, base/output resolution, and target frame rate.
-5. **Reproduction Steps**: Step-by-step reproduction instructions, distinguishing whether an issue occurs in preview, recording, or streaming.
-6. **Sanitized Logs**: Attach relevant OBS logs or `adb logcat` output. **Always remove stream keys, personal credentials, private local network IPs, and private file paths before posting.**
+Bug reports, feature requests, and device compatibility feedback are all welcome—no strict template is required. Just describe what happened in plain words:
+
+1. **What happened**: What you tried to do and what went wrong (screenshots or screen recordings help a lot).
+2. **Device & version**: Phone/tablet model, Android version, and APK version (e.g., `v0.3.1`, visible in **About**).
+3. **Logs (optional)**: If convenient, export a log via **`☰` → Help → Log Files** inside OBS. **Please remove stream keys, tokens, or private paths before posting.**
+
+> Don't worry if you're unsure about technical details like chipset or codec names—sharing what you observed is plenty to get started.
 
 ### Code & Contribution Guidelines
 
@@ -35,13 +35,13 @@ When reporting a bug, please provide the following details to help us triage eff
 
 ### 问题反馈 (Reporting Issues)
 
-提交 Bug 时，请尽量提供以下上下文以帮助快速定位问题：
-1. **设备与系统**：设备型号、SoC 芯片架构、Android 系统版本（及厂商系统版本）；
-2. **应用版本**：APK 版本号及构建 Git Commit SHA；
-3. **编解码信息**：实际工作的 MediaCodec 硬件组件名称（可从日志获取）；
-4. **场景配置**：来源类型、画布/输出分辨率与目标帧率；
-5. **复现步骤**：清晰的复现路径，并标明异常发生在预览界面还是录像/推流输出中；
-6. **脱敏日志**：提供 OBS 运行日志或 `adb logcat` 片段。**上传前请务必移除个人推流密钥（Stream Key）、敏感 Token、局域网 IP 及私有路径信息**。
+欢迎反馈 Bug、提出功能建议或分享设备兼容性情况，不需要严格套用复杂模板，用自己的话把问题说清楚即可：
+
+1. **遇到了什么问题**：大致操作步骤与异常现象（有截图或录屏更好）。
+2. **设备与版本**：手机/平板型号、Android 系统版本、使用的安装包版本（如 `v0.3.1`，可在「关于」查看）。
+3. **日志（可选）**：如果方便，可在应用内通过 **`☰` → 帮助 → 日志文件** 导出日志。**上传前请记得删掉推流码（Stream Key）、账号 Token 等隐私信息。**
+
+> 不清楚芯片型号、编码器名称等技术细节也没关系，先发出来我们一起排查即可。
 
 ### 贡献规范 (Code & PR Guidelines)
 
