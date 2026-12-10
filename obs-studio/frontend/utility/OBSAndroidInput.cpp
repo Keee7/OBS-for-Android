@@ -1061,7 +1061,7 @@ protected:
 					comboPress = cb;
 				break;
 			}
-			if (comboBoxForPopup(pw->window())) {
+			if (comboBoxForPopup(pw->window()) || qobject_cast<QScrollBar *>(pw)) {
 				timer.stop();
 				armed = false;
 				target.clear();
@@ -1141,6 +1141,10 @@ private:
 		/* Android may deliver a press over the native preview to the main window. */
 		if (QWidget *hit = receiver->childAt(receiver->mapFromGlobal(pressGlobal)))
 			receiver = hit;
+
+		/* Do not open Qt's untranslated desktop scrollbar context menu on touch long-press. */
+		if (qobject_cast<QScrollBar *>(receiver))
+			return false;
 
 		/* Qt applies the widget policies and routes scroll-area viewport events
 		 * through the owner with the viewport position intact. */
