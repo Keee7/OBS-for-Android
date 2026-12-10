@@ -23,9 +23,33 @@
 
 #include "moc_OBSTranslator.cpp"
 
-QString OBSTranslator::translate(const char *, const char *sourceText, const char *, int) const
+#include <cstring>
+
+QString OBSTranslator::translate(const char *context, const char *sourceText, const char *, int) const
 {
+	if (!sourceText)
+		return QString();
+
 	const char *out = nullptr;
+	if (context && (std::strcmp(context, "QLineEdit") == 0 || std::strcmp(context, "QWidgetTextControl") == 0)) {
+		static constexpr struct {
+			const char *qtText;
+			const char *obsKey;
+		} kTextEditMap[] = {
+			{"&Undo", "Undo.Undo"},
+			{"&Redo", "Undo.Redo"},
+			{"Cu&t", "Cut"},
+			{"&Copy", "Copy"},
+			{"&Paste", "Paste"},
+			{"Delete", "Delete"},
+			{"Select All", "SelectAll"},
+		};
+		for (const auto &entry : kTextEditMap) {
+			if (std::strcmp(sourceText, entry.qtText) == 0 && App()->TranslateString(entry.obsKey, &out))
+				return QT_UTF8(out);
+		}
+	}
+
 	QString str(sourceText);
 	str.replace(" ", "");
 	if (!App()->TranslateString(QT_TO_UTF8(str), &out)) {

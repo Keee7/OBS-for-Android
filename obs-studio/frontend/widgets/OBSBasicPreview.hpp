@@ -90,6 +90,9 @@ private:
 	float groupRot = 0.0f;
 	bool updatingXScrollBar = false;
 	bool updatingYScrollBar = false;
+#ifdef __ANDROID__
+	bool pinchActive = false;
+#endif
 
 	std::vector<SnapGuide> snapGuides;
 	std::vector<obs_sceneitem_t *> hoveredPreviewItems;
@@ -144,6 +147,9 @@ public:
 	virtual void keyReleaseEvent(QKeyEvent *event) override;
 
 	virtual void wheelEvent(QWheelEvent *event) override;
+#ifdef __ANDROID__
+	virtual bool event(QEvent *event) override;
+#endif
 
 	virtual void mousePressEvent(QMouseEvent *event) override;
 	virtual void mouseReleaseEvent(QMouseEvent *event) override;

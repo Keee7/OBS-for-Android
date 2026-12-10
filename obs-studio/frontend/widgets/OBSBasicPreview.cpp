@@ -2,6 +2,12 @@
 
 #include <utility/display-helpers.hpp>
 #include <widgets/OBSBasic.hpp>
+#ifdef __ANDROID__
+#include <QGestureEvent>
+#include <QPinchGesture>
+#include <algorithm>
+#include <cmath>
+#endif
 
 #include "moc_OBSBasicPreview.cpp"
 
@@ -34,6 +40,10 @@ OBSBasicPreview::OBSBasicPreview(QWidget *parent, Qt::WindowFlags flags) : OBSQT
 {
 	ResetScrollingOffset();
 	setMouseTracking(true);
+#ifdef __ANDROID__
+	setAttribute(Qt::WA_AcceptTouchEvents);
+	grabGesture(Qt::PinchGesture);
+#endif
 }
 
 OBSBasicPreview::~OBSBasicPreview()
@@ -625,8 +635,62 @@ void OBSBasicPreview::wheelEvent(QWheelEvent *event)
 	OBSQTDisplay::wheelEvent(event);
 }
 
+#ifdef __ANDROID__
+bool OBSBasicPreview::event(QEvent *event)
+{
+	if (event->type() == QEvent::Gesture) {
+		auto *ge = static_cast<QGestureEvent *>(event);
+		if (auto *pinch = static_cast<QPinchGesture *>(ge->gesture(Qt::PinchGesture))) {
+			const Qt::GestureState st = pinch->state();
+			if (st == Qt::GestureStarted) {
+				pinchActive = true;
+				mouseDown = false;
+				mouseMoved = false;
+				selectionBox = false;
+			} else if (st == Qt::GestureUpdated && pinchActive) {
+				if (pinch->changeFlags() & QPinchGesture::ScaleFactorChanged) {
+					const qreal step = pinch->scaleFactor();
+					if (step > 0.0 && std::isfinite(step)) {
+						const float minScale =
+							std::pow(ZOOM_SENSITIVITY, float(-MAX_SCALING_LEVEL));
+						const float maxScale =
+							std::pow(ZOOM_SENSITIVITY, float(MAX_SCALING_LEVEL));
+						const float clampedStep = std::clamp(float(step), 0.7f, 1.4f);
+						const float baseScale = scalingAmount > 0.0f ? scalingAmount : 1.0f;
+						const float newScale =
+							std::clamp(baseScale * clampedStep, minScale, maxScale);
+						const int32_t newLevel = int32_t(
+							std::lround(std::log(newScale) / std::log(ZOOM_SENSITIVITY)));
+
+						SetFixedScaling(true);
+						SetScalingLevelAndAmount(newLevel, newScale);
+					}
+				}
+
+				const QPointF delta = pinch->centerPoint() - pinch->lastCenterPoint();
+				OBSBasic *main = OBSBasic::Get();
+				const float pixelRatio = main ? main->GetDevicePixelRatio() : float(devicePixelRatioF());
+				scrollingOffset.x += pixelRatio * float(delta.x());
+				scrollingOffset.y += pixelRatio * float(delta.y());
+				ClampScrollingOffsets();
+				emit DisplayResized();
+			} else if (st == Qt::GestureFinished || st == Qt::GestureCanceled) {
+				pinchActive = false;
+			}
+			ge->accept(pinch);
+			return true;
+		}
+	}
+	return OBSQTDisplay::event(event);
+}
+#endif
+
 void OBSBasicPreview::mousePressEvent(QMouseEvent *event)
 {
+#ifdef __ANDROID__
+	if (pinchActive)
+		return;
+#endif
 	QPointF pos = event->position();
 
 	if (scrollMode && IsFixedScaling() && event->button() == Qt::LeftButton) {
@@ -810,6 +874,10 @@ void OBSBasicPreview::ProcessClick(const vec2 &pos)
 
 void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 {
+#ifdef __ANDROID__
+	if (pinchActive)
+		return;
+#endif
 	if (scrollMode) {
 		setCursor(Qt::OpenHandCursor);
 	}
@@ -1729,6 +1797,10 @@ void OBSBasicPreview::RotateItem(const vec2 &pos)
 
 void OBSBasicPreview::mouseMoveEvent(QMouseEvent *event)
 {
+#ifdef __ANDROID__
+	if (pinchActive)
+		return;
+#endif
 	OBSBasic *main = OBSBasic::Get();
 	changed = true;
 

@@ -420,11 +420,6 @@ static bool isAndroidScrollTargetAllowed(const QWidget *area)
 {
 	if (!area)
 		return false;
-	if (const auto *itemView = qobject_cast<const QAbstractItemView *>(area)) {
-		// Preserve single-finger drag-and-drop reordering in lists like Scenes and Sources.
-		if (itemView->dragEnabled() && itemView->dragDropMode() != QAbstractItemView::NoDragDrop)
-			return false;
-	}
 	const QWidget *win = area->window();
 	if (!win)
 		return true;
@@ -935,6 +930,20 @@ protected:
 		 * 自己 close() 会绕过它；而根界面上浮动 dock 之类也是顶层窗，close() 会把它直接收掉。
 		 * 送 Escape 就等于把"桌面上按 Escape 会发生什么"原样搬过来：QDialog 靠 app_event_filter:266
 		 * 放行 + 它自己的 keyPressEvent reject，投影仪/Multiview 靠那条快捷键。 */
+		case QEvent::ApplicationStateChange:
+			if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
+				timer.stop();
+				armed = false;
+				comboPress = nullptr;
+				target.clear();
+			}
+			break;
+		case QEvent::WindowDeactivate:
+			timer.stop();
+			armed = false;
+			comboPress = nullptr;
+			target.clear();
+			break;
 		case QEvent::KeyPress: {
 			QKeyEvent *ke = static_cast<QKeyEvent *>(ev);
 			if (ke->key() != Qt::Key_Back)
