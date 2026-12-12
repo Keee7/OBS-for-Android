@@ -284,6 +284,7 @@ struct uvc_source {
 	char usb_id[16];      /* 首台匹配设备的 "vid:pid"（label 前缀），拔插换号后按它认设备 */
 
 	/* 采集线程与拆除协议（照 nikon-source/camera2-input.c：shutting_down 置 1 后 join） */
+	pthread_mutex_t lifecycle_mtx;
 	pthread_t thread;
 	volatile long thread_started;
 	volatile long shutting_down;
@@ -5764,22 +5765,30 @@ static void *uvc_thread_main(void *arg)
 
 static void uvc_start_thread(struct uvc_source *s)
 {
-	if (os_atomic_load_long(&s->thread_started))
+	pthread_mutex_lock(&s->lifecycle_mtx);
+	if (os_atomic_load_long(&s->thread_started)) {
+		pthread_mutex_unlock(&s->lifecycle_mtx);
 		return;
+	}
 	android_usb_wait_start(&s->usb_wait);
 	os_atomic_set_long(&s->shutting_down, 0);
 	if (pthread_create(&s->thread, NULL, uvc_thread_main, s) != 0) {
 		blog(LOG_ERROR, "uvc: 采集线程创建失败");
 		android_usb_wait_finish(&s->usb_wait);
+		pthread_mutex_unlock(&s->lifecycle_mtx);
 		return;
 	}
 	os_atomic_set_long(&s->thread_started, 1);
+	pthread_mutex_unlock(&s->lifecycle_mtx);
 }
 
 static void uvc_stop_thread(struct uvc_source *s)
 {
-	if (!os_atomic_load_long(&s->thread_started))
+	pthread_mutex_lock(&s->lifecycle_mtx);
+	if (!os_atomic_load_long(&s->thread_started)) {
+		pthread_mutex_unlock(&s->lifecycle_mtx);
 		return;
+	}
 	os_atomic_set_long(&s->shutting_down, 1);
 	android_usb_wait_cancel(&s->usb_wait);
 	uvc_retire_gate_signal(s);
@@ -5788,6 +5797,7 @@ static void uvc_stop_thread(struct uvc_source *s)
 	pthread_join(s->thread, NULL);
 	android_usb_wait_finish(&s->usb_wait);
 	os_atomic_set_long(&s->thread_started, 0);
+	pthread_mutex_unlock(&s->lifecycle_mtx);
 }
 
 /* ---------------- 源接口 ---------------- */
@@ -6209,6 +6219,9 @@ static void *uvc_create(obs_data_t *settings, obs_source_t *source)
 		bfree(s);
 		return NULL;
 	}
+	pthread_mutex_init_value(&s->lifecycle_mtx);
+	if (pthread_mutex_init(&s->lifecycle_mtx, NULL) != 0)
+		blog(LOG_ERROR, "uvc: 初始化生命周期互斥锁失败，采集线程启停将不受互斥保护");
 	pthread_mutex_init_value(&s->mtx);
 	if (pthread_mutex_init(&s->mtx, NULL) != 0)
 		blog(LOG_ERROR, "uvc: 初始化互斥锁失败，状态文本更新将不受互斥保护");
@@ -6243,6 +6256,7 @@ static void uvc_destroy(void *data)
 	uvc_source_release_retire_gate(s);
 	android_usb_wait_destroy(&s->usb_wait);
 	pthread_mutex_destroy(&s->mtx);
+	pthread_mutex_destroy(&s->lifecycle_mtx);
 	bfree(s);
 }
 

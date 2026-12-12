@@ -91,6 +91,7 @@ struct screen_source {
 	AImageReader *gpu_reader;
 
 	uint64_t next_try_ns;
+	bool activated;
 	bool consent_asked;
 	volatile long manual_consent_requested;
 	int32_t display_generation;
@@ -503,7 +504,7 @@ static int request_screen_consent(struct screen_source *c)
 
 static void try_start(struct screen_source *c)
 {
-	if (!obs_source_active(c->source))
+	if (!c->activated)
 		return;
 
 	obs_enter_graphics();
@@ -696,6 +697,7 @@ static void screen_activate(void *data)
 	struct screen_source *c = data;
 
 	pthread_mutex_lock(&c->lifecycle_mx);
+	c->activated = true;
 	c->consent_asked = false;
 	try_start(c);
 	pthread_mutex_unlock(&c->lifecycle_mx);
@@ -706,6 +708,7 @@ static void screen_deactivate(void *data)
 	struct screen_source *c = data;
 
 	pthread_mutex_lock(&c->lifecycle_mx);
+	c->activated = false;
 	close_capture(c, "源停用");
 	pthread_mutex_unlock(&c->lifecycle_mx);
 }
@@ -716,11 +719,13 @@ static void screen_video_tick(void *data, float seconds)
 	const uint64_t now = os_gettime_ns();
 
 	UNUSED_PARAMETER(seconds);
-	// OBS ticks inactive sources too. Do not immediately reopen after deactivate.
-	if (!obs_source_active(c->source))
-		return;
 
 	pthread_mutex_lock(&c->lifecycle_mx);
+	// OBS ticks inactive sources too. Do not reopen before screen_activate runs.
+	if (!c->activated) {
+		pthread_mutex_unlock(&c->lifecycle_mx);
+		return;
+	}
 	if (os_atomic_exchange_long(&c->manual_consent_requested, 0)) {
 		close_capture(c, "new screen capture consent requested");
 		c->cpu_fallback = false;

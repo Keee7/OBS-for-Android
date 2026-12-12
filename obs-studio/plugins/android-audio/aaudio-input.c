@@ -67,8 +67,10 @@ struct aaudio_source {
 	obs_source_t *source;
 
 	AAudioStream *stream;
+	pthread_mutex_t lifecycle_mtx;
 	pthread_t thread;
 	bool thread_started;
+	bool activated;
 	atomic_bool stopping;
 	os_event_t *wake_event;
 
@@ -650,7 +652,7 @@ static void aaudio_route_changed(void *param)
 	os_event_signal(data->wake_event);
 }
 
-static void aaudio_capture_stop(struct aaudio_source *data)
+static void aaudio_capture_stop_locked(struct aaudio_source *data)
 {
 	if (data->thread_started) {
 		atomic_store(&data->stopping, true);
@@ -673,7 +675,7 @@ static void aaudio_capture_stop(struct aaudio_source *data)
 	     (unsigned long long) atomic_load_explicit(&data->frames_total, memory_order_relaxed));
 }
 
-static bool aaudio_capture_start(struct aaudio_source *data)
+static bool aaudio_capture_start_locked(struct aaudio_source *data)
 {
 	if (data->thread_started)
 		return true;
@@ -713,6 +715,13 @@ static void *aaudio_create(obs_data_t *settings, obs_source_t *source)
 		bfree(data);
 		return NULL;
 	}
+	pthread_mutex_init_value(&data->lifecycle_mtx);
+	if (pthread_mutex_init(&data->lifecycle_mtx, NULL) != 0) {
+		blog(LOG_ERROR, "aaudio: 初始化生命周期互斥锁失败");
+		os_event_destroy(data->wake_event);
+		bfree(data);
+		return NULL;
+	}
 
 	aaudio_settings_apply(data, settings);
 	return data;
@@ -724,7 +733,11 @@ static void aaudio_destroy(void *ptr)
 	if (!data)
 		return;
 
-	aaudio_capture_stop(data);
+	pthread_mutex_lock(&data->lifecycle_mtx);
+	data->activated = false;
+	aaudio_capture_stop_locked(data);
+	pthread_mutex_unlock(&data->lifecycle_mtx);
+	pthread_mutex_destroy(&data->lifecycle_mtx);
 	os_event_destroy(data->wake_event);
 	bfree(data);
 }
@@ -732,27 +745,33 @@ static void aaudio_destroy(void *ptr)
 static void aaudio_activate(void *ptr)
 {
 	struct aaudio_source *data = ptr;
-	aaudio_capture_start(data);
+	pthread_mutex_lock(&data->lifecycle_mtx);
+	data->activated = true;
+	aaudio_capture_start_locked(data);
+	pthread_mutex_unlock(&data->lifecycle_mtx);
 }
 
 static void aaudio_deactivate(void *ptr)
 {
 	struct aaudio_source *data = ptr;
-	aaudio_capture_stop(data);
+	pthread_mutex_lock(&data->lifecycle_mtx);
+	data->activated = false;
+	aaudio_capture_stop_locked(data);
+	pthread_mutex_unlock(&data->lifecycle_mtx);
 }
 
 static void aaudio_update(void *ptr, obs_data_t *settings)
 {
 	struct aaudio_source *data = ptr;
-	bool running = data->thread_started;
-
-	if (running)
-		aaudio_capture_stop(data);
+	pthread_mutex_lock(&data->lifecycle_mtx);
+	if (data->thread_started)
+		aaudio_capture_stop_locked(data);
 
 	aaudio_settings_apply(data, settings);
 
-	if (running && obs_source_active(data->source))
-		aaudio_capture_start(data);
+	if (data->activated)
+		aaudio_capture_start_locked(data);
+	pthread_mutex_unlock(&data->lifecycle_mtx);
 }
 
 static void aaudio_get_defaults(obs_data_t *settings)

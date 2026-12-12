@@ -131,6 +131,7 @@ struct camera2_source {
 	uint64_t next_retry_ns;
 	uint64_t retry_ms;
 	uint32_t stall_count;
+	bool activated;
 	bool session_configured;
 	bool session_received_frame;
 
@@ -939,6 +940,10 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	struct camera2_stream *s = &c->s;
 	struct camera2_info cam;
 
+	/* 兜底不变量：绝不允许在旧会话/旧 reader 仍存活时覆盖句柄，否则 Java 侧会永久 camera busy。 */
+	if (capture_is_open(c))
+		close_capture_locked(c, "重开前清理旧会话");
+
 	if (!camera2_jni_ready()) {
 		set_error_key(c, "Err.NoManager", NULL, 0);
 		return false;
@@ -1613,7 +1618,7 @@ static void camera2_video_tick(void *data, float seconds)
 		return;
 	}
 
-	if (allowed && !capture_is_open(c) && obs_source_active(c->source) && now >= c->next_retry_ns &&
+	if (allowed && !capture_is_open(c) && c->activated && now >= c->next_retry_ns &&
 	    !open_capture(c)) {
 		char err_copy[512];
 		get_error_text(c, err_copy, sizeof(err_copy));
@@ -1751,9 +1756,13 @@ static void camera2_destroy(void *data)
 static void camera2_activate(void *data)
 {
 	struct camera2_source *c = data;
+	c->activated = true;
 	blog(LOG_INFO, "android-camera: 源 '%s' 已激活，目标相机='%s'",
 	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
 	log_camera_bus_state("activate");
+
+	if (capture_is_open(c))
+		return;
 
 	if (!open_capture(c)) {
 		char err_copy[512];
@@ -1766,6 +1775,7 @@ static void camera2_activate(void *data)
 static void camera2_deactivate(void *data)
 {
 	struct camera2_source *c = data;
+	c->activated = false;
 	blog(LOG_INFO, "android-camera: 源 '%s' 已停用", obs_source_get_name(c->source));
 	close_capture(c, "deactivate");
 }
@@ -1837,7 +1847,7 @@ static void camera2_update(void *data, obs_data_t *settings)
 
 	/* 换相机 = 换独占设备，只能拆了重开；正在采集才要重开，没 activate 的时候留着不动，
 	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
-	if (obs_source_active(c->source)) {
+	if (c->activated) {
 		close_capture(c, "update");
 		if (!open_capture(c)) {
 			char err_copy[512];
