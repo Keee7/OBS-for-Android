@@ -66,14 +66,19 @@ static void attachAndroidRawTouchTracker(const QWidget *w)
 static QPoint androidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
 {
 	if (w) {
-		const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-								       "getLastRawX");
-		const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-								       "getLastRawY");
-		if (!std::isnan(rx) && !std::isnan(ry)) {
-			const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
-			return QPoint(static_cast<int>(std::lround(rx / dpr)),
-				      static_cast<int>(std::lround(ry / dpr)));
+		if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
+			jobject view = reinterpret_cast<jobject>(wh->winId());
+			const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+									       "getLastRawX", "(Landroid/view/View;)F",
+									       view);
+			const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
+									       "getLastRawY", "(Landroid/view/View;)F",
+									       view);
+			if (!std::isnan(rx) && !std::isnan(ry)) {
+				const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
+				return QPoint(static_cast<int>(std::lround(rx / dpr)),
+					      static_cast<int>(std::lround(ry / dpr)));
+			}
 		}
 	}
 	return event->globalPosition().toPoint();
@@ -437,6 +442,10 @@ void OBSProjector::ShowProjectorContextMenu(const QPoint &globalPos)
 
 void OBSProjector::contextMenuEvent(QContextMenuEvent *event)
 {
+#ifdef __ANDROID__
+	androidDragMode = AndroidDragNone;
+	androidDragActive = false;
+#endif
 	ShowProjectorContextMenu(event->globalPos());
 	event->accept();
 }

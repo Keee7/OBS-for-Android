@@ -10,32 +10,49 @@ import android.view.View;
 import android.view.ViewGroup;
 
 import java.util.ArrayDeque;
+import java.util.WeakHashMap;
 
 /** An OBS render target in the owning QtWindow's normal Android view hierarchy. */
 public final class ObsDisplayHost implements TextureView.SurfaceTextureListener {
     private static final Handler ui = new Handler(Looper.getMainLooper());
-    private static volatile float lastRawX = Float.NaN;
-    private static volatile float lastRawY = Float.NaN;
+    private static final WeakHashMap<View, float[]> rawTouchByView = new WeakHashMap<>();
 
-    /** Observe raw physical screen touch coordinates without intercepting Qt events. */
+    /** Observe raw physical screen touch coordinates per View without intercepting Qt events. */
     public static void attachRawTouchTracker(final View view) {
         if (view == null)
             return;
         ui.post(() -> view.setOnTouchListener((v, ev) -> {
             if (ev != null) {
-                lastRawX = ev.getRawX();
-                lastRawY = ev.getRawY();
+                synchronized (rawTouchByView) {
+                    float[] xy = rawTouchByView.get(v);
+                    if (xy == null) {
+                        xy = new float[] { Float.NaN, Float.NaN };
+                        rawTouchByView.put(v, xy);
+                    }
+                    xy[0] = ev.getRawX();
+                    xy[1] = ev.getRawY();
+                }
             }
             return false;
         }));
     }
 
-    public static float getLastRawX() {
-        return lastRawX;
+    public static float getLastRawX(final View view) {
+        if (view == null)
+            return Float.NaN;
+        synchronized (rawTouchByView) {
+            final float[] xy = rawTouchByView.get(view);
+            return xy != null ? xy[0] : Float.NaN;
+        }
     }
 
-    public static float getLastRawY() {
-        return lastRawY;
+    public static float getLastRawY(final View view) {
+        if (view == null)
+            return Float.NaN;
+        synchronized (rawTouchByView) {
+            final float[] xy = rawTouchByView.get(view);
+            return xy != null ? xy[1] : Float.NaN;
+        }
     }
 
     private static final class Retired {

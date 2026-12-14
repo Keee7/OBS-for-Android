@@ -59,6 +59,8 @@ private:
 	int lastPinchY0 = 0;
 	int lastPinchX1 = 0;
 	int lastPinchY1 = 0;
+	int pinchId0 = -1;
+	int pinchId1 = -1;
 #endif
 
 	static void SourceRemoved(void *data, calldata_t *params);
@@ -68,12 +70,13 @@ private:
 	bool GetSourceRelativeXY(int mouseX, int mouseY, int &x, int &y);
 
 	bool HandleMouseClickEvent(QMouseEvent *event);
-	bool HandleMouseMoveEvent(QMouseEvent *event);
+	bool HandleMouseMoveEvent(QEvent *event);
 	bool HandleMouseWheelEvent(QWheelEvent *event);
 	bool HandleFocusEvent(QFocusEvent *event);
 	bool HandleKeyEvent(QKeyEvent *event);
 #ifdef __ANDROID__
 	bool HandleTouchEvent(QTouchEvent *event);
+	void CancelActiveAndroidTouch();
 	void TriggerLongPressRightClick();
 	void GetSourceRelativeXYClamped(int mouseX, int mouseY, int &relX, int &relY);
 	void SendBrowserTouchMulti(int action, int x0, int y0, int x1, int y1);

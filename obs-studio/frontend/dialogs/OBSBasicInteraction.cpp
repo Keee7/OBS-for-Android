@@ -24,7 +24,9 @@
 
 #include <qt-wrappers.hpp>
 
+#include <QEnterEvent>
 #include <QInputEvent>
+#include <cmath>
 #ifdef __ANDROID__
 #include <QHBoxLayout>
 #include <QLabel>
@@ -148,12 +150,7 @@ OBSBasicInteraction::OBSBasicInteraction(QWidget *parent, OBSSource source_)
 OBSBasicInteraction::~OBSBasicInteraction()
 {
 #ifdef __ANDROID__
-	if (longPressTimer)
-		longPressTimer->stop();
-	if (twoFingerActive && isAndroidBrowser) {
-		SendBrowserTouchMulti(3, lastPinchX0, lastPinchY0, lastPinchX1, lastPinchY1);
-		twoFingerActive = false;
-	}
+	CancelActiveAndroidTouch();
 #endif
 	// since QT fakes a mouse movement while destructing a widget
 	// remove our event filter
@@ -178,7 +175,7 @@ OBSEventFilter *OBSBasicInteraction::BuildEventFilter()
 		case QEvent::MouseMove:
 		case QEvent::Enter:
 		case QEvent::Leave:
-			return this->HandleMouseMoveEvent(static_cast<QMouseEvent *>(event));
+			return this->HandleMouseMoveEvent(event);
 
 		case QEvent::Wheel:
 			return this->HandleMouseWheelEvent(static_cast<QWheelEvent *>(event));
@@ -247,8 +244,7 @@ void OBSBasicInteraction::closeEvent(QCloseEvent *event)
 		return;
 	}
 #ifdef __ANDROID__
-	if (longPressTimer)
-		longPressTimer->stop();
+	CancelActiveAndroidTouch();
 #endif
 
 	config_set_int(App()->GetAppConfig(), "InteractionWindow", "cx", width());
@@ -313,7 +309,7 @@ static int TranslateQtKeyboardEventModifiers(QInputEvent *event, bool mouseEvent
 	return obsModifiers;
 }
 
-static int TranslateQtMouseEventModifiers(QMouseEvent *event)
+static int TranslateQtMouseEventModifiers(QSinglePointEvent *event)
 {
 	int modifiers = TranslateQtKeyboardEventModifiers(event, true);
 
@@ -346,19 +342,23 @@ bool OBSBasicInteraction::GetSourceRelativeXY(int mouseX, int mouseY, int &relX,
 
 	GetScaleAndCenterPos(sourceCX, sourceCY, size.width(), size.height(), x, y, scale);
 
+	if (scale <= 0.0f) {
+		return false;
+	}
+
 	if (x > 0) {
-		relX = int(float(mouseXscaled - x) / scale);
-		relY = int(float(mouseYscaled / scale));
+		relX = int(std::floor(float(mouseXscaled - x) / scale));
+		relY = int(std::floor(float(mouseYscaled) / scale));
 	} else {
-		relX = int(float(mouseXscaled / scale));
-		relY = int(float(mouseYscaled - y) / scale);
+		relX = int(std::floor(float(mouseXscaled) / scale));
+		relY = int(std::floor(float(mouseYscaled - y) / scale));
 	}
 
 	// Confirm mouse is inside the source
-	if (relX < 0 || relX > int(sourceCX)) {
+	if (relX < 0 || relX >= int(sourceCX)) {
 		return false;
 	}
-	if (relY < 0 || relY > int(sourceCY)) {
+	if (relY < 0 || relY >= int(sourceCY)) {
 		return false;
 	}
 
@@ -433,19 +433,22 @@ bool OBSBasicInteraction::HandleMouseClickEvent(QMouseEvent *event)
 	return true;
 }
 
-bool OBSBasicInteraction::HandleMouseMoveEvent(QMouseEvent *event)
+bool OBSBasicInteraction::HandleMouseMoveEvent(QEvent *event)
 {
+	const bool isLeave = event->type() == QEvent::Leave;
 #ifdef __ANDROID__
-	if (event->type() != QEvent::Leave && event->source() != Qt::MouseEventNotSynthesized)
+	if (event->type() == QEvent::MouseMove &&
+	    static_cast<QMouseEvent *>(event)->source() != Qt::MouseEventNotSynthesized)
 		return true;
 #endif
 	struct obs_mouse_event mouseEvent = {};
 
-	bool mouseLeave = event->type() == QEvent::Leave;
+	bool mouseLeave = isLeave;
 
 	if (!mouseLeave) {
-		mouseEvent.modifiers = TranslateQtMouseEventModifiers(event);
-		QPoint pos = event->pos();
+		auto *ptEvent = static_cast<QSinglePointEvent *>(event);
+		mouseEvent.modifiers = TranslateQtMouseEventModifiers(ptEvent);
+		QPoint pos = ptEvent->position().toPoint();
 #ifdef __ANDROID__
 		if (longPressTimer && longPressTimer->isActive()) {
 			const int dx = pos.x() - longPressWidgetPos.x();
@@ -470,6 +473,27 @@ bool OBSBasicInteraction::HandleMouseMoveEvent(QMouseEvent *event)
 }
 
 #ifdef __ANDROID__
+void OBSBasicInteraction::CancelActiveAndroidTouch()
+{
+	if (longPressTimer)
+		longPressTimer->stop();
+	if (twoFingerActive) {
+		if (isAndroidBrowser && source)
+			SendBrowserTouchMulti(3, lastPinchX0, lastPinchY0, lastPinchX1, lastPinchY1);
+		twoFingerActive = false;
+	}
+	if (singleTouchActive) {
+		if (source) {
+			struct obs_mouse_event cancelEvent = {};
+			obs_source_send_mouse_move(source, &cancelEvent, true);
+		}
+		singleTouchActive = false;
+	}
+	pinchId0 = -1;
+	pinchId1 = -1;
+	longPressTriggered = false;
+	waitAllTouchReleased = false;
+}
 void OBSBasicInteraction::TriggerLongPressRightClick()
 {
 	if (!source || twoFingerActive)
@@ -503,14 +527,14 @@ void OBSBasicInteraction::GetSourceRelativeXYClamped(int mouseX, int mouseY, int
 		return;
 	}
 	if (x > 0) {
-		relX = int(float(mouseXscaled - x) / scale);
-		relY = int(float(mouseYscaled) / scale);
+		relX = int(std::floor(float(mouseXscaled - x) / scale));
+		relY = int(std::floor(float(mouseYscaled) / scale));
 	} else {
-		relX = int(float(mouseXscaled) / scale);
-		relY = int(float(mouseYscaled - y) / scale);
+		relX = int(std::floor(float(mouseXscaled) / scale));
+		relY = int(std::floor(float(mouseYscaled - y) / scale));
 	}
-	relX = std::clamp(relX, 0, int(sourceCX));
-	relY = std::clamp(relY, 0, int(sourceCY));
+	relX = std::clamp(relX, 0, int(sourceCX) - 1);
+	relY = std::clamp(relY, 0, int(sourceCY) - 1);
 }
 
 void OBSBasicInteraction::SendBrowserTouchMulti(int action, int x0, int y0, int x1, int y1)
@@ -544,20 +568,7 @@ bool OBSBasicInteraction::HandleTouchEvent(QTouchEvent *event)
 	}
 
 	if (event->type() == QEvent::TouchCancel || points.isEmpty()) {
-		if (longPressTimer)
-			longPressTimer->stop();
-		if (twoFingerActive) {
-			if (isAndroidBrowser)
-				SendBrowserTouchMulti(3, lastPinchX0, lastPinchY0, lastPinchX1, lastPinchY1);
-			twoFingerActive = false;
-		}
-		if (singleTouchActive) {
-			struct obs_mouse_event cancelEvent = {};
-			obs_source_send_mouse_move(source, &cancelEvent, true);
-			singleTouchActive = false;
-		}
-		longPressTriggered = false;
-		waitAllTouchReleased = false;
+		CancelActiveAndroidTouch();
 		event->accept();
 		return true;
 	}
@@ -573,12 +584,37 @@ bool OBSBasicInteraction::HandleTouchEvent(QTouchEvent *event)
 		longPressTriggered = false;
 		waitAllTouchReleased = false;
 
+		auto findById = [&](int id) -> const QEventPoint * {
+			for (const QEventPoint *pt : activePoints) {
+				if (pt->id() == id)
+					return pt;
+			}
+			return nullptr;
+		};
+
+		const QEventPoint *p0 = twoFingerActive ? findById(pinchId0) : nullptr;
+		const QEventPoint *p1 = twoFingerActive ? findById(pinchId1) : nullptr;
+		if (twoFingerActive && (!p0 || !p1)) {
+			// A tracked finger was replaced by another; finish the previous pinch cleanly to avoid jumps.
+			if (isAndroidBrowser)
+				SendBrowserTouchMulti(2, lastPinchX0, lastPinchY0, lastPinchX1, lastPinchY1);
+			twoFingerActive = false;
+			pinchId0 = -1;
+			pinchId1 = -1;
+		}
+		if (!twoFingerActive) {
+			p0 = activePoints[0];
+			p1 = activePoints[1];
+			pinchId0 = p0->id();
+			pinchId1 = p1->id();
+		}
+
 		if (isAndroidBrowser) {
 			int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-			GetSourceRelativeXYClamped(int(std::lround(activePoints[0]->position().x())),
-						   int(std::lround(activePoints[0]->position().y())), x0, y0);
-			GetSourceRelativeXYClamped(int(std::lround(activePoints[1]->position().x())),
-						   int(std::lround(activePoints[1]->position().y())), x1, y1);
+			GetSourceRelativeXYClamped(int(std::lround(p0->position().x())),
+						   int(std::lround(p0->position().y())), x0, y0);
+			GetSourceRelativeXYClamped(int(std::lround(p1->position().x())),
+						   int(std::lround(p1->position().y())), x1, y1);
 			lastPinchX0 = x0;
 			lastPinchY0 = y0;
 			lastPinchX1 = x1;
@@ -593,7 +629,7 @@ bool OBSBasicInteraction::HandleTouchEvent(QTouchEvent *event)
 			return true;
 		}
 
-		const QPointF mid = (activePoints[0]->position() + activePoints[1]->position()) * 0.5;
+		const QPointF mid = (p0->position() + p1->position()) * 0.5;
 		if (!twoFingerActive) {
 			twoFingerActive = true;
 			lastTwoFingerMid = mid;
@@ -617,6 +653,8 @@ bool OBSBasicInteraction::HandleTouchEvent(QTouchEvent *event)
 		if (isAndroidBrowser)
 			SendBrowserTouchMulti(2, lastPinchX0, lastPinchY0, lastPinchX1, lastPinchY1);
 		twoFingerActive = false;
+		pinchId0 = -1;
+		pinchId1 = -1;
 		waitAllTouchReleased = !activePoints.isEmpty();
 		event->accept();
 		return true;
