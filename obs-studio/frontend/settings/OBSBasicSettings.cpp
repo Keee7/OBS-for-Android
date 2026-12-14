@@ -5991,10 +5991,12 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 	if (simpleOutRecRateInfo) {
 		obs_video_info ovi = {};
 		obs_get_video_info(&ovi);
-		const uint32_t outCx = ovi.output_width ? ovi.output_width
-							: config_get_uint(main->Config(), "Video", "OutputCX");
-		const uint32_t outCy = ovi.output_height ? ovi.output_height
-							 : config_get_uint(main->Config(), "Video", "OutputCY");
+		const uint32_t outCx = ovi.output_width
+					       ? ovi.output_width
+					       : static_cast<uint32_t>(config_get_uint(main->Config(), "Video", "OutputCX"));
+		const uint32_t outCy = ovi.output_height
+					       ? ovi.output_height
+					       : static_cast<uint32_t>(config_get_uint(main->Config(), "Video", "OutputCY"));
 		const bool ultraHq = (qual == "HQ");
 		auto calcSimpleCrf = [outCx, outCy](int baseCrf, bool lowCpu) -> int {
 			if (lowCpu)
@@ -6007,7 +6009,8 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 		bool isWarning = false;
 		QString detail;
 		if (qual == "Stream") {
-			detail = QStringLiteral("码控：沿用串流（CBR · %1 kbps）").arg(ui->simpleOutputVBitrate->value());
+			detail = QTStr("Android.SimpleOutput.RateControl.Stream")
+					 .arg(ui->simpleOutputVBitrate->value());
 		} else if (qual != "Lossless") {
 			const char *effectiveId = recEncId;
 			if (recFallback != OBSAndroidSoftwareFallbackReason::None && recEncId) {
@@ -6034,52 +6037,54 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 				const QString modeText =
 					plan.rateMode == 0
 						? (plan.hardwareQuality == 3
-							   ? QStringLiteral("CQ · High")
-							   : (plan.hardwareQuality == 2 ? QStringLiteral("CQ · Medium")
-											: QStringLiteral("CQ · Auto")))
+							   ? QTStr("Android.SimpleOutput.RateControl.CqHigh")
+							   : (plan.hardwareQuality == 2
+								      ? QTStr("Android.SimpleOutput.RateControl.CqMedium")
+								      : QTStr("Android.SimpleOutput.RateControl.CqAuto")))
 						: QStringLiteral("%1 · %2 Mbps")
 							  .arg(plan.rateMode == 1 ? QStringLiteral("VBR")
 										  : QStringLiteral("CBR"),
 							       QString::number(double(plan.bitrateKbps) / 1000.0, 'f',
 									       1));
 				if (plan.valid) {
-					detail = QStringLiteral("码控：MediaCodec %1（%2×%3 @ %4 fps%5）")
+					detail = QTStr("Android.SimpleOutput.RateControl.MediaCodec")
 							 .arg(modeText)
 							 .arg(plan.width)
 							 .arg(plan.height)
 							 .arg(fpsText)
-							 .arg(plan.strict ? QString() : QStringLiteral(" · 兼容尝试"));
+							 .arg(plan.strict
+								      ? QString()
+								      : QTStr("Android.SimpleOutput.RateControl.CompatAttemptSuffix"));
 				} else if (plan.fallbackProbe) {
 					isWarning = true;
-					detail = QStringLiteral(
-							 "码控：未匹配当前规格，启动时尝试 MediaCodec %1（%2×%3 @ %4 fps）")
+					detail = QTStr("Android.SimpleOutput.RateControl.MediaCodecFallback")
 							 .arg(modeText)
 							 .arg(plan.width)
 							 .arg(plan.height)
 							 .arg(fpsText);
 				} else {
 					isWarning = true;
-					detail = QStringLiteral("码控：当前编码器无可用硬件码控候选（%1×%2 @ %3 fps）")
+					detail = QTStr("Android.SimpleOutput.RateControl.MediaCodecUnsupported")
 							 .arg(plan.width)
 							 .arg(plan.height)
 							 .arg(fpsText);
 				}
 			} else if (effectiveId && strcmp(effectiveId, "ffmpeg_x265") == 0) {
 				const int crf = calcSimpleCrf(ultraHq ? 16 : 23, false);
-				detail = QStringLiteral("码控：软件 HEVC (x265) CRF %1（%2×%3）")
+				detail = QTStr("Android.SimpleOutput.RateControl.SoftwareHevc")
 						 .arg(crf)
 						 .arg(outCx)
 						 .arg(outCy);
 			} else if (effectiveId && strcmp(effectiveId, "ffmpeg_aom_av1") == 0) {
 				const int cqp = ultraHq ? 30 : 40;
-				detail = QStringLiteral("码控：软件 AV1 (AOM) CQP %1（%2×%3）")
+				detail = QTStr("Android.SimpleOutput.RateControl.SoftwareAv1")
 						 .arg(cqp)
 						 .arg(outCx)
 						 .arg(outCy);
 			} else {
 				const bool lowCpu = (recEncoder == SIMPLE_ENCODER_X264_LOWCPU);
 				const int crf = calcSimpleCrf(ultraHq ? 16 : 23, lowCpu);
-				detail = QStringLiteral("码控：软件 x264 CRF %1 · %2（%3×%4）")
+				detail = QTStr("Android.SimpleOutput.RateControl.SoftwareX264")
 						 .arg(crf)
 						 .arg(lowCpu ? QStringLiteral("ultrafast") : QStringLiteral("veryfast"))
 						 .arg(outCx)
