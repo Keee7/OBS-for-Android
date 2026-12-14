@@ -837,7 +837,7 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *
 	if (!atomic_load_explicit(&data->output_allowed, memory_order_acquire))
 		return AAUDIO_CALLBACK_RESULT_CONTINUE;
 
-	/* 实时回调内无锁核对流设备 ID：若底层 HAL 静默改道，连 1 帧都不推送并立刻唤醒监护线程。 */
+	/* 实时回调内原子核对流设备 ID：若底层 HAL 静默改道，连 1 帧都不推送并立刻唤醒监护线程。 */
 	const int32_t expected_dev = atomic_load_explicit(&data->active_device_id, memory_order_acquire);
 	if (expected_dev > 0 && stream && AAudioStream_getDeviceId(stream) != expected_dev) {
 		atomic_store_explicit(&data->output_allowed, false, memory_order_release);
@@ -953,9 +953,11 @@ static void *aaudio_watch_thread(void *param)
 		}
 
 		/* 运行期严格路由守护：明确指定设备时，持续校验流设备 ID 与路由变化，
-		 * 避免目标设备断开后 HAL 静默改道到内置麦克风继续推送音频。 */
+		 * 避免目标设备断开后 HAL 静默改道到内置麦克风继续推送音频；若回调因短暂改道
+		 * 关闭了输出而 HAL 随后切回原设备，则重新校验通过后立即恢复输出，避免等待超时。 */
 		bool route_lost = false;
 		const int32_t active_dev_id = atomic_load_explicit(&data->active_device_id, memory_order_acquire);
+		const bool output_gated = !atomic_load_explicit(&data->output_allowed, memory_order_acquire);
 		if (active_dev_id > 0) {
 			const int32_t live_dev_id = AAudioStream_getDeviceId(data->stream);
 			if (live_dev_id != active_dev_id) {
@@ -963,7 +965,7 @@ static void *aaudio_watch_thread(void *param)
 				     "aaudio: 运行中流设备变更为 id=%d（预期 id=%d），停止推送音频并重建流",
 				     (int)live_dev_id, (int)active_dev_id);
 				route_lost = true;
-			} else if (route_changed) {
+			} else if (route_changed || output_gated) {
 				int32_t check_id = AAUDIO_UNSPECIFIED;
 				if (!aaudio_resolve_device(data, &check_id, &need_notify) ||
 				    check_id != active_dev_id) {
@@ -972,8 +974,18 @@ static void *aaudio_watch_thread(void *param)
 					     "停止采集以防回退其他麦克风",
 					     (int)active_dev_id, (int)check_id);
 					route_lost = true;
+				} else if (output_gated) {
+					data->clock_start_ns = 0;
+					data->last_push_ns = os_gettime_ns();
+					atomic_store_explicit(&data->output_allowed, true, memory_order_release);
+					blog(LOG_INFO, "aaudio: 短暂路由波动后设备 id=%d 校验正常，已恢复音频输出",
+					     (int)active_dev_id);
 				}
 			}
+		} else if (output_gated) {
+			data->clock_start_ns = 0;
+			data->last_push_ns = os_gettime_ns();
+			atomic_store_explicit(&data->output_allowed, true, memory_order_release);
 		}
 
 		if (route_lost) {
@@ -1178,6 +1190,10 @@ static void *aaudio_create(obs_data_t *settings, obs_source_t *source)
 	if (aaudio_load_identity_from_settings(settings, data->cfg.device_id, true, data->product,
 					       sizeof(data->product), &data->saved_device_type, saved_label,
 					       sizeof(saved_label))) {
+		/* 兼容旧场景配置：首次加载无 device_identity_id 的有效身份时原地补齐绑定，
+		 * 确保后续属性窗口取消修改或撤销时可完整恢复旧设备身份。 */
+		if (settings && !obs_data_has_user_value(settings, "device_identity_id"))
+			obs_data_set_int(settings, "device_identity_id", data->cfg.device_id);
 		aaudio_update_saved_ui_config(data, &data->cfg, 0, data->saved_device_type, data->product, saved_label);
 	} else {
 		aaudio_update_saved_ui_config(data, &data->cfg, 0, -1, NULL, NULL);
