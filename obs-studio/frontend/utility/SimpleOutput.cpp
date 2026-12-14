@@ -69,7 +69,7 @@ void SimpleOutput::LoadRecordingPreset_Lossless()
 void SimpleOutput::LoadRecordingPreset_Lossy(const char *encoderId)
 {
 #ifdef __ANDROID__
-	encoderId = OBSAndroidEncoderForVideo(encoderId, true, &androidRecordingSoftwareFallback,
+	encoderId = OBSAndroidEncoderForVideo(encoderId, false, &androidRecordingSoftwareFallback,
 					      &androidRecordingFallbackReason);
 #endif
 	videoRecording = obs_video_encoder_create(encoderId, "simple_video_recording", nullptr, nullptr);
@@ -622,12 +622,12 @@ void SimpleOutput::UpdateRecordingSettings()
 			obs_data_set_int(settings, "cqp", ultra_hq ? 30 : 40);
 		ApplySimpleSoftwarePreset(main->Config(), settings, encoder, true);
 		obs_encoder_update(videoRecording, settings);
+#ifdef __ANDROID__
 	} else if (IsSimpleMediaCodecEncoder(encoder)) {
-		OBSDataAutoRelease settings = obs_data_create();
-		obs_data_set_string(settings, "rate_control", "CBR");
-		obs_data_set_int(settings, "rate_mode", 2); /* CBR */
-		obs_data_set_int(settings, "bitrate", ultra_hq ? 12000 : 8000);
-		obs_encoder_update(videoRecording, settings);
+		OBSAndroidConfigureSimpleRecording(videoRecording, ultra_hq,
+						   config_get_uint(main->Config(), "Video", "OutputCX"),
+						   config_get_uint(main->Config(), "Video", "OutputCY"));
+#endif
 	} else if (astrcmp_n(encoder.data(), "x264", 4) == 0) {
 		UpdateRecordingSettings_x264_crf(crf);
 

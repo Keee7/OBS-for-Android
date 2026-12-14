@@ -99,6 +99,9 @@ private:
 
 	QPointer<QLabel> advOutRecWarning;
 	QPointer<QLabel> simpleOutRecWarning;
+#ifdef __ANDROID__
+	QPointer<QLabel> simpleOutRecRateInfo;
+#endif
 
 	QHash<QString, QString> softwarePresets;
 	QString curPreset;

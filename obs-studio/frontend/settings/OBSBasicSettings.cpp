@@ -4469,16 +4469,16 @@ static void AppendAndroidFallbackWarning(QString &msg, const QString &separator,
 void OBSBasicSettings::UpdateAndroidHevcMain10Options()
 {
 	const bool pq = ui->colorSpace->currentData().toString() == "2100PQ";
-	const bool simpleAvailable = OBSAndroidHevcMain10Available(pq, true);
-	const bool advancedAvailable = OBSAndroidHevcMain10Available(pq, false);
+	const bool streamCbrAvailable = OBSAndroidHevcMain10Available(pq, true);
+	const bool nonCbrAvailable = OBSAndroidHevcMain10Available(pq, false);
 	const auto id = SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10;
 	bool recheckCompat = false;
 	for (auto *combo : {ui->simpleOutRecEncoder, ui->simpleOutStrEncoder, ui->advOutRecEncoder, ui->advOutEncoder}) {
 		const int row = combo->findData(QString::fromLatin1(id));
 		if (row < 0 || combo->itemData(row, UnavailableEncoderRole).toBool())
 			continue;
-		const bool simple = combo == ui->simpleOutRecEncoder || combo == ui->simpleOutStrEncoder;
-		const bool unsupported = !(simple ? simpleAvailable : advancedAvailable);
+		const bool requireCbr = combo == ui->simpleOutStrEncoder;
+		const bool unsupported = !(requireCbr ? streamCbrAvailable : nonCbrAvailable);
 		if (unsupported == combo->itemData(row, UnsupportedProfileRole).toBool())
 			continue;
 		auto *model = qobject_cast<QStandardItemModel *>(combo->model());
@@ -5307,17 +5307,6 @@ void OBSBasicSettings::FillSimpleRecordingValues()
 	ADD_QUALITY("Stream");
 	ADD_QUALITY("Small");
 	ADD_QUALITY("HQ");
-#ifdef __ANDROID__
-	// These rates apply only when the separate recording encoder is MediaCodec.
-	const int smallIndex = ui->simpleOutRecQuality->findData(QStringLiteral("Small"));
-	const int hqIndex = ui->simpleOutRecQuality->findData(QStringLiteral("HQ"));
-	if (smallIndex >= 0)
-		ui->simpleOutRecQuality->setItemText(smallIndex, ui->simpleOutRecQuality->itemText(smallIndex) +
-			QStringLiteral(" (MediaCodec CBR: 8 Mbps)"));
-	if (hqIndex >= 0)
-		ui->simpleOutRecQuality->setItemText(hqIndex, ui->simpleOutRecQuality->itemText(hqIndex) +
-			QStringLiteral(" (MediaCodec CBR: 12 Mbps)"));
-#endif
 #ifndef __ANDROID__
 	/* Lossless 这一档在 Android 上**必坏**：`SimpleOutput::LoadRecordingPreset_Lossless()`
 	 * (`utility/SimpleOutput.cpp:49-58`) 把 `format_name` 硬写成 `avi` —— 不是 hybrid 档 ⇒ 走
@@ -5332,16 +5321,16 @@ void OBSBasicSettings::FillSimpleRecordingValues()
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Software HEVC (x265)"), QString(SIMPLE_ENCODER_SOFTWARE_HEVC));
 	if (EncoderAvailable("ffmpeg_aom_av1"))
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Software AV1 (AOM)"), QString(SIMPLE_ENCODER_SOFTWARE_AV1));
-	if (OBSAndroidCbrEncoderAvailable("android_mediacodec_h264"))
+	if (OBSAndroidEncoderModeAvailable("android_mediacodec_h264", -1))
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Android MediaCodec H.264"), QString(SIMPLE_ENCODER_ANDROID_MEDIACODEC));
-	if (OBSAndroidCbrEncoderAvailable("android_mediacodec_hevc"))
+	if (OBSAndroidEncoderModeAvailable("android_mediacodec_hevc", -1))
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Android MediaCodec HEVC (H.265)"), QString(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC));
-	if (OBSAndroidCbrEncoderAvailable(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10))
+	if (OBSAndroidEncoderModeAvailable(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10, -1))
 		ui->simpleOutRecEncoder->addItem(QT_UTF8(obs_encoder_get_display_name(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10)),
 						QString(SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10));
-	if (OBSAndroidCbrEncoderAvailable("android_mediacodec_av1"))
+	if (OBSAndroidEncoderModeAvailable("android_mediacodec_av1", -1))
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Android MediaCodec AV1"), QString(SIMPLE_ENCODER_ANDROID_MEDIACODEC_AV1));
-	if (OBSAndroidCbrEncoderAvailable("android_mediacodec_vp9"))
+	if (OBSAndroidEncoderModeAvailable("android_mediacodec_vp9", -1))
 		ui->simpleOutRecEncoder->addItem(QStringLiteral("Android MediaCodec VP9"), QString(SIMPLE_ENCODER_ANDROID_MEDIACODEC_VP9));
 #endif
 	ui->simpleOutRecEncoder->addItem(ENCODER_STR("Software"), QString(SIMPLE_ENCODER_X264));
@@ -5981,9 +5970,129 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 	const char *recEncId = recEncoder.isEmpty() ? nullptr : get_simple_output_encoder(QT_TO_UTF8(recEncoder));
 	AppendAndroidFallbackWarning(
 		warning, "\n\n", OBSAndroidSoftwareFallbackForVideo(streamEncId, activeSpace, activeRange, true));
-	if (qual != "Stream" && qual != "Lossless")
-		AppendAndroidFallbackWarning(
-			warning, "\n\n", OBSAndroidSoftwareFallbackForVideo(recEncId, activeSpace, activeRange, true));
+	OBSAndroidSoftwareFallbackReason recFallback = OBSAndroidSoftwareFallbackReason::None;
+	if (qual != "Stream" && qual != "Lossless") {
+		recFallback = OBSAndroidSoftwareFallbackForVideo(recEncId, activeSpace, activeRange, false);
+		AppendAndroidFallbackWarning(warning, "\n\n", recFallback);
+	}
+
+	if (!simpleOutRecRateInfo && ui->simpleOutRecQuality) {
+		if (auto *form = qobject_cast<QFormLayout *>(ui->simpleOutRecQuality->parentWidget()->layout())) {
+			int row = -1;
+			QFormLayout::ItemRole role = QFormLayout::FieldRole;
+			form->getWidgetPosition(ui->simpleOutRecQuality, &row, &role);
+			if (row >= 0) {
+				simpleOutRecRateInfo = new QLabel(ui->simpleOutRecQuality->parentWidget());
+				simpleOutRecRateInfo->setWordWrap(true);
+				form->insertRow(row + 1, QString(), simpleOutRecRateInfo);
+			}
+		}
+	}
+	if (simpleOutRecRateInfo) {
+		obs_video_info ovi = {};
+		obs_get_video_info(&ovi);
+		const uint32_t outCx = ovi.output_width ? ovi.output_width
+							: config_get_uint(main->Config(), "Video", "OutputCX");
+		const uint32_t outCy = ovi.output_height ? ovi.output_height
+							 : config_get_uint(main->Config(), "Video", "OutputCY");
+		const bool ultraHq = (qual == "HQ");
+		auto calcSimpleCrf = [outCx, outCy](int baseCrf, bool lowCpu) -> int {
+			if (lowCpu)
+				baseCrf -= 2;
+			const double crossDist = std::hypot(double(outCx), double(outCy));
+			const double reduction = (1.0 - std::fmin(2000.0, crossDist) / 2000.0) * 10.0;
+			return baseCrf - int(reduction);
+		};
+
+		bool isWarning = false;
+		QString detail;
+		if (qual == "Stream") {
+			detail = QStringLiteral("码控：沿用串流（CBR · %1 kbps）").arg(ui->simpleOutputVBitrate->value());
+		} else if (qual != "Lossless") {
+			const char *effectiveId = recEncId;
+			if (recFallback != OBSAndroidSoftwareFallbackReason::None && recEncId) {
+				if (strcmp(recEncId, "android_mediacodec_h264") == 0)
+					effectiveId = "obs_x264";
+				else if (strcmp(recEncId, "android_mediacodec_hevc") == 0 ||
+					 strcmp(recEncId, "android_mediacodec_hevc_main10") == 0)
+					effectiveId = "ffmpeg_x265";
+				else if (strcmp(recEncId, "android_mediacodec_av1") == 0)
+					effectiveId = "ffmpeg_aom_av1";
+			} else if (recEncId && strcmp(recEncId, "android_mediacodec_hevc") == 0 &&
+				   (activeSpace == VIDEO_CS_2100_PQ || activeSpace == VIDEO_CS_2100_HLG) &&
+				   OBSAndroidHevcMain10Available(activeSpace == VIDEO_CS_2100_PQ, false)) {
+				effectiveId = "android_mediacodec_hevc_main10";
+			}
+
+			if (effectiveId && strncmp(effectiveId, "android_mediacodec_", 19) == 0) {
+				const OBSAndroidSimpleRecordingPlan plan = OBSAndroidPlanSimpleRecording(
+					effectiveId, outCx, outCy, ovi.fps_num, ovi.fps_den, activeSpace, ultraHq);
+				const QString fpsText =
+					(plan.fpsDen > 1)
+						? QString::number(double(plan.fpsNum) / double(plan.fpsDen), 'f', 2)
+						: QString::number(plan.fpsNum);
+				const QString modeText =
+					plan.rateMode == 0
+						? (plan.hardwareQuality == 3
+							   ? QStringLiteral("CQ · High")
+							   : (plan.hardwareQuality == 2 ? QStringLiteral("CQ · Medium")
+											: QStringLiteral("CQ · Auto")))
+						: QStringLiteral("%1 · %2 Mbps")
+							  .arg(plan.rateMode == 1 ? QStringLiteral("VBR")
+										  : QStringLiteral("CBR"),
+							       QString::number(double(plan.bitrateKbps) / 1000.0, 'f',
+									       1));
+				if (plan.valid) {
+					detail = QStringLiteral("码控：MediaCodec %1（%2×%3 @ %4 fps%5）")
+							 .arg(modeText)
+							 .arg(plan.width)
+							 .arg(plan.height)
+							 .arg(fpsText)
+							 .arg(plan.strict ? QString() : QStringLiteral(" · 兼容尝试"));
+				} else if (plan.fallbackProbe) {
+					isWarning = true;
+					detail = QStringLiteral(
+							 "码控：未匹配当前规格，启动时尝试 MediaCodec %1（%2×%3 @ %4 fps）")
+							 .arg(modeText)
+							 .arg(plan.width)
+							 .arg(plan.height)
+							 .arg(fpsText);
+				} else {
+					isWarning = true;
+					detail = QStringLiteral("码控：当前编码器无可用硬件码控候选（%1×%2 @ %3 fps）")
+							 .arg(plan.width)
+							 .arg(plan.height)
+							 .arg(fpsText);
+				}
+			} else if (effectiveId && strcmp(effectiveId, "ffmpeg_x265") == 0) {
+				const int crf = calcSimpleCrf(ultraHq ? 16 : 23, false);
+				detail = QStringLiteral("码控：软件 HEVC (x265) CRF %1（%2×%3）")
+						 .arg(crf)
+						 .arg(outCx)
+						 .arg(outCy);
+			} else if (effectiveId && strcmp(effectiveId, "ffmpeg_aom_av1") == 0) {
+				const int cqp = ultraHq ? 30 : 40;
+				detail = QStringLiteral("码控：软件 AV1 (AOM) CQP %1（%2×%3）")
+						 .arg(cqp)
+						 .arg(outCx)
+						 .arg(outCy);
+			} else {
+				const bool lowCpu = (recEncoder == SIMPLE_ENCODER_X264_LOWCPU);
+				const int crf = calcSimpleCrf(ultraHq ? 16 : 23, lowCpu);
+				detail = QStringLiteral("码控：软件 x264 CRF %1 · %2（%3×%4）")
+						 .arg(crf)
+						 .arg(lowCpu ? QStringLiteral("ultrafast") : QStringLiteral("veryfast"))
+						 .arg(outCx)
+						 .arg(outCy);
+			}
+		}
+
+		simpleOutRecRateInfo->setProperty("class", isWarning ? "text-warning" : "");
+		simpleOutRecRateInfo->style()->unpolish(simpleOutRecRateInfo);
+		simpleOutRecRateInfo->style()->polish(simpleOutRecRateInfo);
+		simpleOutRecRateInfo->setText(detail);
+		simpleOutRecRateInfo->setVisible(!detail.isEmpty());
+	}
 #endif
 
 	if (warning.isEmpty()) {

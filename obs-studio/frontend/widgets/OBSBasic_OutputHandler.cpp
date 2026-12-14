@@ -73,7 +73,7 @@ void OBSBasic::NotifyAndroidSoftwareEncoderFallback(bool forStreaming, bool forR
 				reason = OBSAndroidSoftwareFallbackForVideo(streamEnc, space, range, true);
 			if (reason == OBSAndroidSoftwareFallbackReason::None && forRecording && !lossless)
 				reason = OBSAndroidSoftwareFallbackForVideo(recUsesStream ? streamEnc : recEnc, space,
-									    range, true);
+									    range, recUsesStream);
 		}
 	}
 	if (reason == OBSAndroidSoftwareFallbackReason::None)
