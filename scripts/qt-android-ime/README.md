@@ -11,6 +11,7 @@ This directory contains targeted `.patch` files for Qt Android runtime Java comp
 * `qt-6.12.0-ime.patch`: patches [`QtInputDelegate.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java)
 * `qt-6.12.0-root-layout.patch`: patches [`QtRootLayout.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java)
 * `qt-6.12.0-window-insets.patch`: patches [`QtWindowInsetsController.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java)
+* `qt-6.12.0-drag-null-mime.patch`: patches [`QtDragManager.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java)
 
 ### Key Modifications
 
@@ -51,7 +52,8 @@ Set `OBS_ANDROID_IME_DIAGNOSTICS=1` or start OBS with `--android-ime-diagnostics
 本目录包含针对 Qt 6.12.0 Android 运行时 Java 组件的专用 `.patch` 补丁，构建时会自动应用到 SHA-256 校验过的 `qtbase` 源码树上：
 * `qt-6.12.0-ime.patch`：修补 [`QtInputDelegate.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java)；
 * `qt-6.12.0-root-layout.patch`：修补 [`QtRootLayout.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java)；
-* `qt-6.12.0-window-insets.patch`：修补 [`QtWindowInsetsController.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java)。
+* `qt-6.12.0-window-insets.patch`：修补 [`QtWindowInsetsController.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java)；
+* `qt-6.12.0-drag-null-mime.patch`：修补 [`QtDragManager.java`](https://github.com/qt/qtbase/blob/v6.12.0/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java)（防止内部列表拖拽传入空 `mimeTypes`/`clipData` 数组时抛出 `NullPointerException` 导致拖拽中止）。
 
 ### 核心修改点
 

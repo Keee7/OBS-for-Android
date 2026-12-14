@@ -1,0 +1,48 @@
+diff --git a/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java b/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java
+index 1111111..2222222 100644
+--- a/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java
++++ b/src/android/jar/src/org/qtproject/qt/android/QtDragManager.java
+@@ -59,6 +59,13 @@ class QtDragManager implements View.OnDragListener
+         }
+     }
+ 
++    private static int safeMimePairCount(String[] mimeTypes, String[] clipData)
++    {
++        if (mimeTypes == null || clipData == null)
++            return 0;
++        return Math.min(mimeTypes.length, clipData.length);
++    }
++
+     @UsedFromNativeCode
+     void startDrag(QtWindow sourceWindow, String[] mimeTypes, String[] clipData,
+                    Bitmap shadowBitmap, int hotSpotX, int hotSpotY)
+@@ -75,15 +82,18 @@ class QtDragManager implements View.OnDragListener
+                 Uri uri = null;
+                 String uriListData = null;
+                 boolean hasContentUri = false;
+-                for (int i = 0; i < mimeTypes.length; ++i) {
++                final int pairCount = safeMimePairCount(mimeTypes, clipData);
++                for (int i = 0; i < pairCount; ++i) {
+                     final String data = clipData[i];
+                     final String mime = mimeTypes[i];
++                    if (mime == null)
++                        continue;
+                     if (mime.equals(ClipDescription.MIMETYPE_TEXT_HTML)) {
+                         html = data;
+                     } else if (mime.equals(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
+                         text = data;
+                     } else if (mime.equals(ClipDescription.MIMETYPE_TEXT_URILIST)
+-                               && !data.isEmpty()) {
++                               && data != null && !data.isEmpty()) {
+                         final String first = data.split("[\\r\\n]+", 2)[0].trim();
+                         if (!first.isEmpty()) {
+                             uriListData = data;
+@@ -93,7 +103,7 @@ class QtDragManager implements View.OnDragListener
+                     }
+                 }
+ 
+-                boolean hasMimeTypes = mimeTypes.length > 0;
++                boolean hasMimeTypes = mimeTypes != null && mimeTypes.length > 0;
+                 String[] types = hasMimeTypes ? mimeTypes : new String[]{ DEFAULT_MIME_TYPE };
+                 ClipData.Item item = new ClipData.Item(text, html, null, uri);
+                 ClipData clip = new ClipData(new ClipDescription("DragClip", types), item);
