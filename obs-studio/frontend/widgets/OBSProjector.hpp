@@ -52,12 +52,16 @@ private:
 	};
 	int androidDragMode = AndroidDragNone;
 	bool androidDragActive = false;
+	bool androidMultiviewTapPending = false;
 	QPoint androidDragStartGlobal;
 	QPoint androidDragStartPos;
+	QPoint androidMultiviewTapPos;
 	QRect androidDragStartGeo;
 	std::atomic<bool> androidShowChrome{false};
 	std::atomic<float> androidChromeDpr{1.0f};
 	bool IsAndroidWindowedMovable() const;
+	void ClearAndroidTouchState();
+	void SwitchAndroidMultiviewSceneAt(const QPoint &pos);
 	void SyncAndroidChromeState();
 	int HitTestAndroidDrag(const QPoint &pos) const;
 	void CenterAndroidWindowedProjector();

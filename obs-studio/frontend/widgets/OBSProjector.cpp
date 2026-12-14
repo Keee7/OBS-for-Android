@@ -410,8 +410,7 @@ void OBSProjector::ShowProjectorContextMenu(const QPoint &globalPos)
 void OBSProjector::contextMenuEvent(QContextMenuEvent *event)
 {
 #ifdef __ANDROID__
-	androidDragMode = AndroidDragNone;
-	androidDragActive = false;
+	ClearAndroidTouchState();
 #endif
 	ShowProjectorContextMenu(event->globalPos());
 	event->accept();
@@ -426,10 +425,19 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 		if (IsAndroidWindowedMovable()) {
 			androidDragMode = HitTestAndroidDrag(event->pos());
 			androidDragActive = false;
+			androidMultiviewTapPending = false;
 			androidDragStartGlobal = obsAndroidTrueGlobalPos(this, event);
 			androidDragStartPos = event->pos();
 			androidDragStartGeo = geometry();
 			event->accept();
+			return;
+		}
+		if (event->source() != Qt::MouseEventNotSynthesized) {
+			if (this->type == ProjectorType::Multiview && mouseSwitching) {
+				androidMultiviewTapPending = true;
+				androidMultiviewTapPos = event->pos();
+				event->accept();
+			}
 			return;
 		}
 #endif
@@ -579,19 +587,47 @@ void OBSProjector::DrawAndroidWindowChrome(uint32_t cx, uint32_t cy, float dpr)
 	gs_viewport_pop();
 }
 
+void OBSProjector::ClearAndroidTouchState()
+{
+	androidDragMode = AndroidDragNone;
+	androidDragActive = false;
+	androidMultiviewTapPending = false;
+}
+
+void OBSProjector::SwitchAndroidMultiviewSceneAt(const QPoint &pos)
+{
+	if (this->type != ProjectorType::Multiview || !mouseSwitching || !multiview)
+		return;
+	OBSSource src = multiview->GetSourceByPosition(pos.x(), pos.y());
+	if (!src)
+		return;
+	OBSBasic *main = (OBSBasic *)obs_frontend_get_main_window();
+	if (main && main->GetCurrentSceneSource() != src) {
+		main->SetCurrentScene(src, false);
+	}
+}
+
 bool OBSProjector::event(QEvent *event)
 {
 	const QEvent::Type evType = event->type();
 	if (evType == QEvent::TouchCancel || evType == QEvent::WindowDeactivate || evType == QEvent::UngrabMouse ||
 	    evType == QEvent::Hide) {
-		androidDragMode = AndroidDragNone;
-		androidDragActive = false;
+		ClearAndroidTouchState();
 	}
 	return OBSQTDisplay::event(event);
 }
 
 void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 {
+	if (androidMultiviewTapPending && (event->buttons() & Qt::LeftButton)) {
+		const int threshold = std::max(10, QApplication::startDragDistance());
+		if ((event->pos() - androidMultiviewTapPos).manhattanLength() >= threshold) {
+			androidMultiviewTapPending = false;
+		}
+		OBSQTDisplay::mouseMoveEvent(event);
+		return;
+	}
+
 	if (!IsAndroidWindowedMovable() || androidDragMode == AndroidDragNone ||
 	    !(event->buttons() & Qt::LeftButton)) {
 		OBSQTDisplay::mouseMoveEvent(event);
@@ -672,21 +708,23 @@ void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 
 void OBSProjector::mouseReleaseEvent(QMouseEvent *event)
 {
+	if (androidMultiviewTapPending && event->button() == Qt::LeftButton) {
+		const bool wasTap = rect().contains(event->position().toPoint());
+		const QPoint tapPos = androidMultiviewTapPos;
+		androidMultiviewTapPending = false;
+		if (wasTap)
+			SwitchAndroidMultiviewSceneAt(tapPos);
+		event->accept();
+		return;
+	}
 	if (IsAndroidWindowedMovable() && event->button() == Qt::LeftButton && androidDragMode != AndroidDragNone) {
 		const bool wasTap = !androidDragActive && androidDragMode == AndroidDragMove &&
 				    rect().contains(event->position().toPoint());
 		const QPoint tapPos = androidDragStartPos;
 		androidDragMode = AndroidDragNone;
 		androidDragActive = false;
-		if (wasTap && this->type == ProjectorType::Multiview && mouseSwitching) {
-			OBSSource src = multiview->GetSourceByPosition(tapPos.x(), tapPos.y());
-			if (src) {
-				OBSBasic *main = (OBSBasic *)obs_frontend_get_main_window();
-				if (main->GetCurrentSceneSource() != src) {
-					main->SetCurrentScene(src, false);
-				}
-			}
-		}
+		if (wasTap)
+			SwitchAndroidMultiviewSceneAt(tapPos);
 		event->accept();
 		return;
 	}
