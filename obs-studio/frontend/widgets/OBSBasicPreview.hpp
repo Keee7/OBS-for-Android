@@ -92,7 +92,7 @@ private:
 	bool updatingYScrollBar = false;
 #ifdef __ANDROID__
 	bool pinchActive = false;
-	void FinishAndroidPointerEdit(bool commitUndo);
+	void FinishAndroidPointerEdit();
 #endif
 
 	std::vector<SnapGuide> snapGuides;
@@ -130,6 +130,7 @@ private:
 	void BoxItems(const vec2 &startPos, const vec2 &pos);
 
 	void ProcessClick(const vec2 &pos);
+	void CommitTransformUndo();
 
 	void DrawStripedLine(float x1, float y1, float x2, float y2, float thickness, vec2 scale);
 

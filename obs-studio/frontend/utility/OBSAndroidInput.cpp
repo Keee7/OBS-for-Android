@@ -697,7 +697,7 @@ private:
 		reset();
 		if (hadPending || hadScroller || cancelTarget)
 			suppressNextRelease = true;
-		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview"))
+		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview") && !cancelTarget->inherits("OBSProjector"))
 			sendCancelRelease(app, cancelTarget);
 	}
 
@@ -822,8 +822,9 @@ private:
 
 	bool handleRelease(QApplication *app, QObject *receiver, const QMouseEvent *me, bool &outResult)
 	{
-		if (suppressNextRelease && me->button() == Qt::LeftButton &&
-		    me->source() != Qt::MouseEventNotSynthesized) {
+		// Qt 6.12 synthesizes MouseButtonRelease after TouchCancel with MouseEventNotSynthesized,
+		// so suppressNextRelease must not filter on me->source().
+		if (suppressNextRelease && me->button() == Qt::LeftButton) {
 			suppressNextRelease = false;
 			outResult = true;
 			return true;

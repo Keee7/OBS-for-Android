@@ -636,7 +636,7 @@ void OBSBasicPreview::wheelEvent(QWheelEvent *event)
 }
 
 #ifdef __ANDROID__
-void OBSBasicPreview::FinishAndroidPointerEdit(bool commitUndo)
+void OBSBasicPreview::FinishAndroidPointerEdit()
 {
 	if (!mouseDown && !wrapper && !stretchGroup)
 		return;
@@ -660,29 +660,7 @@ void OBSBasicPreview::FinishAndroidPointerEdit(bool commitUndo)
 		snapGuides.clear();
 	}
 
-	if (commitUndo && wrapper) {
-		OBSBasic *main = OBSBasic::Get();
-		OBSDataAutoRelease rwrapper =
-			main ? obs_scene_save_transform_states(main->GetCurrentScene(), true) : nullptr;
-		if (rwrapper) {
-			auto undo_redo = [](const std::string &data) {
-				OBSDataAutoRelease dat = obs_data_create_from_json(data.c_str());
-				OBSSourceAutoRelease source =
-					obs_get_source_by_uuid(obs_data_get_string(dat, "scene_uuid"));
-				OBSBasic::Get()->SetCurrentScene(source.Get(), true);
-				obs_scene_load_transform_states(data.c_str());
-			};
-			std::string undo_data(obs_data_get_json(wrapper));
-			std::string redo_data(obs_data_get_json(rwrapper));
-			if (changed && undo_data.compare(redo_data) != 0) {
-				main->undo_s.add_action(
-					QTStr("Undo.Transform").arg(obs_source_get_name(main->GetCurrentSceneSource())),
-					undo_redo, undo_redo, undo_data, redo_data);
-			}
-		}
-	}
-
-	wrapper = nullptr;
+	CommitTransformUndo();
 	changed = false;
 }
 
@@ -692,15 +670,15 @@ bool OBSBasicPreview::event(QEvent *event)
 	if (type == QEvent::TouchCancel || type == QEvent::WindowDeactivate || type == QEvent::UngrabMouse ||
 	    type == QEvent::Hide) {
 		pinchActive = false;
-		FinishAndroidPointerEdit(true);
+		FinishAndroidPointerEdit();
 	} else if (type == QEvent::ContextMenu) {
-		FinishAndroidPointerEdit(true);
+		FinishAndroidPointerEdit();
 	} else if (type == QEvent::Gesture) {
 		auto *ge = static_cast<QGestureEvent *>(event);
 		if (auto *pinch = static_cast<QPinchGesture *>(ge->gesture(Qt::PinchGesture))) {
 			const Qt::GestureState st = pinch->state();
 			if (st == Qt::GestureStarted) {
-				FinishAndroidPointerEdit(true);
+				FinishAndroidPointerEdit();
 				pinchActive = true;
 			} else if (st == Qt::GestureUpdated && pinchActive) {
 				OBSBasic *main = OBSBasic::Get();
@@ -955,7 +933,6 @@ void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 		return;
 	}
 
-	OBSBasic *main = OBSBasic::Get();
 	if (mouseDown) {
 		vec2 pos = GetMouseEventPos(event);
 
@@ -1012,7 +989,14 @@ void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 		snapGuides.clear();
 	}
 
-	OBSDataAutoRelease rwrapper = obs_scene_save_transform_states(main->GetCurrentScene(), true);
+	CommitTransformUndo();
+}
+
+void OBSBasicPreview::CommitTransformUndo()
+{
+	OBSBasic *main = OBSBasic::Get();
+	OBSDataAutoRelease rwrapper =
+		(main && wrapper) ? obs_scene_save_transform_states(main->GetCurrentScene(), true) : nullptr;
 
 	auto undo_redo = [](const std::string &data) {
 		OBSDataAutoRelease dat = obs_data_create_from_json(data.c_str());

@@ -52,39 +52,6 @@ static QSize defaultProjectorSize(const QWidget *w)
 	return s;
 }
 
-#ifdef __ANDROID__
-static void attachAndroidRawTouchTracker(const QWidget *w)
-{
-	if (!w)
-		return;
-	if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
-		QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost", "attachRawTouchTracker",
-						   "(Landroid/view/View;)V", reinterpret_cast<jobject>(wh->winId()));
-	}
-}
-
-static QPoint androidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
-{
-	if (w) {
-		if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
-			jobject view = reinterpret_cast<jobject>(wh->winId());
-			const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-									       "getLastRawX", "(Landroid/view/View;)F",
-									       view);
-			const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-									       "getLastRawY", "(Landroid/view/View;)F",
-									       view);
-			if (!std::isnan(rx) && !std::isnan(ry)) {
-				const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
-				return QPoint(static_cast<int>(std::lround(rx / dpr)),
-					      static_cast<int>(std::lround(ry / dpr)));
-			}
-		}
-	}
-	return event->globalPosition().toPoint();
-}
-#endif
-
 OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, ProjectorType type_,
 			   int androidDisplayId)
 	: OBSQTDisplay(widget, Qt::Window),
@@ -188,7 +155,7 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 		resize(defaultProjectorSize(this));
 		CenterAndroidWindowedProjector();
 	}
-	attachAndroidRawTouchTracker(this);
+	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
 #endif
 
@@ -459,7 +426,7 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 		if (IsAndroidWindowedMovable()) {
 			androidDragMode = HitTestAndroidDrag(event->pos());
 			androidDragActive = false;
-			androidDragStartGlobal = androidTrueGlobalPos(this, event);
+			androidDragStartGlobal = obsAndroidTrueGlobalPos(this, event);
 			androidDragStartPos = event->pos();
 			androidDragStartGeo = geometry();
 			event->accept();
@@ -612,6 +579,17 @@ void OBSProjector::DrawAndroidWindowChrome(uint32_t cx, uint32_t cy, float dpr)
 	gs_viewport_pop();
 }
 
+bool OBSProjector::event(QEvent *event)
+{
+	const QEvent::Type evType = event->type();
+	if (evType == QEvent::TouchCancel || evType == QEvent::WindowDeactivate || evType == QEvent::UngrabMouse ||
+	    evType == QEvent::Hide) {
+		androidDragMode = AndroidDragNone;
+		androidDragActive = false;
+	}
+	return OBSQTDisplay::event(event);
+}
+
 void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 {
 	if (!IsAndroidWindowedMovable() || androidDragMode == AndroidDragNone ||
@@ -620,7 +598,7 @@ void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 		return;
 	}
 
-	const QPoint delta = androidTrueGlobalPos(this, event) - androidDragStartGlobal;
+	const QPoint delta = obsAndroidTrueGlobalPos(this, event) - androidDragStartGlobal;
 	if (!androidDragActive) {
 		const int threshold = (androidDragMode == AndroidDragMove)
 					      ? std::max(10, QApplication::startDragDistance())
@@ -695,7 +673,8 @@ void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 void OBSProjector::mouseReleaseEvent(QMouseEvent *event)
 {
 	if (IsAndroidWindowedMovable() && event->button() == Qt::LeftButton && androidDragMode != AndroidDragNone) {
-		const bool wasTap = !androidDragActive && androidDragMode == AndroidDragMove;
+		const bool wasTap = !androidDragActive && androidDragMode == AndroidDragMove &&
+				    rect().contains(event->position().toPoint());
 		const QPoint tapPos = androidDragStartPos;
 		androidDragMode = AndroidDragNone;
 		androidDragActive = false;
@@ -848,7 +827,7 @@ void OBSProjector::OpenWindowedProjector()
 
 	savedMonitor = -1;
 #ifdef __ANDROID__
-	attachAndroidRawTouchTracker(this);
+	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
 #endif
 

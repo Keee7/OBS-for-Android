@@ -5,9 +5,12 @@
 
 #include <QCoreApplication>
 #include <QJniEnvironment>
+#include <QMouseEvent>
 #include <QObject>
+#include <QPoint>
 #include <QPointer>
 #include <QStringList>
+#include <QWidget>
 #include <QWindow>
 #include <utility/AndroidJniContext.hpp>
 #include <QtGlobal>
@@ -15,6 +18,8 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
@@ -235,6 +240,35 @@ void OBSAndroidDisplay::dismissed()
 	const auto onDismissed = dismissedCallback;
 	if (onDismissed)
 		onDismissed();
+}
+
+void obsAndroidAttachRawTouchTracker(const QWidget *w)
+{
+	if (!w)
+		return;
+	if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
+		QJniObject::callStaticMethod<void>(displayHostClass, "attachRawTouchTracker", "(Landroid/view/View;)V",
+						   reinterpret_cast<jobject>(wh->winId()));
+	}
+}
+
+QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
+{
+	if (w) {
+		if (QWindow *wh = w->windowHandle(); wh && wh->handle()) {
+			jobject view = reinterpret_cast<jobject>(wh->winId());
+			const jfloat rx = QJniObject::callStaticMethod<jfloat>(displayHostClass, "getLastRawX",
+									       "(Landroid/view/View;)F", view);
+			const jfloat ry = QJniObject::callStaticMethod<jfloat>(displayHostClass, "getLastRawY",
+									       "(Landroid/view/View;)F", view);
+			if (!std::isnan(rx) && !std::isnan(ry)) {
+				const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
+				return QPoint(static_cast<int>(std::lround(rx / dpr)),
+					      static_cast<int>(std::lround(ry / dpr)));
+			}
+		}
+	}
+	return event->globalPosition().toPoint();
 }
 
 void obsAndroidDisplayLog(const char *fmt, ...)

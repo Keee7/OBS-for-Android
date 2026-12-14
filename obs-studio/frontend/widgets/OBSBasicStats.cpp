@@ -11,6 +11,7 @@
 
 #include <widgets/OBSBasic.hpp>
 #ifdef __ANDROID__
+#include "OBSAndroidDisplay.hpp"
 #include "OBSAndroidPath.hpp"
 #endif
 
@@ -669,11 +670,7 @@ void OBSBasicStats::showEvent(QShowEvent *)
 				     avail.top() + std::max(0, (avail.height() - height()) / 2));
 			}
 		}
-		if (QWindow *wh = windowHandle(); wh && wh->handle()) {
-			QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost",
-							   "attachRawTouchTracker", "(Landroid/view/View;)V",
-							   reinterpret_cast<jobject>(wh->winId()));
-		}
+		obsAndroidAttachRawTouchTracker(this);
 	}
 #endif
 }
@@ -684,32 +681,12 @@ void OBSBasicStats::hideEvent(QHideEvent *)
 }
 
 #ifdef __ANDROID__
-static QPoint statsTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
-{
-	if (w) {
-		const jfloat rx = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-								       "getLastRawX");
-		const jfloat ry = QJniObject::callStaticMethod<jfloat>("com/obsproject/studio/ObsDisplayHost",
-								       "getLastRawY");
-		if (!std::isnan(rx) && !std::isnan(ry)) {
-			const qreal dpr = std::max(w->devicePixelRatioF(), 1.0);
-			return QPoint(static_cast<int>(std::lround(rx / dpr)),
-				      static_cast<int>(std::lround(ry / dpr)));
-		}
-	}
-	return event->globalPosition().toPoint();
-}
-
 void OBSBasicStats::mousePressEvent(QMouseEvent *event)
 {
 	if (!parentWidget() && event->button() == Qt::LeftButton) {
-		if (QWindow *wh = windowHandle(); wh && wh->handle()) {
-			QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsDisplayHost",
-							   "attachRawTouchTracker", "(Landroid/view/View;)V",
-							   reinterpret_cast<jobject>(wh->winId()));
-		}
+		obsAndroidAttachRawTouchTracker(this);
 		androidDragging = true;
-		androidDragStartGlobal = statsTrueGlobalPos(this, event);
+		androidDragStartGlobal = obsAndroidTrueGlobalPos(this, event);
 		androidDragStartPos = pos();
 		event->accept();
 		return;
@@ -720,7 +697,7 @@ void OBSBasicStats::mousePressEvent(QMouseEvent *event)
 void OBSBasicStats::mouseMoveEvent(QMouseEvent *event)
 {
 	if (androidDragging && (event->buttons() & Qt::LeftButton)) {
-		QPoint target = androidDragStartPos + (statsTrueGlobalPos(this, event) - androidDragStartGlobal);
+		QPoint target = androidDragStartPos + (obsAndroidTrueGlobalPos(this, event) - androidDragStartGlobal);
 		QRect avail = androidAvailableWindowRect(this);
 		if (!avail.isEmpty()) {
 			const int keepX = std::min(64, width() / 2);

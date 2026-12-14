@@ -10,7 +10,10 @@
 
 #include <functional>
 
+class QMouseEvent;
 class QObject;
+class QPoint;
+class QWidget;
 class QWindow;
 
 struct ObsAndroidExternalDisplay {
@@ -47,5 +50,7 @@ private:
 	bool externalMode = false;
 };
 
+void obsAndroidAttachRawTouchTracker(const QWidget *w);
+QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event);
 void obsAndroidDisplayLog(const char *fmt, ...);
 #endif
