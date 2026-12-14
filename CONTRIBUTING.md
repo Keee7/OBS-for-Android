@@ -43,5 +43,5 @@ When reporting a bug, please include (**attaching logs is strongly recommended**
 
 * **基线与分支**：所有 Pull Request 建议基于 `main` 分支提出，保持提交专注且原子化。
 * **开源合规与许可**：新增代码必须遵循 **GPL-2.0-or-later** 许可证，保留原项目与第三方组件的版权声明。不得引入与 GPLv2 不兼容的第三方依赖。
-* 修改代码或打包流程后，请构建 APK 并通过成品校验。[构建指南](BUILDING.md)
+* 修改代码或打包流程后，请构建 APK 并通过成品校验。[构建指南](BUILDING_CN.md)
 * **干净提交**：请勿将编译产物（APK、中间依赖库 `.so`、构建缓存）或私人签名证书提交至 Git 仓库。
