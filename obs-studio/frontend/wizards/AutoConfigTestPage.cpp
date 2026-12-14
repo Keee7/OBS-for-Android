@@ -3,6 +3,9 @@
 #include "TestMode.hpp"
 #include "ui_AutoConfigTestPage.h"
 
+#ifdef __ANDROID__
+#include <utility/AndroidCodecCapabilities.hpp>
+#endif
 #include <widgets/OBSBasic.hpp>
 
 #include <graphics/math-extra.h>
@@ -768,7 +771,7 @@ bool AutoConfigTestPage::TestSoftwareEncoding()
 	return true;
 }
 
-void AutoConfigTestPage::FindIdealHardwareResolution()
+bool AutoConfigTestPage::FindIdealHardwareResolution()
 {
 	int baseCX = wiz->baseResolutionCX;
 	int baseCY = wiz->baseResolutionCY;
@@ -807,6 +810,17 @@ void AutoConfigTestPage::FindIdealHardwareResolution()
 			return;
 		}
 
+#ifdef __ANDROID__
+		if (wiz->streamingEncoder == AutoConfig::Encoder::MediaCodec ||
+		    wiz->type == AutoConfig::Type::Recording) {
+			const bool needCbr = wiz->type != AutoConfig::Type::Recording;
+			if (!OBSAndroidAvcModeSupported(uint32_t(cx), uint32_t(cy), uint32_t(fps_num),
+							uint32_t(fps_den), needCbr)) {
+				return;
+			}
+		}
+#endif
+
 		AutoConfig::Encoder encType = wiz->streamingEncoder;
 		bool nvenc = encType == AutoConfig::Encoder::NVENC;
 
@@ -836,6 +850,21 @@ void AutoConfigTestPage::FindIdealHardwareResolution()
 		testRes(480, 0, 0, false);
 		testRes(360, 0, 0, false);
 		testRes(240, 0, 0, true);
+#ifdef __ANDROID__
+		/* If the user's requested FPS (e.g. 60) has no supported hardware mode on this SoC,
+		 * fall back to probing 30 FPS hardware modes instead of recommending an unsupported rate. */
+		if (results.empty() && ((long double)wiz->specificFPSNum / (long double)wiz->specificFPSDen) > 30.0l) {
+			testRes(2160, 30, 1, false);
+			testRes(1440, 30, 1, false);
+			testRes(1080, 30, 1, false);
+			testRes(720, 30, 1, false);
+			testRes(480, 30, 1, false);
+			testRes(360, 30, 1, false);
+			testRes(240, 30, 1, true);
+			if (!results.empty() && wiz->fpsType == AutoConfig::FPSType::UseCurrent)
+				wiz->fpsType = AutoConfig::FPSType::fps30;
+		}
+#endif
 	} else {
 		testRes(2160, 60, 1, false);
 		testRes(2160, 30, 1, false);
@@ -851,6 +880,10 @@ void AutoConfigTestPage::FindIdealHardwareResolution()
 		testRes(360, 30, 1, false);
 		testRes(240, 60, 1, false);
 		testRes(240, 30, 1, true);
+	}
+
+	if (results.empty()) {
+		return false;
 	}
 
 	int minArea = 960 * 540 + 1000;
@@ -872,6 +905,7 @@ void AutoConfigTestPage::FindIdealHardwareResolution()
 	wiz->idealResolutionCY = result.cy;
 	wiz->idealFPSNum = result.fps_num;
 	wiz->idealFPSDen = result.fps_den;
+	return true;
 }
 
 void AutoConfigTestPage::TestStreamEncoderThread()
@@ -892,6 +926,8 @@ void AutoConfigTestPage::TestStreamEncoderThread()
 			wiz->streamingEncoder = AutoConfig::Encoder::QSV;
 		} else if (wiz->appleAvailable) {
 			wiz->streamingEncoder = AutoConfig::Encoder::Apple;
+		} else if (wiz->mediaCodecAvailable) {
+			wiz->streamingEncoder = AutoConfig::Encoder::MediaCodec;
 		} else {
 			wiz->streamingEncoder = AutoConfig::Encoder::AMD;
 		}
@@ -908,9 +944,23 @@ void AutoConfigTestPage::TestStreamEncoderThread()
 		}
 	}
 #endif
+#ifdef __ANDROID__
+	// Simple streaming uses CBR; fall back to x264 if MediaCodec H.264 lacks CBR support.
+	if (wiz->streamingEncoder == AutoConfig::Encoder::MediaCodec && !wiz->mediaCodecCbrAvailable) {
+		wiz->streamingEncoder = AutoConfig::Encoder::x264;
+		if (!TestSoftwareEncoding()) {
+			return;
+		}
+	}
+#endif
 
 	if (preferHardware && !softwareTested && wiz->hardwareEncodingAvailable) {
-		FindIdealHardwareResolution();
+		if (!FindIdealHardwareResolution()) {
+			wiz->streamingEncoder = AutoConfig::Encoder::x264;
+			if (!TestSoftwareEncoding()) {
+				return;
+			}
+		}
 	}
 
 	QMetaObject::invokeMethod(this, &AutoConfigTestPage::NextStage);
@@ -924,21 +974,29 @@ void AutoConfigTestPage::TestRecordingEncoderThread()
 		}
 	}
 
+	bool hwResOk = wiz->hardwareEncodingAvailable;
 	if (wiz->type == AutoConfig::Type::Recording && wiz->hardwareEncodingAvailable) {
-		FindIdealHardwareResolution();
+		hwResOk = FindIdealHardwareResolution();
+		if (!hwResOk && !softwareTested) {
+			if (!TestSoftwareEncoding()) {
+				return;
+			}
+		}
 	}
 
 	wiz->recordingQuality = AutoConfig::Quality::High;
 
 	bool recordingOnly = wiz->type == AutoConfig::Type::Recording;
 
-	if (wiz->hardwareEncodingAvailable) {
+	if (wiz->hardwareEncodingAvailable && hwResOk) {
 		if (wiz->nvencAvailable) {
 			wiz->recordingEncoder = AutoConfig::Encoder::NVENC;
 		} else if (wiz->qsvAvailable) {
 			wiz->recordingEncoder = AutoConfig::Encoder::QSV;
 		} else if (wiz->appleAvailable) {
 			wiz->recordingEncoder = AutoConfig::Encoder::Apple;
+		} else if (wiz->mediaCodecAvailable) {
+			wiz->recordingEncoder = AutoConfig::Encoder::MediaCodec;
 		} else {
 			wiz->recordingEncoder = AutoConfig::Encoder::AMD;
 		}
@@ -1005,6 +1063,8 @@ void AutoConfigTestPage::FinalizeResults()
 			return QTStr(ENCODER_AMD);
 		case AutoConfig::Encoder::Apple:
 			return QTStr(ENCODER_APPLE);
+		case AutoConfig::Encoder::MediaCodec:
+			return QStringLiteral("Android MediaCodec H.264");
 		case AutoConfig::Encoder::Stream:
 			return QTStr(QUALITY_SAME);
 		}

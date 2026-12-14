@@ -32,6 +32,7 @@ class AutoConfig : public QWizard {
 		QSV,
 		AMD,
 		Apple,
+		MediaCodec,
 		Stream,
 	};
 
@@ -86,6 +87,8 @@ class AutoConfig : public QWizard {
 	bool qsvAvailable = false;
 	bool vceAvailable = false;
 	bool appleAvailable = false;
+	bool mediaCodecAvailable = false;
+	bool mediaCodecCbrAvailable = false;
 
 	int startingBitrate = 2500;
 	bool customServer = false;

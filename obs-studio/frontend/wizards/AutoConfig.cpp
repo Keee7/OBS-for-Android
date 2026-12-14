@@ -7,6 +7,9 @@
 #include "ui_AutoConfigStreamPage.h"
 #include "ui_AutoConfigVideoPage.h"
 
+#ifdef __ANDROID__
+#include <utility/AndroidCodecCapabilities.hpp>
+#endif
 #ifdef YOUTUBE_ENABLED
 #include <docks/YouTubeAppDock.hpp>
 #include <utility/YoutubeApiWrappers.hpp>
@@ -103,7 +106,7 @@ AutoConfig::AutoConfig(QWidget *parent) : QWizard(parent)
 
 	obs_property_t *p = obs_properties_get(props, "server");
 	const char *first = obs_property_list_item_string(p, 0);
-	twitchAuto = strcmp(first, "auto") == 0;
+	twitchAuto = first && strcmp(first, "auto") == 0;
 
 	/* ----------------------------------------- */
 	/* check to see if Amazon IVS "auto" entries are available */
@@ -117,7 +120,7 @@ AutoConfig::AutoConfig(QWidget *parent) : QWizard(parent)
 
 	p = obs_properties_get(props, "server");
 	first = obs_property_list_item_string(p, 0);
-	amazonIVSAuto = strncmp(first, "auto", 4) == 0;
+	amazonIVSAuto = first && strncmp(first, "auto", 4) == 0;
 
 	/* ----------------------------------------- */
 	/* load service/servers                      */
@@ -190,7 +193,8 @@ AutoConfig::AutoConfig(QWidget *parent) : QWizard(parent)
 		/* Newer generations of NVENC have a high enough quality to
 		 * bitrate ratio that if NVENC is available, it makes sense to
 		 * just always prefer hardware encoding by default */
-		bool preferHardware = nvencAvailable || appleAvailable || os_get_physical_cores() <= 4;
+		bool preferHardware = nvencAvailable || appleAvailable || mediaCodecCbrAvailable ||
+				      os_get_physical_cores() <= 4;
 		streamPage->ui->preferHardware->setChecked(preferHardware);
 	}
 
@@ -229,6 +233,14 @@ void AutoConfig::TestHardwareEncoding()
 			if (__builtin_available(macOS 13.0, *)) {
 				hardwareEncodingAvailable = appleAvailable = true;
 			}
+#endif
+#ifdef __ANDROID__
+		else if (strcmp(id, "android_mediacodec_h264") == 0) {
+			if (OBSAndroidEncoderModeAvailable(id, -1)) {
+				hardwareEncodingAvailable = mediaCodecAvailable = true;
+				mediaCodecCbrAvailable = OBSAndroidCbrEncoderAvailable(id);
+			}
+		}
 #endif
 	}
 }
@@ -287,6 +299,8 @@ inline const char *AutoConfig::GetEncoderId(Encoder enc)
 		return SIMPLE_ENCODER_AMD;
 	case Encoder::Apple:
 		return SIMPLE_ENCODER_APPLE_H264;
+	case Encoder::MediaCodec:
+		return SIMPLE_ENCODER_ANDROID_MEDIACODEC;
 	default:
 		return SIMPLE_ENCODER_X264;
 	}

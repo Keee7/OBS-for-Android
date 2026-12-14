@@ -39,7 +39,7 @@ class AutoConfigTestPage : public QWizardPage {
 	void StartStreamEncoderStage();
 	void StartRecordingEncoderStage();
 
-	void FindIdealHardwareResolution();
+	bool FindIdealHardwareResolution();
 	bool TestSoftwareEncoding();
 
 	void TestBandwidthThread();
