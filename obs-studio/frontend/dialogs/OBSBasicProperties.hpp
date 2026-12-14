@@ -45,6 +45,9 @@ private:
 	OBSSourceAutoRelease sourceB;
 	OBSSourceAutoRelease sourceClone;
 	bool direction = true;
+#ifdef __ANDROID__
+	bool compactNoPreview = false;
+#endif
 
 	static void SourceRemoved(void *data, calldata_t *params);
 	static void SourceRenamed(void *data, calldata_t *params);

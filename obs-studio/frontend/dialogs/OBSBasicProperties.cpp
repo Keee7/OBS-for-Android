@@ -20,6 +20,7 @@
 #include <utility/display-helpers.hpp>
 #ifdef __ANDROID__
 #include <utility/android-window-fit.hpp>
+#include <QTimer>
 #endif
 #include <widgets/OBSBasic.hpp>
 
@@ -173,6 +174,19 @@ OBSBasicProperties::OBSBasicProperties(QWidget *parent, OBSSource source_)
 
 	} else {
 		ui->preview->hide();
+		ui->previewFrame->hide();
+#ifdef __ANDROID__
+		compactNoPreview = true;
+		view->setMinimumHeight(0);
+		auto refit = [this]() {
+			QTimer::singleShot(0, this, [this]() {
+				androidFitCompactPropertiesDialog(this, view, ui->frame);
+			});
+		};
+		connect(view, &OBSPropertiesView::PropertiesRefreshed, this, refit);
+		connect(view, &OBSPropertiesView::PropertiesResized, this, refit);
+		androidFitCompactPropertiesDialog(this, view, ui->frame);
+#endif
 	}
 
 	connect(ui->defaultsButton, &QPushButton::clicked, this, &OBSBasicProperties::restoreDefaultsClicked);
@@ -436,8 +450,15 @@ void OBSBasicProperties::DrawTransitionPreview(void *data, uint32_t cx, uint32_t
 
 void OBSBasicProperties::Cleanup()
 {
+#ifdef __ANDROID__
+	if (!compactNoPreview) {
+		config_set_int(App()->GetAppConfig(), "PropertiesWindow", "cx", width());
+		config_set_int(App()->GetAppConfig(), "PropertiesWindow", "cy", height());
+	}
+#else
 	config_set_int(App()->GetAppConfig(), "PropertiesWindow", "cx", width());
 	config_set_int(App()->GetAppConfig(), "PropertiesWindow", "cy", height());
+#endif
 
 	obs_display_remove_draw_callback(ui->preview->GetDisplay(), OBSBasicProperties::DrawPreview, this);
 	obs_display_remove_draw_callback(ui->preview->GetDisplay(), OBSBasicProperties::DrawTransitionPreview, this);
@@ -489,6 +510,13 @@ bool OBSBasicProperties::nativeEvent(const QByteArray &, void *message, qintptr 
 void OBSBasicProperties::Init()
 {
 	show();
+#ifdef __ANDROID__
+	if (compactNoPreview) {
+		QTimer::singleShot(0, this, [this]() {
+			androidFitCompactPropertiesDialog(this, view, ui->frame);
+		});
+	}
+#endif
 }
 
 int OBSBasicProperties::CheckSettings()

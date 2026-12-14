@@ -5,12 +5,15 @@
 #include "AndroidJniContext.hpp"
 
 #include <QApplication>
+#include <QDialog>
 #include <QGuiApplication>
 #include <QJniEnvironment>
 #include <QJniObject>
+#include <QLayout>
 #include <QMainWindow>
 #include <QPoint>
 #include <QScreen>
+#include <QScrollArea>
 #include <QWidget>
 #include <QWindow>
 #include <QtGlobal>
@@ -251,6 +254,49 @@ int androidPreviewMinHeight(const QWidget *w)
 	if (!OBSAndroidLayout::compact(available.width(), availH))
 		return 150;
 	return qBound(60, availH / 5, 120);
+}
+
+void androidFitCompactPropertiesDialog(QDialog *dlg, QScrollArea *view, QWidget *buttonBar)
+{
+	if (!dlg || !view)
+		return;
+
+	const QRect avail = androidAvailableWindowRect(dlg);
+	if (avail.isEmpty())
+		return;
+
+	const int margin = 8;
+	const int maxW = OBSAndroidLayout::fitLimit(avail.width(), margin);
+	const int maxH = OBSAndroidLayout::fitLimit(avail.height(), margin);
+	if (maxW <= 0 || maxH <= 0)
+		return;
+
+	if (QWidget *inner = view->widget()) {
+		if (QLayout *innerLayout = inner->layout())
+			innerLayout->activate();
+		inner->adjustSize();
+	}
+
+	const QMargins dlgMargins = dlg->layout() ? dlg->layout()->contentsMargins() : QMargins(12, 12, 12, 12);
+	const int dlgSpacing = dlg->layout() ? qMax(0, dlg->layout()->spacing()) : 8;
+	const int contentH = view->widget() ? view->widget()->sizeHint().height() : 160;
+	const int frameH = view->frameWidth() * 2;
+	const int btnH = buttonBar ? qMax(buttonBar->sizeHint().height(), buttonBar->height()) : 44;
+	const int desiredH = dlgMargins.top() + dlgMargins.bottom() + dlgSpacing + contentH + frameH + btnH + 20;
+
+	const int targetW = qMin(640, maxW);
+	const int minH = qMin(200, maxH);
+	const int targetH = qBound(minH, desiredH, maxH);
+
+	if (dlg->minimumHeight() > targetH)
+		dlg->setMinimumHeight(minH);
+	if (dlg->size() != QSize(targetW, targetH))
+		dlg->resize(targetW, targetH);
+
+	if (dlg->width() > avail.width() || dlg->height() > avail.height())
+		dlg->move(avail.topLeft());
+	else
+		dlg->move(avail.center() - QPoint(dlg->width() / 2, dlg->height() / 2));
 }
 
 #endif

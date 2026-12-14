@@ -8,7 +8,9 @@
 #include <QSize>
 #include "android-layout-policy.hpp"
 
+class QDialog;
 class QScreen;
+class QScrollArea;
 class QWidget;
 class QWindow;
 
@@ -46,5 +48,9 @@ AndroidFitResult androidFitTopLevelToScreen(QWidget *w);
  * 白白浪费；在 288 高的矮屏上又占 28%，属性区就没地方了。
  * 拿不到屏幕信息时退回 80（原来的经验值）。 */
 int androidPreviewMinHeight(const QWidget *w);
+
+/* 无视频预览的属性对话框（如纯音频源）按内容高度紧凑贴合，避免套用视频预览的大尺寸
+ * 而在底部留出大片空白；展开/收起高级选项时可重复调用以平滑同步窗口高度并保持居中。 */
+void androidFitCompactPropertiesDialog(QDialog *dlg, QScrollArea *view, QWidget *buttonBar);
 
 #endif
