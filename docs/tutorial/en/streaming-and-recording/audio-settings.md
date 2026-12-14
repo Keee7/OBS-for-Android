@@ -15,13 +15,14 @@ Open **Settings → Audio**:
 
 * **Audio Input Device**:
   * Use **System Default Input (Auto)** for everyday wired headsets or Bluetooth mics.
-  * When attaching dedicated USB audio interfaces, select the specific device manually; even if Android reassigns device IDs after replugging, OBS attempts to re-match by product name.
+  * When attaching dedicated USB audio interfaces, select the specific device manually. If it disconnects, OBS pauses capture and waits for reconnection rather than silently falling back to the built-in microphone, and attempts to re-match by unique device identity when replugged.
 * **Input Preset**:
-  * `generic`: Balanced default for most mics.
-  * `voice_communication`: Applies Android's built-in echo cancellation—great for voice chat or speakerphone setups.
-  * `unprocessed`: Disables system AGC/noise suppression—recommended for external USB interfaces and condenser mics to keep vocals natural.
-* **Sharing Mode & Performance Mode**: With capable USB interfaces, try **`exclusive` + `low_latency`**. If the device HAL rejects exclusive access, the plugin automatically falls back to `shared` mode so audio never cuts out.
-* **MMAP Path**: Active only on **Android API 36+** when supported by HAL; safely ignored on older OS releases.
+  * **Generic (Recommended)**: Balanced system default for most mics.
+  * **Voice Recognition (Minimal processing)**: Reduced system processing; pairs well with OBS filters such as `RNNoise`.
+  * **Voice Communication (Echo cancellation if supported)**: Uses echo cancellation/AGC where supported by the device—useful for speakerphone setups.
+  * **Unprocessed (Raw audio if supported)**: Requests raw audio without system effects—recommended for external USB interfaces and condenser mics (actual behavior depends on device support).
+* **Live Status Line**: Displays capture status and the negotiated stream format (e.g., `Capturing · 48000 Hz · Stereo · 16-bit`) for quick troubleshooting.
+* **Advanced Settings (Collapsed by Default)**: Tap **▶ Show Advanced Settings** to adjust **Sample Rate**, **Channels**, **Sharing Mode**, **Performance Mode**, and—on **Android 16 (API 36+)** when supported—**MMAP Policy**. Leave defaults for everyday use.
 
 ## 3. Audio Mixer & Noise Suppression
 
