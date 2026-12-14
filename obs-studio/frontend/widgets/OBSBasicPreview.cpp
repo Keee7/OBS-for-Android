@@ -636,18 +636,78 @@ void OBSBasicPreview::wheelEvent(QWheelEvent *event)
 }
 
 #ifdef __ANDROID__
+void OBSBasicPreview::FinishAndroidPointerEdit(bool commitUndo)
+{
+	if (!mouseDown && !wrapper && !stretchGroup)
+		return;
+
+	if (stretchGroup) {
+		obs_sceneitem_defer_group_resize_end(stretchGroup);
+	}
+
+	stretchItem = nullptr;
+	stretchGroup = nullptr;
+	mouseDown = false;
+	mouseMoved = false;
+	cropping = false;
+	selectionBox = false;
+	unsetCursor();
+
+	{
+		std::lock_guard<std::mutex> lock(selectMutex);
+		hoveredPreviewItems.clear();
+		selectedItems.clear();
+		snapGuides.clear();
+	}
+
+	if (commitUndo && wrapper) {
+		OBSBasic *main = OBSBasic::Get();
+		OBSDataAutoRelease rwrapper =
+			main ? obs_scene_save_transform_states(main->GetCurrentScene(), true) : nullptr;
+		if (rwrapper) {
+			auto undo_redo = [](const std::string &data) {
+				OBSDataAutoRelease dat = obs_data_create_from_json(data.c_str());
+				OBSSourceAutoRelease source =
+					obs_get_source_by_uuid(obs_data_get_string(dat, "scene_uuid"));
+				OBSBasic::Get()->SetCurrentScene(source.Get(), true);
+				obs_scene_load_transform_states(data.c_str());
+			};
+			std::string undo_data(obs_data_get_json(wrapper));
+			std::string redo_data(obs_data_get_json(rwrapper));
+			if (changed && undo_data.compare(redo_data) != 0) {
+				main->undo_s.add_action(
+					QTStr("Undo.Transform").arg(obs_source_get_name(main->GetCurrentSceneSource())),
+					undo_redo, undo_redo, undo_data, redo_data);
+			}
+		}
+	}
+
+	wrapper = nullptr;
+	changed = false;
+}
+
 bool OBSBasicPreview::event(QEvent *event)
 {
-	if (event->type() == QEvent::Gesture) {
+	const QEvent::Type type = event->type();
+	if (type == QEvent::TouchCancel || type == QEvent::WindowDeactivate || type == QEvent::UngrabMouse ||
+	    type == QEvent::Hide) {
+		pinchActive = false;
+		FinishAndroidPointerEdit(true);
+	} else if (type == QEvent::ContextMenu) {
+		FinishAndroidPointerEdit(true);
+	} else if (type == QEvent::Gesture) {
 		auto *ge = static_cast<QGestureEvent *>(event);
 		if (auto *pinch = static_cast<QPinchGesture *>(ge->gesture(Qt::PinchGesture))) {
 			const Qt::GestureState st = pinch->state();
 			if (st == Qt::GestureStarted) {
+				FinishAndroidPointerEdit(true);
 				pinchActive = true;
-				mouseDown = false;
-				mouseMoved = false;
-				selectionBox = false;
 			} else if (st == Qt::GestureUpdated && pinchActive) {
+				OBSBasic *main = OBSBasic::Get();
+				const float pixelRatio = main ? main->GetDevicePixelRatio() : float(devicePixelRatioF());
+				const float oldScale = scalingAmount > 0.0f ? scalingAmount : 1.0f;
+				const vec2 oldOffset = fixedScaling ? scrollingOffset : vec2{0.0f, 0.0f};
+
 				if (pinch->changeFlags() & QPinchGesture::ScaleFactorChanged) {
 					const qreal step = pinch->scaleFactor();
 					if (step > 0.0 && std::isfinite(step)) {
@@ -656,9 +716,8 @@ bool OBSBasicPreview::event(QEvent *event)
 						const float maxScale =
 							std::pow(ZOOM_SENSITIVITY, float(MAX_SCALING_LEVEL));
 						const float clampedStep = std::clamp(float(step), 0.7f, 1.4f);
-						const float baseScale = scalingAmount > 0.0f ? scalingAmount : 1.0f;
 						const float newScale =
-							std::clamp(baseScale * clampedStep, minScale, maxScale);
+							std::clamp(oldScale * clampedStep, minScale, maxScale);
 						const int32_t newLevel = int32_t(
 							std::lround(std::log(newScale) / std::log(ZOOM_SENSITIVITY)));
 
@@ -667,13 +726,22 @@ bool OBSBasicPreview::event(QEvent *event)
 					}
 				}
 
-				const QPointF delta = pinch->centerPoint() - pinch->lastCenterPoint();
-				OBSBasic *main = OBSBasic::Get();
-				const float pixelRatio = main ? main->GetDevicePixelRatio() : float(devicePixelRatioF());
-				scrollingOffset.x += pixelRatio * float(delta.x());
-				scrollingOffset.y += pixelRatio * float(delta.y());
-				ClampScrollingOffsets();
-				emit DisplayResized();
+				if (fixedScaling) {
+					const QSize targetSize = GetPixelSize(this);
+					const float halfW = 0.5f * float(targetSize.width());
+					const float halfH = 0.5f * float(targetSize.height());
+					const QPointF oldLocal = mapFromGlobal(pinch->lastCenterPoint());
+					const QPointF newLocal = mapFromGlobal(pinch->centerPoint());
+					const float oldCX = pixelRatio * float(oldLocal.x()) - halfW;
+					const float oldCY = pixelRatio * float(oldLocal.y()) - halfH;
+					const float newCX = pixelRatio * float(newLocal.x()) - halfW;
+					const float newCY = pixelRatio * float(newLocal.y()) - halfH;
+					const float ratio = scalingAmount / oldScale;
+					scrollingOffset.x = newCX - (oldCX - oldOffset.x) * ratio;
+					scrollingOffset.y = newCY - (oldCY - oldOffset.y) * ratio;
+					ClampScrollingOffsets();
+					emit DisplayResized();
+				}
 			} else if (st == Qt::GestureFinished || st == Qt::GestureCanceled) {
 				pinchActive = false;
 			}

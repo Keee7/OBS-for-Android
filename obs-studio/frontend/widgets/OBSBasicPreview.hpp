@@ -92,6 +92,7 @@ private:
 	bool updatingYScrollBar = false;
 #ifdef __ANDROID__
 	bool pinchActive = false;
+	void FinishAndroidPointerEdit(bool commitUndo);
 #endif
 
 	std::vector<SnapGuide> snapGuides;
