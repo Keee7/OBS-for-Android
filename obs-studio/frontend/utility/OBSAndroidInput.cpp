@@ -7,6 +7,7 @@
 #include <widgets/OBSAndroidDisplay.hpp>
 #include <util/base.h>
 
+#include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QAbstractScrollArea>
 #include <QAbstractSlider>
@@ -40,7 +41,10 @@
 #include <QScrollerProperties>
 #include <QSizeGrip>
 #include <QSlider>
+#include <QSplitter>
+#include <QStackedWidget>
 #include <QStyle>
+#include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -270,6 +274,16 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 
 	dlg->setProperty("_obsAndroidScrollWrapped", true);
 
+	/* setWidgetResizable(true) 的 QScrollArea 仅保证子容器不小于 minimumSizeHint，
+	 * 若表单控件允许纵向压缩（如 obs-websocket SettingsDialog），仍会被压成细线；
+	 * 将容器最小高度锁为其自然 sizeHint，确保所有控件按完整高度舒展并触发纵向滚动。 */
+	if (resizableContent && container->layout()) {
+		container->layout()->activate();
+		const int naturalH = container->sizeHint().height();
+		if (naturalH > 0)
+			container->setMinimumHeight(naturalH);
+	}
+
 	QScrollArea *scroll = new QScrollArea(dlg);
 	scroll->setWidgetResizable(resizableContent);
 	scroll->setFrameShape(QFrame::NoFrame);
@@ -305,6 +319,49 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 	return true;
 }
 
+static bool dialogHasCrushedControls(QDialog *dlg)
+{
+	if (!dlg || !dlg->layout() || dlg->property("_obsAndroidScrollWrapped").toBool())
+		return false;
+
+	/* 自带主滚动区/分隔条/分页容器的复杂对话框交由其内部管理，不做外层整窗包裹。 */
+	for (const QWidget *child : dlg->findChildren<QWidget *>(Qt::FindDirectChildrenOnly)) {
+		if (qobject_cast<const QScrollArea *>(child) || qobject_cast<const QSplitter *>(child) ||
+		    qobject_cast<const QStackedWidget *>(child) || qobject_cast<const QTabWidget *>(child))
+			return false;
+	}
+
+	dlg->layout()->activate();
+	for (QWidget *child : dlg->findChildren<QWidget *>()) {
+		if (child && child->layout())
+			child->layout()->activate();
+	}
+
+	for (const QWidget *c : dlg->findChildren<QWidget *>()) {
+		if (!c || c->isHidden() || c->isWindow())
+			continue;
+		const bool isFormCtrl = qobject_cast<const QLineEdit *>(c) ||
+					qobject_cast<const QAbstractSpinBox *>(c) ||
+					qobject_cast<const QComboBox *>(c) || qobject_cast<const QAbstractButton *>(c);
+		if (!isFormCtrl)
+			continue;
+		bool insideScrollOrButtons = false;
+		for (const QWidget *p = c->parentWidget(); p && p != dlg; p = p->parentWidget()) {
+			if (qobject_cast<const QAbstractScrollArea *>(p) ||
+			    qobject_cast<const QDialogButtonBox *>(p)) {
+				insideScrollOrButtons = true;
+				break;
+			}
+		}
+		if (insideScrollOrButtons)
+			continue;
+		const QSize sh = c->sizeHint();
+		if (sh.height() >= 18 && c->height() > 0 && c->height() + 4 < sh.height())
+			return true;
+	}
+	return false;
+}
+
 static void clampTopLevelToScreen(QWidget *w)
 {
 	if (!w || w->property("_obsAndroidClamping").toBool())
@@ -335,16 +392,19 @@ static void clampTopLevelToScreen(QWidget *w)
 	}
 
 	AndroidFitResult r = androidFitTopLevelToScreen(w);
-	if (!r.resized)
-		return; /* 尺寸已经合适（或本来就不该压），不产生任何可见动作 */
 
-	if (r.actual != r.target && wrapOversizedDialogInScrollArea(w)) {
+	auto *dlg = qobject_cast<QDialog *>(w);
+	const bool needsScrollWrap = (r.resized && r.actual != r.target) || (dlg && dialogHasCrushedControls(dlg));
+	if (needsScrollWrap && wrapOversizedDialogInScrollArea(w)) {
 		r = androidFitTopLevelToScreen(w);
 		obsAndroidDisplayLog("CLAMP-SCROLL-WRAPPED %s -> 目标 %dx%d 实际 %dx%d（可用 %dx%d）",
 				     w->metaObject()->className(), r.target.width(), r.target.height(),
 				     r.actual.width(), r.actual.height(), r.avail.width(), r.avail.height());
 		return;
 	}
+
+	if (!r.resized)
+		return; /* 尺寸已经合适（或本来就不该压），不产生任何可见动作 */
 
 	/* resize 被挡住，说明这个对话框还带着"桌面尺寸假设"（.ui 里写死的 minimumSize
 	 * 或某个子控件的 minimumHeight），需要在它的构造函数里放宽 —— 见
