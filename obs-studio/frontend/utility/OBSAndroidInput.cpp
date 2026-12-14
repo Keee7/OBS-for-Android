@@ -23,6 +23,7 @@
 #include <QFormLayout>
 #include <QGestureEvent>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QGuiApplication>
 #include <QInputMethod>
 #include <QKeyEvent>
@@ -33,6 +34,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPointingDevice>
+#include <QResizeEvent>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScopedValueRollback>
@@ -91,6 +93,57 @@ static QSize layoutlessDialogContentSize(const QDialog *dlg)
 	return QSize(qMax(dlg->width(), bounds.right() + padX + 1),
 		     qMax(dlg->height(), bounds.bottom() + padY + 1));
 }
+
+static int scrollContentHeightForWidth(const QWidget *container, int viewportW)
+{
+	if (!container)
+		return 0;
+	int h = container->sizeHint().height();
+	if (viewportW > 0 && container->hasHeightForWidth()) {
+		const int hfw = container->heightForWidth(viewportW);
+		if (hfw > h)
+			h = hfw;
+	}
+	return h;
+}
+
+class AndroidDialogScrollArea final : public QScrollArea {
+public:
+	using QScrollArea::QScrollArea;
+
+	QSize sizeHint() const override
+	{
+		if (QWidget *w = widget()) {
+			const QSize wh = w->sizeHint();
+			if (wh.isValid()) {
+				const int sb = style() ? style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, this)
+						       : 16;
+				const int pad = qMax(sb + 4, 16);
+				const QRect avail = androidAvailableWindowRect(window());
+				const int maxViewW =
+					avail.isEmpty() ? wh.width()
+							: qMax(120, OBSAndroidLayout::fitLimit(avail.width(), 8) - pad);
+				const int viewW = qMin(wh.width(), maxViewW);
+				const int contentH = scrollContentHeightForWidth(w, viewW);
+				return QSize(viewW + pad, contentH + 4);
+			}
+		}
+		return QScrollArea::sizeHint();
+	}
+
+protected:
+	void resizeEvent(QResizeEvent *e) override
+	{
+		QScrollArea::resizeEvent(e);
+		if (widgetResizable()) {
+			if (QWidget *w = widget(); w && viewport()) {
+				const int h = scrollContentHeightForWidth(w, viewport()->width());
+				if (h > 0 && w->minimumHeight() != h)
+					w->setMinimumHeight(h);
+			}
+		}
+	}
+};
 
 static bool wrapOversizedDialogInScrollArea(QWidget *w)
 {
@@ -170,6 +223,10 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 		newGrid->setContentsMargins(oldGrid->contentsMargins());
 		newGrid->setHorizontalSpacing(oldGrid->horizontalSpacing());
 		newGrid->setVerticalSpacing(oldGrid->verticalSpacing());
+		for (int r = 0; r < oldGrid->rowCount(); ++r)
+			newGrid->setRowStretch(r, oldGrid->rowStretch(r));
+		for (int c = 0; c < oldGrid->columnCount(); ++c)
+			newGrid->setColumnStretch(c, oldGrid->columnStretch(c));
 		for (const auto &e : entries) {
 			reparentItemPreservingVisibility(reparentItemPreservingVisibility, e.item, container);
 			if (QLayout *sub = e.item->layout()) {
@@ -274,6 +331,33 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 
 	dlg->setProperty("_obsAndroidScrollWrapped", true);
 
+	/* 部分对话框（如 OBSBasicTransform）把主内容和 QDialogButtonBox 一起包在一个
+	 * 内层容器里，直接遍历根布局拿不到它；若容器内仅存在唯一的可见顶层动作按钮栏，则提取
+	 * 固定到窗口底部，保证“关闭/取消/确定/重置”始终无需滚动即可点击（跳过 QWizard）。 */
+	if (resizableContent && !pinnedButtons && !dlg->inherits("QWizard")) {
+		const QList<QDialogButtonBox *> boxes = container->findChildren<QDialogButtonBox *>();
+		if (boxes.size() == 1) {
+			QDialogButtonBox *candidate = boxes.first();
+			bool nestedInSection = candidate->isHidden();
+			for (const QWidget *p = candidate->parentWidget(); !nestedInSection && p && p != container;
+			     p = p->parentWidget()) {
+				if (qobject_cast<const QGroupBox *>(p) || qobject_cast<const QTabWidget *>(p) ||
+				    qobject_cast<const QStackedWidget *>(p) ||
+				    qobject_cast<const QAbstractScrollArea *>(p)) {
+					nestedInSection = true;
+					break;
+				}
+			}
+			if (!nestedInSection) {
+				if (QWidget *parentWidget = candidate->parentWidget();
+				    parentWidget && parentWidget->layout()) {
+					parentWidget->layout()->removeWidget(candidate);
+				}
+				pinnedButtons = candidate;
+			}
+		}
+	}
+
 	/* setWidgetResizable(true) 的 QScrollArea 仅保证子容器不小于 minimumSizeHint，
 	 * 若表单控件允许纵向压缩（如 obs-websocket SettingsDialog），仍会被压成细线；
 	 * 将容器最小高度锁为其自然 sizeHint，确保所有控件按完整高度舒展并触发纵向滚动。 */
@@ -284,7 +368,7 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 			container->setMinimumHeight(naturalH);
 	}
 
-	QScrollArea *scroll = new QScrollArea(dlg);
+	QScrollArea *scroll = new AndroidDialogScrollArea(dlg);
 	scroll->setWidgetResizable(resizableContent);
 	scroll->setFrameShape(QFrame::NoFrame);
 	if (!resizableContent)
@@ -309,12 +393,34 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 	}
 	dlg->setMinimumSize(0, 0);
 	dlg->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+	const int sbExtent =
+		dlg->style() ? dlg->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, scroll) : 16;
+	const int pad = qMax(sbExtent + 4, 16);
 	if (!resizableContent) {
-		const int sbExtent = dlg->style() ? dlg->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, scroll)
-						  : 16;
-		const int pad = qMax(sbExtent + 4, 16);
 		if (dlg->width() < container->width() + pad)
 			dlg->resize(container->width() + pad, dlg->height());
+	} else {
+		/* 对话框初始尺寸若小于可用区（如 NDI 设置动态追加说明后触发压缩包裹），
+		 * 包裹后应按内容自然尺寸 + 滚动条/按钮栏适当撑开到可用区上限并居中，
+		 * 避免窗口停留在过小的初始尺寸上同时挤出横向与纵向滚动条。 */
+		const QRect avail = androidAvailableWindowRect(dlg);
+		if (!avail.isEmpty()) {
+			const int margin = 8;
+			const int maxW = OBSAndroidLayout::fitLimit(avail.width(), margin);
+			const int maxH = OBSAndroidLayout::fitLimit(avail.height(), margin);
+			const QSize hint = container->sizeHint();
+			const int targetW = qMin(qMax(dlg->width(), hint.width() + pad), maxW);
+			const int contentH = scrollContentHeightForWidth(container, qMax(120, targetW - pad));
+			if (contentH > 0)
+				container->setMinimumHeight(contentH);
+			const int btnH = pinnedButtons ? (pinnedButtons->sizeHint().height() + 12) : 0;
+			const int targetH = qMin(qMax(dlg->height(), contentH + btnH + 8), maxH);
+			if (targetW != dlg->width() || targetH != dlg->height()) {
+				dlg->resize(targetW, targetH);
+				if (dlg->width() <= avail.width() && dlg->height() <= avail.height())
+					dlg->move(avail.center() - QPoint(dlg->width() / 2, dlg->height() / 2));
+			}
+		}
 	}
 	return true;
 }
@@ -338,7 +444,7 @@ static bool dialogHasCrushedControls(QDialog *dlg)
 	}
 
 	for (const QWidget *c : dlg->findChildren<QWidget *>()) {
-		if (!c || c->isHidden() || c->isWindow())
+		if (!c || !c->isVisibleTo(dlg) || c->isWindow())
 			continue;
 		const bool isFormCtrl = qobject_cast<const QLineEdit *>(c) ||
 					qobject_cast<const QAbstractSpinBox *>(c) ||
