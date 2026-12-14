@@ -31,6 +31,7 @@
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPointer>
+#include <QPointingDevice>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScopedValueRollback>
@@ -518,6 +519,28 @@ public:
 		return cancelingScroll && e && e->type() == QEvent::MouseButtonRelease;
 	}
 
+	int delayedPressElapsedMs(const QEvent *e) const
+	{
+		if (replayingEvent != e || !monotonicClock.isValid())
+			return 0;
+		return int(qBound(qint64(0), monotonicClock.elapsed() - pressElapsedMs, qint64(400)));
+	}
+
+	void sendCancelRelease(QApplication *app, QWidget *target, const QMouseEvent *refEvent = nullptr)
+	{
+		if (!app || !target)
+			return;
+		const QPointF farAway(-1e6, -1e6);
+		QMouseEvent cancelRelease(QEvent::MouseButtonRelease, farAway, farAway, farAway, Qt::LeftButton,
+					  Qt::NoButton, refEvent ? refEvent->modifiers() : Qt::NoModifier,
+					  refEvent ? refEvent->source() : Qt::MouseEventSynthesizedByQt,
+					  refEvent ? refEvent->pointingDevice() : QPointingDevice::primaryPointingDevice());
+		if (refEvent)
+			cancelRelease.setTimestamp(refEvent->timestamp());
+		ScopedAssign<bool> cancelScope(cancelingScroll, true);
+		dispatchReplayedEvent(app, target, &cancelRelease);
+	}
+
 	explicit AndroidTouchScrollGuard(QObject *parent) : QObject(parent)
 	{
 		monotonicClock.start();
@@ -542,6 +565,16 @@ public:
 		const QEvent::Type type = e->type();
 		if (type == QEvent::ApplicationStateChange) {
 			if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+				reset();
+			return false;
+		}
+		if (type == QEvent::TouchCancel) {
+			handleTouchCancel(app);
+			return false;
+		}
+		if (type == QEvent::UngrabMouse) {
+			if (receiver == pendingTarget || receiver == postHoldTarget || receiver == activeHoldTarget ||
+			    receiver == scrollerTarget || receiver == lastTouchTarget)
 				reset();
 			return false;
 		}
@@ -573,6 +606,7 @@ public:
 			postHoldTarget.clear();
 			postHoldArea.clear();
 			postHoldViewport.clear();
+			lastTouchTarget.clear();
 		}
 	}
 
@@ -594,7 +628,8 @@ private:
 				     ? pendingTarget.data()
 				     : (postHoldTarget ? postHoldTarget.data()
 						       : (activeHoldTarget ? activeHoldTarget.data()
-									   : scrollerTarget.data()));
+									   : (scrollerTarget ? scrollerTarget.data()
+											     : lastTouchTarget.data())));
 		return w ? w->window() : nullptr;
 	}
 
@@ -651,15 +686,35 @@ private:
 		pendingViewport.clear();
 	}
 
+	void handleTouchCancel(QApplication *app)
+	{
+		const bool hadPending = (pendingTarget != nullptr);
+		const bool hadScroller = (scrollerTarget != nullptr);
+		QPointer<QWidget> cancelTarget =
+			postHoldTarget ? postHoldTarget
+				       : (activeHoldTarget ? activeHoldTarget
+							   : (!hadPending ? lastTouchTarget : QPointer<QWidget>{}));
+		reset();
+		if (hadPending || hadScroller || cancelTarget)
+			suppressNextRelease = true;
+		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview"))
+			sendCancelRelease(app, cancelTarget);
+	}
+
 	bool handlePress(const QMouseEvent *me, QObject *receiver, bool &outResult)
 	{
+		suppressNextRelease = false;
 		if (me->button() != Qt::LeftButton)
+			return false;
+		if (me->source() == Qt::MouseEventNotSynthesized)
 			return false;
 		reset();
 
 		auto *widget = qobject_cast<QWidget *>(receiver);
 		if (!widget)
 			return false;
+
+		lastTouchTarget = widget;
 
 		QAbstractScrollArea *area = nullptr;
 		QWidget *vp = findScrollTarget(widget, &area);
@@ -726,7 +781,8 @@ private:
 			const QPoint delta = me->globalPosition().toPoint() - pressGlobal;
 			const int dx = qAbs(delta.x());
 			const int dy = qAbs(delta.y());
-			if (dx + dy < AXIS_SLOP_LOGICAL_PX) {
+			const int slop = qMax(AXIS_SLOP_LOGICAL_PX, QApplication::startDragDistance());
+			if (dx + dy < slop) {
 				outResult = true;
 				return true;
 			}
@@ -766,6 +822,12 @@ private:
 
 	bool handleRelease(QApplication *app, QObject *receiver, const QMouseEvent *me, bool &outResult)
 	{
+		if (suppressNextRelease && me->button() == Qt::LeftButton &&
+		    me->source() != Qt::MouseEventNotSynthesized) {
+			suppressNextRelease = false;
+			outResult = true;
+			return true;
+		}
 		if (scrollerTarget) {
 			QPointer<QWidget> vp = scrollerTarget;
 			scrollerTarget.clear();
@@ -860,13 +922,7 @@ private:
 		postHoldViewport.clear();
 		if (target) {
 			// Cancel button highlight and long-press timer without triggering clicked() or context menus.
-			const QPointF farAway(-1e6, -1e6);
-			QMouseEvent cancelRelease(QEvent::MouseButtonRelease, farAway, farAway, farAway, Qt::LeftButton,
-						  Qt::NoButton, moveEvent->modifiers(), moveEvent->source(),
-						  moveEvent->pointingDevice());
-			cancelRelease.setTimestamp(moveEvent->timestamp());
-			ScopedAssign<bool> cancelScope(cancelingScroll, true);
-			dispatchReplayedEvent(app, target, &cancelRelease);
+			sendCancelRelease(app, target, moveEvent);
 		}
 		return startScrollerDrag(vp, nullptr, moveEvent->globalPosition());
 	}
@@ -878,6 +934,7 @@ private:
 		postHoldTarget.clear();
 		postHoldArea.clear();
 		postHoldViewport.clear();
+		lastTouchTarget.clear();
 		if (scrollerTarget) {
 			QScroller *scroller = QScroller::scroller(scrollerTarget);
 			if (scroller && scroller->state() == QScroller::Dragging)
@@ -897,12 +954,14 @@ private:
 	QPointer<QAbstractScrollArea> postHoldArea;
 	QPointer<QWidget> postHoldViewport;
 	QPointer<QWidget> scrollerTarget;
+	QPointer<QWidget> lastTouchTarget;
 	QPoint pressGlobal;
 	QPointF pressGlobalF;
 	qint64 pressElapsedMs = 0;
 	std::unique_ptr<QMouseEvent> heldPress;
 	QEvent *replayingEvent = nullptr;
 	bool cancelingScroll = false;
+	bool suppressNextRelease = false;
 };
 
 class AndroidInputFilter : public QObject {
@@ -939,6 +998,8 @@ protected:
 			}
 			break;
 		case QEvent::WindowDeactivate:
+		case QEvent::TouchCancel:
+		case QEvent::UngrabMouse:
 			timer.stop();
 			armed = false;
 			comboPress = nullptr;
@@ -1054,7 +1115,7 @@ protected:
 					     int(qobject_cast<QComboBox *>(pw) != nullptr),
 					     pw->window() ? pw->window()->metaObject()->className() : "?");
 			QMouseEvent *me = static_cast<QMouseEvent *>(ev);
-			if (me->button() != Qt::LeftButton)
+			if (me->button() != Qt::LeftButton || me->source() == Qt::MouseEventNotSynthesized)
 				break;
 			/* 组合框弹层：Qt 会在按下时自己建弹层，但这发松手送到的是主窗的 widget，不是刚建出来的
 			 * 弹层，`QComboBoxPrivateContainer::eventFilter` 对落在弹层外的 MouseButtonRelease
@@ -1079,7 +1140,12 @@ protected:
 			target = static_cast<QWidget *>(watched);
 			pressGlobal = me->globalPosition().toPoint();
 			armed = false;
-			timer.start(HOLD_MS);
+			{
+				int holdMs = HOLD_MS;
+				if (auto *guard = AndroidTouchScrollGuard::current())
+					holdMs = qMax(100, HOLD_MS - guard->delayedPressElapsedMs(ev));
+				timer.start(holdMs);
+			}
 			break;
 		}
 		case QEvent::MouseMove: {
@@ -1142,6 +1208,7 @@ private:
 
 	bool showLongPressMenu()
 	{
+		QPointer<QWidget> pressedWidget = target;
 		QWidget *receiver = target.data();
 		target.clear();
 		if (!receiver || !receiver->isVisible() || QApplication::activePopupWidget())
@@ -1161,6 +1228,10 @@ private:
 		bool menuShown = false;
 		QScopedValueRollback watch(longPressMenuShown, &menuShown);
 		QApplication::sendEvent(receiver, &event);
+		if (menuShown && pressedWidget && !pressedWidget->inherits("OBSBasicPreview")) {
+			if (auto *guard = AndroidTouchScrollGuard::current(); guard && qApp)
+				guard->sendCancelRelease(static_cast<QApplication *>(qApp), pressedWidget);
+		}
 		return menuShown;
 	}
 
