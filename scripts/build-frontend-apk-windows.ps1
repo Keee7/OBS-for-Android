@@ -1,6 +1,7 @@
 ﻿param(
     [ValidateSet('configure','build','package','all')][string]$Action = 'all',
     [string]$ToolsRoot = (Join-Path (Split-Path $PSScriptRoot -Parent | Split-Path -Parent) 'build-tools'),
+    [string]$BuildDir = '',
     [int]$Jobs = [Environment]::ProcessorCount,
     [string]$NativeDeps,
     [string]$QtVersion = '',
@@ -100,8 +101,31 @@ if ($CompileSdkVersion -lt 36) { throw "Invalid CompileSdkVersion: $CompileSdkVe
 
 $repo = Split-Path $PSScriptRoot -Parent
 $tools = [IO.Path]::GetFullPath($ToolsRoot)
-$build = Join-Path $tools ('build-obs33-arm64-qt' + $QtVersion.Replace('.', ''))
+$build = if ($BuildDir) {
+    if ([IO.Path]::IsPathRooted($BuildDir)) {
+        [IO.Path]::GetFullPath($BuildDir)
+    } else {
+        [IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $BuildDir))
+    }
+} else {
+    Join-Path $tools ('build-obs33-arm64-qt' + $QtVersion.Replace('.', ''))
+}
 $logs = Join-Path $tools 'build-logs'
+
+# Guard against building or wiping android-package-source in a build directory
+# that belongs to a different checkout (e.g. concurrent multi-checkout work).
+$cacheFile = Join-Path $build 'CMakeCache.txt'
+$expectedSourceDir = Normalize-CachePath (Join-Path $repo 'obs-studio')
+if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+    $existingCacheText = [IO.File]::ReadAllText($cacheFile)
+    $homeMatch = [regex]::Match($existingCacheText, '(?m)^CMAKE_HOME_DIRECTORY:[^=]*=(.*)$')
+    if ($homeMatch.Success) {
+        $cachedSourceDir = Normalize-CachePath $homeMatch.Groups[1].Value
+        if ($cachedSourceDir -and !$cachedSourceDir.Equals($expectedSourceDir, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to use build directory '$build': CMakeCache.txt belongs to '$cachedSourceDir', not '$expectedSourceDir'. Pass -BuildDir to use a checkout-specific build directory."
+        }
+    }
+}
 
 $sdk = Resolve-Dir 'Android SDK' @('ANDROID_SDK_ROOT','ANDROID_HOME') @(
     "platforms/android-$CompileSdkVersion/android.jar",
@@ -384,6 +408,10 @@ if ($Action -in @('package','all')) {
         Invoke-BuildTool $python $verifyArgs 'strict-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/qt-android-ime/verify-runtime-apk.py", $signed) 'qt-runtime-apk-check.log'
         Invoke-BuildTool $python @("$PSScriptRoot/android-plugin-bundle.py", 'verify', $signed) 'plugin-bundle-apk.log'
+        $touchVerifyScript = Join-Path $PSScriptRoot 'verify-android-touch.py'
+        if (Test-Path -LiteralPath $touchVerifyScript -PathType Leaf) {
+            Invoke-BuildTool $python @($touchVerifyScript, '--apk', $signed) 'android-touch-check.log'
+        }
     }
     Get-FileHash -Algorithm SHA256 -LiteralPath $signed
     Write-Host "Test APK: $signed"
