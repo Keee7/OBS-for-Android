@@ -21,9 +21,13 @@
 #include <obs.h>
 #include <util/platform.h>
 
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
+#include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -59,9 +63,106 @@ static bool read_cpu_max_speed(uint32_t &speed_mhz)
 	return true;
 }
 
+static bool query_vulkan_gpu_ids(uint32_t &vendor_id, uint32_t &device_id)
+{
+	void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+	if (!lib)
+		return false;
+
+	auto pfnGetInstanceProcAddr =
+		reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+	if (!pfnGetInstanceProcAddr) {
+		dlclose(lib);
+		return false;
+	}
+
+	auto pfnCreateInstance =
+		reinterpret_cast<PFN_vkCreateInstance>(pfnGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+	if (!pfnCreateInstance) {
+		dlclose(lib);
+		return false;
+	}
+
+	VkApplicationInfo app_info{};
+	app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	app_info.pApplicationName = "obs-studio";
+	app_info.apiVersion = VK_API_VERSION_1_0;
+
+	VkInstanceCreateInfo create_info{};
+	create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	create_info.pApplicationInfo = &app_info;
+
+	VkInstance instance = VK_NULL_HANDLE;
+	if (pfnCreateInstance(&create_info, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+		dlclose(lib);
+		return false;
+	}
+
+	auto pfnDestroyInstance =
+		reinterpret_cast<PFN_vkDestroyInstance>(pfnGetInstanceProcAddr(instance, "vkDestroyInstance"));
+	auto pfnEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+		pfnGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices"));
+	auto pfnGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+		pfnGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties"));
+
+	bool found = false;
+	if (pfnEnumeratePhysicalDevices && pfnGetPhysicalDeviceProperties) {
+		uint32_t count = 0;
+		if (pfnEnumeratePhysicalDevices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
+			VkPhysicalDevice dev = VK_NULL_HANDLE;
+			uint32_t one = 1;
+			const VkResult res = pfnEnumeratePhysicalDevices(instance, &one, &dev);
+			if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && dev != VK_NULL_HANDLE) {
+				VkPhysicalDeviceProperties props{};
+				pfnGetPhysicalDeviceProperties(dev, &props);
+				if (props.vendorID != 0) {
+					vendor_id = props.vendorID;
+					device_id = props.deviceID;
+					found = true;
+				}
+			}
+		}
+	}
+
+	if (pfnDestroyInstance)
+		pfnDestroyInstance(instance, nullptr);
+	dlclose(lib);
+	return found;
+}
+
+static uint32_t infer_vendor_id_from_renderer(const string &renderer)
+{
+	string lower = renderer;
+	std::transform(lower.begin(), lower.end(), lower.begin(),
+		       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+	if (lower.find("adreno") != string::npos || lower.find("qualcomm") != string::npos)
+		return 0x5143; /* Qualcomm */
+	if (lower.find("mali") != string::npos || lower.find("immortalis") != string::npos ||
+	    lower.find("arm") != string::npos)
+		return 0x13B5; /* ARM */
+	if (lower.find("powervr") != string::npos || lower.find("imagination") != string::npos)
+		return 0x1010; /* Imagination Technologies */
+	if (lower.find("xclipse") != string::npos || lower.find("amd") != string::npos ||
+	    lower.find("radeon") != string::npos)
+		return 0x1002; /* AMD / Samsung Xclipse */
+	if (lower.find("nvidia") != string::npos || lower.find("tegra") != string::npos)
+		return 0x10DE; /* NVIDIA */
+	if (lower.find("intel") != string::npos)
+		return 0x8086; /* Intel */
+	if (lower.find("maleoon") != string::npos || lower.find("huawei") != string::npos)
+		return 0x19E5; /* Huawei */
+	if (lower.find("videocore") != string::npos || lower.find("broadcom") != string::npos)
+		return 0x14E4; /* Broadcom */
+	if (lower.find("swiftshader") != string::npos || lower.find("google") != string::npos)
+		return 0x1AE0; /* Google */
+	return 0;
+}
+
 void system_info(GoLiveApi::Capabilities &capabilities)
 {
-	/* Populate real GLES GPU renderer and driver version from the active libobs graphics context.
+	/* Populate real GLES GPU renderer and driver version from the active libobs graphics context,
+	 * and query authoritative PCI/Khronos vendor_id & device_id via libvulkan (with renderer fallback).
 	 * Memory fields remain 0 ("unknown") because GLES has no portable VRAM/shared-memory query. */
 	obs_enter_graphics();
 	const char *renderer = gs_get_renderer();
@@ -71,10 +172,15 @@ void system_info(GoLiveApi::Capabilities &capabilities)
 	obs_leave_graphics();
 
 	if (!gpu_model.empty()) {
+		uint32_t vendor_id = 0;
+		uint32_t device_id = 0;
+		if (!query_vulkan_gpu_ids(vendor_id, device_id))
+			vendor_id = infer_vendor_id_from_renderer(gpu_model);
+
 		GoLiveApi::Gpu gpu{};
 		gpu.model = std::move(gpu_model);
-		gpu.vendor_id = 0;
-		gpu.device_id = 0;
+		gpu.vendor_id = vendor_id;
+		gpu.device_id = device_id;
 		gpu.dedicated_video_memory = 0;
 		gpu.shared_system_memory = 0;
 		if (!driver_ver.empty())
