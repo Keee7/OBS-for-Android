@@ -30,7 +30,7 @@
     <a href="README.md"><b>English</b></a> &nbsp;•&nbsp;
     <a href="README_CN.md"><b>简体中文</b></a> &nbsp;•&nbsp;
     <a href="https://github.com/Keee7/OBS-for-Android/releases"><b>Download APK</b></a> &nbsp;•&nbsp;
-    <a href="docs/tutorial/en/README.md"><b>User Guide</b></a>
+    <a href="https://keee7.github.io/OBS-for-Android/en/"><b>User Guide</b></a>
   </p>
 
 </div>
