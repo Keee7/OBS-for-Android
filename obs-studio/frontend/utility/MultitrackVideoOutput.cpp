@@ -3,6 +3,9 @@
 #include "models/multitrack-video.hpp"
 #include "GoLiveAPI_Network.hpp"
 #include "GoLiveAPI_PostData.hpp"
+#ifdef __ANDROID__
+#include "OBSAndroidMultitrack.hpp"
+#endif
 
 #include <OBSApp.hpp>
 
@@ -227,10 +230,29 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 						  const GoLiveApi::VideoEncoderConfiguration &encoder_config,
 						  const OBSCanvasAutoRelease &canvas)
 {
+#ifdef __ANDROID__
+	const auto android_plan = ResolveAndroidMultitrackVideoEncoder(encoder_config);
+	if (android_plan.unsupportedCodec) {
+		blog(LOG_ERROR, "Android MultitrackVideo: %s", android_plan.reason.c_str());
+		throw MultitrackVideoError::warning(
+			QTStr("FailedToStartStream.AndroidHardwareEncoderNotAvailable")
+				.arg(QString::fromStdString(android_plan.encoderId)));
+	}
+	if (android_plan.remapped && !android_plan.reason.empty()) {
+		blog(LOG_INFO, "Android MultitrackVideo: encoder %zu: %s", encoder_index, android_plan.reason.c_str());
+	}
+	const char *encoder_type = android_plan.encoderId.c_str();
+#else
 	auto encoder_type = encoder_config.type.c_str();
+#endif
 	if (!encoder_available(encoder_type)) {
 		blog(LOG_ERROR, "Encoder type '%s' not available", encoder_type);
+#ifdef __ANDROID__
+		throw MultitrackVideoError::warning(
+			QTStr("FailedToStartStream.AndroidEncoderNotAvailable").arg(QString::fromUtf8(encoder_type)));
+#else
 		throw MultitrackVideoError::warning(QTStr("FailedToStartStream.EncoderNotAvailable").arg(encoder_type));
+#endif
 	}
 
 	dstr_printf(name_buffer, "multitrack video video encoder %zu", encoder_index);
@@ -243,6 +265,9 @@ static OBSEncoderAutoRelease create_video_encoder(DStr &name_buffer, size_t enco
 	if (!encoder_config.settings.is_object()) {
 		blog(LOG_INFO, "Encoder %zu has no settings, using defaults", encoder_index);
 	}
+#ifdef __ANDROID__
+	TranslateAndroidMultitrackEncoderSettings(android_plan.encoderId, encoder_config, encoder_settings);
+#endif
 
 	/* VAAPI-based encoders unfortunately use an integer for "profile". Until a string-based "profile" can be used with
 	 * VAAPI, find the corresponding integer value and update the settings with an integer-based "profile".
@@ -592,6 +617,16 @@ void MultitrackVideoOutput::StopStreaming()
 		obs_output_stop(dump_output);
 	}
 }
+
+#ifdef __ANDROID__
+void MultitrackVideoOutput::ResetFailedStart()
+{
+	restart_on_error = false;
+	reconnect_attempts = 0;
+	ReleaseOnMainThread(take_current());
+	ReleaseOnMainThread(take_current_stream_dump());
+}
+#endif
 
 static bool create_video_encoders(const GoLiveApi::Config &go_live_config,
 				  std::shared_ptr<obs_encoder_group_t> &video_encoder_group, obs_output_t *output,

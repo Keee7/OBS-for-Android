@@ -495,4 +495,67 @@ public final class ObsCodecCapabilities {
         }
     }
 
+    /** Returns the conservative (minimum) advertised concurrent instance limit among hardware encoders for mime. */
+    public static int maxSupportedInstances(String mime, boolean p010) {
+        if (mime == null || mime.isEmpty() || (p010 && Build.VERSION.SDK_INT < 33))
+            return 0;
+        int profile = encoderProfile(mime);
+        if (profile < 0)
+            return 0;
+        int minInst = 0;
+        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (!info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
+                continue;
+            try {
+                for (String t : info.getSupportedTypes()) {
+                    if (!t.equalsIgnoreCase(mime))
+                        continue;
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
+                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, !p010))
+                        continue;
+                    int maxInst = caps.getMaxSupportedInstances();
+                    if (maxInst > 0 && (minInst == 0 || maxInst < minInst))
+                        minInst = maxInst;
+                }
+            } catch (IllegalArgumentException | SecurityException e) {
+                Log.w(TAG, "Cannot query maxSupportedInstances for " + info.getName(), e);
+            }
+        }
+        return minInst;
+    }
+
+    /** Returns [minKbps, maxKbps] for the first matching hardware encoder for mime, or empty if unavailable. */
+    public static int[] bitrateRangeKbps(String mime, boolean p010) {
+        if (mime == null || mime.isEmpty() || (p010 && Build.VERSION.SDK_INT < 33))
+            return new int[0];
+        int profile = encoderProfile(mime);
+        if (profile < 0)
+            return new int[0];
+        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (!info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
+                continue;
+            try {
+                for (String t : info.getSupportedTypes()) {
+                    if (!t.equalsIgnoreCase(mime))
+                        continue;
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
+                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, !p010))
+                        continue;
+                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                    if (video == null)
+                        continue;
+                    android.util.Range<Integer> br = video.getBitrateRange();
+                    if (br == null)
+                        continue;
+                    int lowerKbps = Math.max(1, (br.getLower() + 999) / 1000);
+                    int upperKbps = Math.max(lowerKbps, br.getUpper() / 1000);
+                    return new int[] { lowerKbps, upperKbps };
+                }
+            } catch (IllegalArgumentException | SecurityException e) {
+                Log.w(TAG, "Cannot query bitrateRangeKbps for " + info.getName(), e);
+            }
+        }
+        return new int[0];
+    }
+
 }

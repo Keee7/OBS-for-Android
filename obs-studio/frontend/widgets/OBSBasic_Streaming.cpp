@@ -42,6 +42,12 @@ void OBSBasic::DisplayStreamStartError()
 		sysTrayStream->setEnabled(true);
 	}
 
+#ifdef __ANDROID__
+	if (outputHandler->multitrackErrorDialogShown) {
+		outputHandler->multitrackErrorDialogShown = false;
+		return;
+	}
+#endif
 	OBSMessageBox::critical(this, QTStr("Output.StartStreamFailed"), message);
 }
 

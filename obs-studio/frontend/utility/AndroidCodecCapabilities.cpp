@@ -673,6 +673,61 @@ static void queryControls(void *, calldata_t *cd)
 	calldata_set_int(cd, "quality_max", qMax);
 }
 
+int OBSAndroidMaxEncoderInstances(const char *mime, bool p010)
+{
+	if (!mime || !*mime)
+		return 0;
+	QJniEnvironment env;
+	if (!env.isValid())
+		return 0;
+	auto type = QJniObject::fromString(QString::fromUtf8(mime));
+	const jint maxInst = QJniObject::callStaticMethod<jint>(
+		"com/obsproject/studio/ObsCodecCapabilities", "maxSupportedInstances",
+		"(Ljava/lang/String;Z)I", type.object<jstring>(), jboolean(p010));
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		return 0;
+	}
+	return maxInst > 0 ? int(maxInst) : 0;
+}
+
+bool OBSAndroidEncoderBitrateRange(const char *mime, bool p010, int &minKbps, int &maxKbps)
+{
+	minKbps = 0;
+	maxKbps = 0;
+	if (!mime || !*mime)
+		return false;
+	QJniEnvironment env;
+	if (!env.isValid())
+		return false;
+	auto type = QJniObject::fromString(QString::fromUtf8(mime));
+	const QJniObject arrObj = QJniObject::callStaticObjectMethod(
+		"com/obsproject/studio/ObsCodecCapabilities", "bitrateRangeKbps",
+		"(Ljava/lang/String;Z)[I", type.object<jstring>(), jboolean(p010));
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		return false;
+	}
+	if (!arrObj.isValid())
+		return false;
+	auto arr = arrObj.object<jintArray>();
+	if (env->GetArrayLength(arr) < 2)
+		return false;
+	jint vals[2] = {0, 0};
+	env->GetIntArrayRegion(arr, 0, 2, vals);
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return false;
+	}
+	if (vals[0] <= 0 || vals[1] < vals[0])
+		return false;
+	minKbps = int(vals[0]);
+	maxKbps = int(vals[1]);
+	return true;
+}
+
 void OBSAndroidRegisterCodecQuery()
 {
 	obsAndroidRegisterLibobsJniContext();

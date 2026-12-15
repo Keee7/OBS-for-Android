@@ -839,6 +839,9 @@ bool AdvancedOutput::StartStreaming(obs_service_t *service)
 
 	if (multitrackVideo && multitrackVideoActive) {
 		multitrackVideoActive = false;
+#ifdef __ANDROID__
+		multitrackVideo->ResetFailedStart();
+#endif
 	}
 
 	const char *error = obs_output_get_last_error(streamOutput);

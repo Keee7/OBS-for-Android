@@ -1551,6 +1551,8 @@ static bool update(void *data, obs_data_t *s)
 		return false;
 	}
 	e->bitrate = rate;
+	mc_log(LOG_INFO, "[android-mediacodec] session=%llu event=bitrate-updated bitrate=%lld",
+	       (unsigned long long)e->session_id, (long long)rate);
 	return true;
 }
 static void video_info(void *data, struct video_scale_info *info)
@@ -1589,7 +1591,8 @@ static struct obs_encoder_info encoder_info = {
 	.encode_raw_flush = flush,
 	.encode_texture2 = encode,
 	.encode_texture_flush = flush,
-	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_DYN_BITRATE,
+	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_DYN_BITRATE |
+		OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE,
 };
 static bool encoder_available(const struct codec_spec *format, int profile)
 {
@@ -1617,7 +1620,7 @@ bool obs_module_load(void)
 		info.codec = format->codec;
 		info.type_data = (void *)format;
 		if (format->p010) {
-			info.caps = OBS_ENCODER_CAP_DYN_BITRATE;
+			info.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE;
 			info.encode_texture2 = NULL;
 			info.encode_texture_flush = NULL;
 			info.get_video_info = p010_video_info;

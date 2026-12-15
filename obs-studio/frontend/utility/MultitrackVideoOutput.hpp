@@ -30,6 +30,9 @@ public:
 	signal_handler_t *StreamingSignalHandler();
 	void StartedStreaming();
 	void StopStreaming();
+#ifdef __ANDROID__
+	void ResetFailedStart();
+#endif
 
 	OBSOutputAutoRelease StreamingOutput()
 	{

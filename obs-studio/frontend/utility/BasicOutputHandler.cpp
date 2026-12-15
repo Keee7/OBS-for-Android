@@ -513,6 +513,9 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 	}
 
 	multitrackVideoActive = false;
+#ifdef __ANDROID__
+	multitrackErrorDialogShown = false;
+#endif
 
 	streamDelayStarting.Disconnect();
 	streamStopping.Disconnect();
@@ -583,6 +586,9 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 
 			multitrackVideoActive = false;
 			if (!error->ShowDialog(main, multitrack_video_name)) {
+#ifdef __ANDROID__
+				multitrackErrorDialogShown = true;
+#endif
 				return continuation(false);
 			}
 			return continuation(std::nullopt);

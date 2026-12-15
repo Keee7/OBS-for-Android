@@ -35,6 +35,9 @@ struct BasicOutputHandler {
 
 	std::unique_ptr<MultitrackVideoOutput> multitrackVideo;
 	bool multitrackVideoActive = false;
+#ifdef __ANDROID__
+	bool multitrackErrorDialogShown = false;
+#endif
 
 	OBSOutputAutoRelease StreamingOutput() const
 	{

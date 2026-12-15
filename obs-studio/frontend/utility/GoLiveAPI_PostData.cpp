@@ -2,6 +2,11 @@
 #include "models/multitrack-video.hpp"
 
 #include <utility/system-info.hpp>
+#ifdef __ANDROID__
+#include <utility/OBSAndroidMultitrack.hpp>
+#include <util/threading.h>
+extern volatile bool recording_active;
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -21,6 +26,9 @@ GoLiveApi::PostData constructGoLivePost(QString streamKey, const std::optional<u
 	client.name = "obs-studio";
 	client.version = obs_get_version_string();
 
+#ifdef __ANDROID__
+	PopulateAndroidMultitrackSupportedCodecs(client.supported_codecs);
+#else
 	const char *encoder_id = nullptr;
 	for (size_t i = 0; obs_enum_encoder_types(i, &encoder_id); i++) {
 		auto codec = obs_get_encoder_codec(encoder_id);
@@ -38,6 +46,7 @@ GoLiveApi::PostData constructGoLivePost(QString streamKey, const std::optional<u
 			client.supported_codecs.emplace("av1");
 		}
 	}
+#endif
 
 	auto &preferences = post_data.preferences;
 	preferences.vod_track_audio = vod_track_enabled;
@@ -69,11 +78,20 @@ GoLiveApi::PostData constructGoLivePost(QString streamKey, const std::optional<u
 		preferences.maximum_aggregate_bitrate = maximum_aggregate_bitrate.value();
 	}
 
+#ifdef __ANDROID__
+	const auto android_max_tracks = ComputeAndroidMultitrackMaxVideoTracks(
+		maximum_video_tracks, canvases, os_atomic_load_bool(&recording_active));
+	if (android_max_tracks.has_value()) {
+		preferences.maximum_video_tracks =
+			std::min(*android_max_tracks, static_cast<uint32_t>(MAX_OUTPUT_VIDEO_ENCODERS));
+	}
+#else
 	if (maximum_video_tracks.has_value()) {
 		/* Cap to maximum supported number of output encoders. */
 		preferences.maximum_video_tracks =
 			std::min(maximum_video_tracks.value(), static_cast<uint32_t>(MAX_OUTPUT_VIDEO_ENCODERS));
 	}
+#endif
 
 	return post_data;
 }

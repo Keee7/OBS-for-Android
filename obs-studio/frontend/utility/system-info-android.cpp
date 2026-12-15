@@ -17,6 +17,8 @@
 
 #include "system-info.hpp"
 
+#include <graphics/graphics.h>
+#include <obs.h>
 #include <util/platform.h>
 
 #include <sys/system_properties.h>
@@ -59,9 +61,26 @@ static bool read_cpu_max_speed(uint32_t &speed_mhz)
 
 void system_info(GoLiveApi::Capabilities &capabilities)
 {
-	/* GPU 能力这里留空：Linux 版靠 libpci 扫 /sys/class/drm 的 card*，Android 上既没有
-	 * libpci 也没有那条 sysfs 路径，NDK 侧也没有稳定的 GPU 型号查询接口。
-	 * 等阶段 3 之后要报 GPU，就从 EGL 侧取（S1 已经证明能拿到 GLES 上下文）。 */
+	/* Populate real GLES GPU renderer and driver version from the active libobs graphics context.
+	 * Memory fields remain 0 ("unknown") because GLES has no portable VRAM/shared-memory query. */
+	obs_enter_graphics();
+	const char *renderer = gs_get_renderer();
+	const char *driver = gs_get_driver_version();
+	string gpu_model = (renderer && *renderer) ? string(renderer) : string();
+	string driver_ver = (driver && *driver) ? string(driver) : string();
+	obs_leave_graphics();
+
+	if (!gpu_model.empty()) {
+		GoLiveApi::Gpu gpu{};
+		gpu.model = std::move(gpu_model);
+		gpu.vendor_id = 0;
+		gpu.device_id = 0;
+		gpu.dedicated_video_memory = 0;
+		gpu.shared_system_memory = 0;
+		if (!driver_ver.empty())
+			gpu.driver_version = std::move(driver_ver);
+		capabilities.gpu = std::vector<GoLiveApi::Gpu>{std::move(gpu)};
+	}
 
 	auto &cpu_data = capabilities.cpu;
 	cpu_data.physical_cores = os_get_physical_cores();
