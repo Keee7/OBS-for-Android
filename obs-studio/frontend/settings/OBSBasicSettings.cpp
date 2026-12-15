@@ -1769,6 +1769,7 @@ void OBSBasicSettings::LoadGeneralSettings()
 	bool multiviewDrawAreas = config_get_bool(App()->GetUserConfig(), "BasicWindow", "MultiviewDrawAreas");
 	ui->multiviewDrawAreas->setChecked(multiviewDrawAreas);
 
+	ui->multiviewLayout->clear();
 	ui->multiviewLayout->addItem(QTStr("Basic.Settings.General.MultiviewLayout.Horizontal.Top"),
 				     static_cast<int>(MultiviewLayout::HORIZONTAL_TOP_8_SCENES));
 	ui->multiviewLayout->addItem(QTStr("Basic.Settings.General.MultiviewLayout.Horizontal.Bottom"),
@@ -1795,9 +1796,7 @@ void OBSBasicSettings::LoadGeneralSettings()
 
 	prevLangIndex = ui->language->currentIndex();
 
-	if (obs_video_active()) {
-		ui->language->setEnabled(false);
-	}
+	ui->language->setEnabled(!obs_video_active());
 
 	loading = false;
 }
@@ -2085,10 +2084,9 @@ void OBSBasicSettings::LoadVideoSettings()
 {
 	loading = true;
 
-	if (obs_video_active()) {
-		ui->videoPage->setEnabled(false);
-		ui->videoMsg->setText(QTStr("Basic.Settings.Video.CurrentlyActive"));
-	}
+	const bool videoActive = obs_video_active();
+	ui->videoPage->setEnabled(!videoActive);
+	ui->videoMsg->setText(videoActive ? QTStr("Basic.Settings.Video.CurrentlyActive") : QString());
 
 	LoadResolutionLists();
 	LoadFPSData();
@@ -2773,6 +2771,7 @@ void OBSBasicSettings::LoadListValues(QComboBox *widget, obs_property_t *prop, i
 		}
 	}
 
+	widget->clear();
 	widget->addItem(QTStr("Basic.Settings.Audio.Disabled"), "disabled");
 
 	for (size_t i = 0; i < count; i++) {
