@@ -311,6 +311,10 @@ EXPORT gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *nat
 EXPORT bool gs_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,
 					      int64_t timestamp_ns);
 EXPORT void gs_android_encoder_surface_destroy(gs_android_encoder_surface_t *surface);
+EXPORT void *gs_android_fence_create(void);
+EXPORT void gs_android_fence_wait_and_destroy(void *fence);
+EXPORT void gs_android_fence_destroy(void *fence);
+EXPORT void gs_android_encoder_surface_set_submit_fences(void **produced_fence, void **consumed_fence);
 EXPORT gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width, uint32_t height);
 EXPORT uint32_t gs_android_external_texture_get_id(gs_android_external_texture_t *texture);
 /* The returned texture belongs to the external-texture handle. */
@@ -324,6 +328,10 @@ EXPORT gs_texture_t *gs_android_external_texture_render(gs_android_external_text
 EXPORT gs_texture_t *gs_android_external_texture_render_fenced(gs_android_external_texture_t *texture,
 							       const float transform[16], int acquire_fence_fd,
 							       int *release_fence_fd);
+EXPORT gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android_external_texture_t *texture,
+								      void *ahardware_buffer,
+								      const float transform[16], int acquire_fence_fd,
+								      int *release_fence_fd);
 /* Reader mode: bind an AHardwareBuffer (an EGLImage is created and sampled on
  * the GPU, no pixel copy). The buffer must stay valid until the next call; the
  * previous image is released here, one frame after its last use. */

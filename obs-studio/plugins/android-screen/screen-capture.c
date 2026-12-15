@@ -846,8 +846,7 @@ static int update_gpu_frame(struct screen_source *c)
 	    AImage_getHeight(frame, &height) != AMEDIA_OK || width <= 0 || height <= 0 ||
 	    AImage_getCropRect(frame, &crop) != AMEDIA_OK || crop.left < 0 || crop.top < 0 ||
 	    crop.right > width || crop.bottom > height || crop.left >= crop.right || crop.top >= crop.bottom ||
-	    AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK ||
-	    !gs_android_external_texture_set_buffer(c->gpu_external, buffer)) {
+	    AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK) {
 		AImage_deleteAsync(frame, acquire_fence);
 		return -1;
 	}
@@ -860,8 +859,8 @@ static int update_gpu_frame(struct screen_source *c)
 		(float)crop.left / width, (float)crop.bottom / height, 0, 1,
 	};
 	int release_fence = -1;
-	c->gpu_image =
-		gs_android_external_texture_render_fenced(c->gpu_external, transform, acquire_fence, &release_fence);
+	c->gpu_image = gs_android_external_texture_render_buffer_fenced(c->gpu_external, buffer, transform,
+									acquire_fence, &release_fence);
 	AImage_deleteAsync(frame, release_fence);
 	return c->gpu_image ? 1 : -1;
 }

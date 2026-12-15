@@ -8,10 +8,20 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <util/platform.h>
 #include "gl-subsystem.h"
+
+static bool p1a_merged_enabled(void)
+{
+	char val[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.gles.p1a_merged", val) > 0 && val[0] == '0' && val[1] == '\0')
+		return false;
+	return true;
+}
 
 #ifndef GL_TEXTURE_EXTERNAL_OES
 #define GL_TEXTURE_EXTERNAL_OES 0x8D65
@@ -121,6 +131,73 @@ static GLuint create_program(const char *fragment)
 	return program;
 }
 
+#define SUBMIT_STATS_WINDOW 300
+
+struct submit_stats {
+	uint32_t enter1_us[SUBMIT_STATS_WINDOW];
+	uint32_t makecurr_us[SUBMIT_STATS_WINDOW];
+	uint32_t draw_us[SUBMIT_STATS_WINDOW];
+	uint32_t swap_us[SUBMIT_STATS_WINDOW];
+	uint32_t unbind_us[SUBMIT_STATS_WINDOW];
+	uint32_t enter2_us[SUBMIT_STATS_WINDOW];
+	uint32_t total_us[SUBMIT_STATS_WINDOW];
+	size_t count;
+	uint64_t total_frames;
+	uint64_t lockless_hits;
+	uint64_t legacy_hits;
+	uint64_t submit_failures;
+	uint64_t fence_alloc_failures;
+	EGLint last_width;
+	EGLint last_height;
+};
+
+static int cmp_u32(const void *a, const void *b)
+{
+	const uint32_t va = *(const uint32_t *)a;
+	const uint32_t vb = *(const uint32_t *)b;
+	return (va > vb) - (va < vb);
+}
+
+static void submit_stats_percentiles(const uint32_t *src, size_t n, uint32_t *p50, uint32_t *p95, uint32_t *p99)
+{
+	uint32_t tmp[SUBMIT_STATS_WINDOW];
+	if (n == 0) {
+		*p50 = *p95 = *p99 = 0;
+		return;
+	}
+	if (n > SUBMIT_STATS_WINDOW)
+		n = SUBMIT_STATS_WINDOW;
+	memcpy(tmp, src, n * sizeof(uint32_t));
+	qsort(tmp, n, sizeof(uint32_t), cmp_u32);
+	*p50 = tmp[(n * 50) / 100];
+	*p95 = tmp[(n * 95) / 100];
+	*p99 = tmp[(n * 99) / 100];
+}
+
+static void submit_stats_flush(struct submit_stats *st, const char *reason)
+{
+	if (!st->count)
+		return;
+	uint32_t t50, t95, t99, e1_50, e1_95, e1_99, mc50, mc95, mc99;
+	uint32_t d50, d95, d99, sw50, sw95, sw99, ub50, ub95, ub99, e2_50, e2_95, e2_99;
+	submit_stats_percentiles(st->total_us, st->count, &t50, &t95, &t99);
+	submit_stats_percentiles(st->enter1_us, st->count, &e1_50, &e1_95, &e1_99);
+	submit_stats_percentiles(st->makecurr_us, st->count, &mc50, &mc95, &mc99);
+	submit_stats_percentiles(st->draw_us, st->count, &d50, &d95, &d99);
+	submit_stats_percentiles(st->swap_us, st->count, &sw50, &sw95, &sw99);
+	submit_stats_percentiles(st->unbind_us, st->count, &ub50, &ub95, &ub99);
+	submit_stats_percentiles(st->enter2_us, st->count, &e2_50, &e2_95, &e2_99);
+	blog(LOG_INFO,
+	     "Android interop submit stats (%dx%d, %s, n=%zu, frames=%llu, lockless=%llu, legacy=%llu, fail=%llu, fence_fail=%llu): "
+	     "total[p50=%u p95=%u p99=%u] enter1[p50=%u p95=%u] makecurr[p50=%u p95=%u] "
+	     "draw[p50=%u p95=%u] swap[p50=%u p95=%u] unbind[p50=%u p95=%u] enter2[p50=%u p95=%u] (us)",
+	     (int)st->last_width, (int)st->last_height, reason, st->count, (unsigned long long)st->total_frames,
+	     (unsigned long long)st->lockless_hits, (unsigned long long)st->legacy_hits,
+	     (unsigned long long)st->submit_failures, (unsigned long long)st->fence_alloc_failures,
+	     t50, t95, t99, e1_50, e1_95, mc50, mc95, d50, d95, sw50, sw95, ub50, ub95, e2_50, e2_95);
+	st->count = 0;
+}
+
 struct encoder_surface {
 	graphics_t *graphics;
 	gs_device_t *device;
@@ -132,6 +209,7 @@ struct encoder_surface {
 	GLuint program, vao;
 	GLint transform, image;
 	bool srgb_write_control;
+	struct submit_stats stats;
 };
 
 static bool restore_egl(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
@@ -212,23 +290,70 @@ fail:
 	return NULL;
 }
 
+static _Thread_local void **tls_produced_fence = NULL;
+static _Thread_local void **tls_consumed_fence = NULL;
+
+void *device_android_fence_create(gs_device_t *device)
+{
+	UNUSED_PARAMETER(device);
+	GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (sync)
+		glFlush();
+	return (void *)sync;
+}
+
+void device_android_fence_wait_and_destroy(gs_device_t *device, void *fence)
+{
+	UNUSED_PARAMETER(device);
+	if (!fence)
+		return;
+	GLsync sync = (GLsync)fence;
+	glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+	glDeleteSync(sync);
+}
+
+void device_android_fence_destroy(gs_device_t *device, void *fence)
+{
+	UNUSED_PARAMETER(device);
+	if (!fence)
+		return;
+	glDeleteSync((GLsync)fence);
+}
+
+void device_android_encoder_surface_set_submit_fences(void **produced_fence, void **consumed_fence)
+{
+	tls_produced_fence = produced_fence;
+	tls_consumed_fence = consumed_fence;
+}
+
 bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,
 					   int64_t timestamp_ns)
 {
 	struct encoder_surface *s = surface;
 	GLuint source;
-	/* The ring slot remains owned by the GPU encoder until this returns.
-	 * Publish producer commands while holding the graphics lock, then release
-	 * it before the potentially blocking codec swap. */
-	gs_enter_context(s->graphics);
-	if (texture->device != s->device || texture->type != GS_TEXTURE_2D) {
+	GLsync produced = NULL;
+	const bool lockless_fenced = (tls_produced_fence && *tls_produced_fence && tls_consumed_fence);
+	const uint64_t t0 = os_gettime_ns();
+	if (lockless_fenced) {
+		if (texture->device != s->device || texture->type != GS_TEXTURE_2D)
+			return false;
+		source = texture->texture;
+		produced = (GLsync)(*tls_produced_fence);
+		*tls_produced_fence = NULL;
+	} else {
+		/* Legacy fallback path: publish producer commands while holding the
+		 * graphics lock, then release it before the potentially blocking codec swap. */
+		gs_enter_context(s->graphics);
+		if (texture->device != s->device || texture->type != GS_TEXTURE_2D) {
+			gs_leave_context();
+			return false;
+		}
+		source = texture->texture;
+		produced = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		glFlush();
 		gs_leave_context();
-		return false;
 	}
-	source = texture->texture;
-	GLsync produced = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-	glFlush();
-	gs_leave_context();
+	const uint64_t t1 = os_gettime_ns();
 	if (!produced)
 		return false;
 	if (!eglMakeCurrent(s->display, s->surface, s->surface, s->context)) {
@@ -237,6 +362,7 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 		gs_leave_context();
 		return false;
 	}
+	const uint64_t t2 = os_gettime_ns();
 	glWaitSync(produced, 0, GL_TIMEOUT_IGNORED);
 	glDeleteSync(produced);
 	EGLint width = 0, height = 0;
@@ -266,21 +392,58 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 	if (!consumed)
 		glFinish();
 	glFlush();
+	const uint64_t t3 = os_gettime_ns();
 	if (ok)
 		ok = s->presentation_time(s->display, s->surface, timestamp_ns) &&
 		     eglSwapBuffers(s->display, s->surface);
-	/* A server-side fence in the producer context protects the ring slot from
-	 * reuse without a CPU wait or glFinish. Never enter OBS with our private
-	 * context still current. */
-	eglMakeCurrent(s->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-	gs_enter_context(s->graphics);
-	if (consumed) {
-		glWaitSync(consumed, 0, GL_TIMEOUT_IGNORED);
-		glDeleteSync(consumed);
-	} else {
-		ok = false;
+	const uint64_t t4 = os_gettime_ns();
+	if (lockless_fenced && *tls_consumed_fence) {
+		glDeleteSync((GLsync)(*tls_consumed_fence));
+		*tls_consumed_fence = NULL;
 	}
-	gs_leave_context();
+	/* Never enter OBS with our private context still current. */
+	eglMakeCurrent(s->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	const uint64_t t5 = os_gettime_ns();
+	if (lockless_fenced) {
+		if (consumed) {
+			*tls_consumed_fence = (void *)consumed;
+		} else {
+			ok = false;
+		}
+	} else {
+		gs_enter_context(s->graphics);
+		if (consumed) {
+			glWaitSync(consumed, 0, GL_TIMEOUT_IGNORED);
+			glDeleteSync(consumed);
+		} else {
+			ok = false;
+		}
+		gs_leave_context();
+	}
+	const uint64_t t6 = os_gettime_ns();
+
+	struct submit_stats *st = &s->stats;
+	st->last_width = width;
+	st->last_height = height;
+	st->total_frames++;
+	if (lockless_fenced)
+		st->lockless_hits++;
+	else
+		st->legacy_hits++;
+	if (!ok)
+		st->submit_failures++;
+	if (!consumed)
+		st->fence_alloc_failures++;
+	const size_t idx = st->count++;
+	st->enter1_us[idx] = (uint32_t)((t1 - t0) / 1000ULL);
+	st->makecurr_us[idx] = (uint32_t)((t2 - t1) / 1000ULL);
+	st->draw_us[idx] = (uint32_t)((t3 - t2) / 1000ULL);
+	st->swap_us[idx] = (uint32_t)((t4 - t3) / 1000ULL);
+	st->unbind_us[idx] = (uint32_t)((t5 - t4) / 1000ULL);
+	st->enter2_us[idx] = (uint32_t)((t6 - t5) / 1000ULL);
+	st->total_us[idx] = (uint32_t)((t6 - t0) / 1000ULL);
+	if (st->count >= SUBMIT_STATS_WINDOW)
+		submit_stats_flush(st, "periodic");
 	return ok;
 }
 
@@ -289,6 +452,7 @@ void device_android_encoder_surface_destroy(gs_android_encoder_surface_t *surfac
 	struct encoder_surface *s = surface;
 	if (!s)
 		return;
+	submit_stats_flush(&s->stats, "final");
 	EGLContext original = eglGetCurrentContext();
 	EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
 	if (s->context != EGL_NO_CONTEXT && s->surface != EGL_NO_SURFACE &&
@@ -427,7 +591,79 @@ struct external_texture {
 	struct interop_log_throttle image_probe_log;
 	struct interop_log_throttle image_import_log;
 	struct interop_log_throttle image_bind_log;
+	struct {
+		uint64_t win_start_ns;
+		uint64_t buffers_bound;
+		uint64_t cache_hits;
+		uint64_t cache_misses;
+		uint64_t renders_ok;
+		uint64_t renders_fail;
+		uint64_t state_saves;
+		uint64_t bind_us_sum;
+		uint64_t render_us_sum;
+		uint32_t render_us_max;
+		uint64_t combined_ops;
+		uint64_t combined_us_sum;
+		uint32_t combined_us_max;
+	} ext_stats;
 };
+
+#define EXT_STATS_WINDOW_NS UINT64_C(5000000000)
+
+static void ext_stats_flush(struct external_texture *t, uint64_t now_ns, const char *reason)
+{
+	if (!t->ext_stats.win_start_ns)
+		return;
+	if (!t->ext_stats.buffers_bound && !t->ext_stats.renders_ok && !t->ext_stats.renders_fail)
+		return;
+	const uint64_t elapsed_ms =
+		(now_ns > t->ext_stats.win_start_ns)
+			? (now_ns - t->ext_stats.win_start_ns) / UINT64_C(1000000)
+			: 0;
+	const uint32_t bind_avg_us =
+		t->ext_stats.buffers_bound ? (uint32_t)(t->ext_stats.bind_us_sum / t->ext_stats.buffers_bound) : 0;
+	const uint64_t total_renders = t->ext_stats.renders_ok + t->ext_stats.renders_fail;
+	const uint32_t render_avg_us = total_renders ? (uint32_t)(t->ext_stats.render_us_sum / total_renders) : 0;
+	const uint32_t combined_avg_us =
+		t->ext_stats.combined_ops
+			? (uint32_t)(t->ext_stats.combined_us_sum / t->ext_stats.combined_ops)
+			: (total_renders ? (uint32_t)((t->ext_stats.bind_us_sum + t->ext_stats.render_us_sum) /
+						      total_renders)
+					 : 0);
+	blog(LOG_INFO,
+	     "Android ext_tex stats (%p, %ux%u, %s, win=%llums): "
+	     "binds=%llu(hit=%llu miss=%llu avg=%uus) renders=%llu(fail=%llu avg=%uus max=%uus) "
+	     "ops=%llu(combined_avg=%uus combined_max=%uus) state_saves=%llu",
+	     (void *)t, t->width, t->height, reason, (unsigned long long)elapsed_ms,
+	     (unsigned long long)t->ext_stats.buffers_bound, (unsigned long long)t->ext_stats.cache_hits,
+	     (unsigned long long)t->ext_stats.cache_misses, bind_avg_us,
+	     (unsigned long long)t->ext_stats.renders_ok, (unsigned long long)t->ext_stats.renders_fail,
+	     render_avg_us, t->ext_stats.render_us_max, (unsigned long long)t->ext_stats.combined_ops,
+	     combined_avg_us, t->ext_stats.combined_us_max, (unsigned long long)t->ext_stats.state_saves);
+	t->ext_stats.win_start_ns = now_ns;
+	t->ext_stats.buffers_bound = 0;
+	t->ext_stats.cache_hits = 0;
+	t->ext_stats.cache_misses = 0;
+	t->ext_stats.renders_ok = 0;
+	t->ext_stats.renders_fail = 0;
+	t->ext_stats.state_saves = 0;
+	t->ext_stats.bind_us_sum = 0;
+	t->ext_stats.render_us_sum = 0;
+	t->ext_stats.render_us_max = 0;
+	t->ext_stats.combined_ops = 0;
+	t->ext_stats.combined_us_sum = 0;
+	t->ext_stats.combined_us_max = 0;
+}
+
+static inline void ext_stats_maybe_flush(struct external_texture *t, uint64_t now_ns)
+{
+	if (!t->ext_stats.win_start_ns) {
+		t->ext_stats.win_start_ns = now_ns;
+		return;
+	}
+	if (now_ns > t->ext_stats.win_start_ns && (now_ns - t->ext_stats.win_start_ns) >= EXT_STATS_WINDOW_NS)
+		ext_stats_flush(t, now_ns, "window");
+}
 
 static void drain_gl_errors(void)
 {
@@ -660,8 +896,9 @@ uint32_t device_android_external_texture_get_id(gs_android_external_texture_t *t
 }
 
 static gs_texture_t *render_external_texture(struct external_texture *t, const float *transform, int acquire_fence_fd,
-					     int *release_fence_fd)
+					     int *release_fence_fd, EGLImageKHR bind_image, bool allow_flush)
 {
+	const uint64_t t0 = os_gettime_ns();
 	if (release_fence_fd)
 		*release_fence_fd = -1;
 	if (!wait_acquire_fence(t, acquire_fence_fd)) {
@@ -670,11 +907,15 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 			     "Android interop: skipping OES->2D render (%ux%u) because acquire fence wait failed (count=%u)",
 			     t->width, t->height, t->render_skip_log.count);
 		}
+		t->ext_stats.renders_fail++;
+		if (allow_flush)
+			ext_stats_maybe_flush(t, os_gettime_ns());
 		return NULL;
 	}
 
 	struct gl_state state;
 	save_state(&state);
+	t->ext_stats.state_saves++;
 	drain_gl_errors();
 	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
 	glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
@@ -692,15 +933,29 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	glActiveTexture(GL_TEXTURE0);
 	glBindSampler(0, 0);
 	glBindTexture(GL_TEXTURE_EXTERNAL_OES, t->external);
-	glUniform1i(t->image, 0);
-	glUniformMatrix4fv(t->transform, 1, GL_FALSE, transform);
-	glDrawArrays(GL_TRIANGLES, 0, 3);
-	const GLenum gl_err = glGetError();
-	const bool ok = gl_err == GL_NO_ERROR;
-	if (!ok) {
-		if (should_log_throttled(&t->render_gl_log)) {
-			blog(LOG_WARNING, "Android interop: OES->2D render GL error 0x%x (size=%ux%u count=%u)",
-			     (unsigned int)gl_err, t->width, t->height, t->render_gl_log.count);
+	bool ok = true;
+	if (bind_image != EGL_NO_IMAGE_KHR) {
+		glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)bind_image);
+		const GLenum bind_err = glGetError();
+		if (bind_err != GL_NO_ERROR) {
+			ok = false;
+			if (should_log_throttled(&t->image_bind_log)) {
+				blog(LOG_ERROR, "Android interop: glEGLImageTargetTexture2DOES failed (0x%x count=%u)",
+				     (unsigned int)bind_err, t->image_bind_log.count);
+			}
+		}
+	}
+	if (ok) {
+		glUniform1i(t->image, 0);
+		glUniformMatrix4fv(t->transform, 1, GL_FALSE, transform);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		const GLenum gl_err = glGetError();
+		ok = gl_err == GL_NO_ERROR;
+		if (!ok) {
+			if (should_log_throttled(&t->render_gl_log)) {
+				blog(LOG_WARNING, "Android interop: OES->2D render GL error 0x%x (size=%ux%u count=%u)",
+				     (unsigned int)gl_err, t->width, t->height, t->render_gl_log.count);
+			}
 		}
 	}
 	if (release_fence_fd) {
@@ -712,12 +967,23 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 		}
 	}
 	restore_state(&state);
+	const uint64_t t1 = os_gettime_ns();
+	const uint32_t elapsed_us = (uint32_t)((t1 > t0 ? (t1 - t0) : 0) / 1000ULL);
+	t->ext_stats.render_us_sum += elapsed_us;
+	if (elapsed_us > t->ext_stats.render_us_max)
+		t->ext_stats.render_us_max = elapsed_us;
+	if (ok)
+		t->ext_stats.renders_ok++;
+	else
+		t->ext_stats.renders_fail++;
+	if (allow_flush)
+		ext_stats_maybe_flush(t, t1);
 	return ok ? t->output : NULL;
 }
 
 gs_texture_t *device_android_external_texture_render(gs_android_external_texture_t *texture, const float *transform)
 {
-	return render_external_texture((struct external_texture *)texture, transform, -1, NULL);
+	return render_external_texture((struct external_texture *)texture, transform, -1, NULL, EGL_NO_IMAGE_KHR, true);
 }
 
 gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_texture_t *texture,
@@ -732,14 +998,13 @@ gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_
 		return NULL;
 	}
 	return render_external_texture((struct external_texture *)texture, transform, acquire_fence_fd,
-				       release_fence_fd);
+				       release_fence_fd, EGL_NO_IMAGE_KHR, true);
 }
 
-bool device_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *hardware_buffer)
+static EGLImageKHR resolve_external_egl_image(struct external_texture *t, void *hardware_buffer)
 {
-	struct external_texture *t = texture;
 	if (!t || !t->external || !hardware_buffer)
-		return false;
+		return EGL_NO_IMAGE_KHR;
 
 	if (!t->buffer_entry_points_resolved) {
 		t->buffer_entry_points_resolved = true;
@@ -760,11 +1025,13 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 		if (match) {
 			image = t->image_cache[i].image;
 			t->image_cache[i].last_use = ++t->cache_tick;
+			t->ext_stats.cache_hits++;
 			break;
 		}
 	}
 
 	if (image == EGL_NO_IMAGE_KHR) {
+		t->ext_stats.cache_misses++;
 		/* EGL_IMAGE_PRESERVED_KHR is not part of EGL_ANDROID_image_native_buffer
 		 * and the driver rejects it for AHardwareBuffers (EGL_BAD_PARAMETER), so
 		 * no attributes are passed.
@@ -818,7 +1085,7 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 					     (unsigned long long)desc.usage, errors[0], errors[1], errors[2],
 					     errors[3], t->image_probe_log.count);
 				}
-				return false;
+				return EGL_NO_IMAGE_KHR;
 			}
 		} else {
 			const bool use_wrapped = (t->import_path == IMPORT_WRAPPED_NO_CTX || t->import_path == IMPORT_WRAPPED_CTX);
@@ -841,7 +1108,7 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 					     desc.stride, desc.format, (unsigned long long)desc.usage,
 					     t->image_import_log.count);
 				}
-				return false;
+				return EGL_NO_IMAGE_KHR;
 			}
 		}
 
@@ -866,14 +1133,43 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 		t->image_cache[slot].last_use = ++t->cache_tick;
 	}
 
-	struct gl_state state;
-	save_state(&state);
-	drain_gl_errors();
-	glBindTexture(GL_TEXTURE_EXTERNAL_OES, t->external);
-	glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
-	const GLenum gl_err = glGetError();
+	return image;
+}
+
+static bool set_buffer_internal(struct external_texture *t, void *hardware_buffer, bool allow_flush)
+{
+	if (!t || !t->external || !hardware_buffer)
+		return false;
+	const uint64_t t0 = os_gettime_ns();
+	EGLImageKHR image = resolve_external_egl_image(t, hardware_buffer);
+	if (image == EGL_NO_IMAGE_KHR)
+		return false;
+
+	GLenum gl_err = GL_NO_ERROR;
+	if (p1a_merged_enabled()) {
+		GLint prev_external = 0;
+		glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &prev_external);
+		drain_gl_errors();
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, t->external);
+		glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
+		gl_err = glGetError();
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, (GLuint)prev_external);
+	} else {
+		struct gl_state state;
+		save_state(&state);
+		t->ext_stats.state_saves++;
+		drain_gl_errors();
+		glBindTexture(GL_TEXTURE_EXTERNAL_OES, t->external);
+		glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
+		gl_err = glGetError();
+		restore_state(&state);
+	}
 	const bool ok = gl_err == GL_NO_ERROR;
-	restore_state(&state);
+	const uint64_t t1 = os_gettime_ns();
+	t->ext_stats.buffers_bound++;
+	t->ext_stats.bind_us_sum += (t1 > t0 ? (t1 - t0) : 0) / 1000ULL;
+	if (allow_flush)
+		ext_stats_maybe_flush(t, t1);
 	if (!ok) {
 		if (should_log_throttled(&t->image_bind_log)) {
 			blog(LOG_ERROR, "Android interop: glEGLImageTargetTexture2DOES failed (0x%x count=%u)",
@@ -883,11 +1179,62 @@ bool device_android_external_texture_set_buffer(gs_android_external_texture_t *t
 	return ok;
 }
 
+bool device_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *hardware_buffer)
+{
+	return set_buffer_internal((struct external_texture *)texture, hardware_buffer, true);
+}
+
+gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_android_external_texture_t *texture,
+								   void *hardware_buffer, const float *transform,
+								   int acquire_fence_fd, int *release_fence_fd)
+{
+	if (release_fence_fd)
+		*release_fence_fd = -1;
+	struct external_texture *t = texture;
+	if (!t || !t->external || !hardware_buffer || !transform) {
+		if (acquire_fence_fd >= 0)
+			close(acquire_fence_fd);
+		return NULL;
+	}
+	const uint64_t op_t0 = os_gettime_ns();
+	gs_texture_t *result = NULL;
+	if (!p1a_merged_enabled()) {
+		if (!set_buffer_internal(t, hardware_buffer, false)) {
+			if (acquire_fence_fd >= 0)
+				close(acquire_fence_fd);
+		} else {
+			result = render_external_texture(t, transform, acquire_fence_fd, release_fence_fd,
+							 EGL_NO_IMAGE_KHR, false);
+		}
+	} else {
+		EGLImageKHR image = resolve_external_egl_image(t, hardware_buffer);
+		const uint64_t t_res = os_gettime_ns();
+		t->ext_stats.buffers_bound++;
+		t->ext_stats.bind_us_sum += (t_res > op_t0 ? (t_res - op_t0) : 0) / 1000ULL;
+		if (image == EGL_NO_IMAGE_KHR) {
+			if (acquire_fence_fd >= 0)
+				close(acquire_fence_fd);
+		} else {
+			result = render_external_texture(t, transform, acquire_fence_fd, release_fence_fd, image,
+							 false);
+		}
+	}
+	const uint64_t op_t1 = os_gettime_ns();
+	const uint32_t op_us = (uint32_t)((op_t1 > op_t0 ? (op_t1 - op_t0) : 0) / 1000ULL);
+	t->ext_stats.combined_ops++;
+	t->ext_stats.combined_us_sum += op_us;
+	if (op_us > t->ext_stats.combined_us_max)
+		t->ext_stats.combined_us_max = op_us;
+	ext_stats_maybe_flush(t, op_t1);
+	return result;
+}
+
 void device_android_external_texture_destroy(gs_android_external_texture_t *texture)
 {
 	struct external_texture *t = texture;
 	if (!t)
 		return;
+	ext_stats_flush(t, os_gettime_ns(), "destroy");
 	for (size_t i = 0; i < EGL_IMAGE_CACHE_CAP; i++) {
 		if (t->image_cache[i].buffer) {
 			if (t->image_cache[i].image != EGL_NO_IMAGE_KHR && t->destroy_image &&

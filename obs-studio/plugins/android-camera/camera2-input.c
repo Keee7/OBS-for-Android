@@ -1377,8 +1377,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 				}
 			}
 
-			if (!gpu_failed && c->gpu_external &&
-			    gs_android_external_texture_set_buffer(c->gpu_external, hb)) {
+			if (!gpu_failed && c->gpu_external) {
 				const float u0 = (float)crop.left / (float)iw;
 				const float du = (float)vis_w / (float)iw;
 				const float v0 = (float)crop.top / (float)ih;
@@ -1392,8 +1391,8 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 				const int in_fence = acquire_fence_fd;
 				acquire_fence_fd = -1;
 				int release_fence_fd = -1;
-				gs_texture_t *rendered = gs_android_external_texture_render_fenced(
-					c->gpu_external, matrix, in_fence, &release_fence_fd);
+				gs_texture_t *rendered = gs_android_external_texture_render_buffer_fenced(
+					c->gpu_external, hb, matrix, in_fence, &release_fence_fd);
 				if (rendered) {
 					c->gpu_image = rendered;
 					os_atomic_set_long(&c->gpu_received_frame, 1);

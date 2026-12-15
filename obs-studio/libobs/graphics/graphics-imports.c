@@ -44,10 +44,15 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	GRAPHICS_IMPORT(device_android_encoder_surface_create);
 	GRAPHICS_IMPORT(device_android_encoder_surface_submit);
 	GRAPHICS_IMPORT(device_android_encoder_surface_destroy);
+	GRAPHICS_IMPORT(device_android_fence_create);
+	GRAPHICS_IMPORT(device_android_fence_wait_and_destroy);
+	GRAPHICS_IMPORT(device_android_fence_destroy);
+	GRAPHICS_IMPORT(device_android_encoder_surface_set_submit_fences);
 	GRAPHICS_IMPORT(device_android_external_texture_create);
 	GRAPHICS_IMPORT(device_android_external_texture_get_id);
 	GRAPHICS_IMPORT(device_android_external_texture_render);
 	GRAPHICS_IMPORT(device_android_external_texture_render_fenced);
+	GRAPHICS_IMPORT(device_android_external_texture_render_buffer_fenced);
 	GRAPHICS_IMPORT(device_android_external_texture_set_buffer);
 	GRAPHICS_IMPORT(device_android_external_texture_destroy);
 #endif

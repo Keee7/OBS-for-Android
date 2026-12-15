@@ -1423,11 +1423,14 @@ struct android_surface_wrapper {
 	void (*destroy)(gs_android_encoder_surface_t *);
 };
 
+static void (*android_set_submit_fences_fn)(void **, void **) = NULL;
+
 gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *window)
 {
 	if (!gs_valid("gs_android_encoder_surface_create") || !window)
 		return NULL;
 	struct gs_exports *e = &thread_graphics->exports;
+	android_set_submit_fences_fn = e->device_android_encoder_surface_set_submit_fences;
 	gs_android_encoder_surface_t *backend =
 		e->device_android_encoder_surface_create(thread_graphics->device, window);
 	if (!backend)
@@ -1453,6 +1456,33 @@ void gs_android_encoder_surface_destroy(gs_android_encoder_surface_t *surface)
 		return;
 	s->destroy(s->backend);
 	bfree(s);
+}
+
+void *gs_android_fence_create(void)
+{
+	if (!gs_valid("gs_android_fence_create"))
+		return NULL;
+	return thread_graphics->exports.device_android_fence_create(thread_graphics->device);
+}
+
+void gs_android_fence_wait_and_destroy(void *fence)
+{
+	if (!fence || !gs_valid("gs_android_fence_wait_and_destroy"))
+		return;
+	thread_graphics->exports.device_android_fence_wait_and_destroy(thread_graphics->device, fence);
+}
+
+void gs_android_fence_destroy(void *fence)
+{
+	if (!fence || !gs_valid("gs_android_fence_destroy"))
+		return;
+	thread_graphics->exports.device_android_fence_destroy(thread_graphics->device, fence);
+}
+
+void gs_android_encoder_surface_set_submit_fences(void **produced_fence, void **consumed_fence)
+{
+	if (android_set_submit_fences_fn)
+		android_set_submit_fences_fn(produced_fence, consumed_fence);
 }
 
 gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width, uint32_t height)
@@ -1490,6 +1520,21 @@ gs_texture_t *gs_android_external_texture_render_fenced(gs_android_external_text
 	return thread_graphics->exports.device_android_external_texture_render_fenced(texture, transform,
 										     acquire_fence_fd,
 										     release_fence_fd);
+}
+
+gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android_external_texture_t *texture,
+							       void *ahardware_buffer, const float transform[16],
+							       int acquire_fence_fd, int *release_fence_fd)
+{
+	if (release_fence_fd)
+		*release_fence_fd = -1;
+	if (!texture || !ahardware_buffer || !transform || !gs_valid("gs_android_external_texture_render_buffer_fenced")) {
+		if (acquire_fence_fd >= 0)
+			close(acquire_fence_fd);
+		return NULL;
+	}
+	return thread_graphics->exports.device_android_external_texture_render_buffer_fenced(
+		texture, ahardware_buffer, transform, acquire_fence_fd, release_fence_fd);
 }
 
 bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer)

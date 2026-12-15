@@ -452,15 +452,15 @@ static bool update_frame(struct browser_source *s)
 		return true;
 
 	AHardwareBuffer *buffer = NULL;
-	if (AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK ||
-	    !gs_android_external_texture_set_buffer(s->external, buffer)) {
+	if (AImage_getHardwareBuffer(frame, &buffer) != AMEDIA_OK) {
 		AImage_deleteAsync(frame, acquire_fence);
 		return false;
 	}
 	// Compensate for the interop shader's vertical flip.
 	static const float transform[16] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1};
 	int release_fence = -1;
-	s->image = gs_android_external_texture_render_fenced(s->external, transform, acquire_fence, &release_fence);
+	s->image = gs_android_external_texture_render_buffer_fenced(s->external, buffer, transform, acquire_fence,
+								    &release_fence);
 	AImage_deleteAsync(frame, release_fence);
 	if (!s->image) {
 		return false;

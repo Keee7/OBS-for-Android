@@ -32,17 +32,18 @@ REQUIRED = {
 }
 IMPORTED = {
     'android-capture.so': {'obs_source_output_video', 'obs_source_set_async_unbuffered'},
-    'android-camera.so': {'obs_android_get_java_vm', 'obs_android_get_app_context'},
+    'android-camera.so': {'obs_android_get_java_vm', 'obs_android_get_app_context',
+                          'gs_android_external_texture_render_buffer_fenced'},
     'android-ndi.so': {'obs_android_get_java_vm', 'obs_android_get_app_context'},
     'obs-ffmpeg.so': {'obs_android_get_java_vm', 'obs_android_storage_open'},
     'libobs_arm64-v8a.so': {'obs_android_set_java_vm', 'obs_android_set_app_context',
                            'obs_android_set_storage_open'},
     'android-screen.so': {'obs_android_screen_request_consent', 'obs_android_screen_open_dev_settings',
                           'obs_source_draw_async_frame', 'obs_android_get_java_vm', 'obs_android_get_app_context',
-                          'AImageReader_acquireNextImageAsync', 'gs_android_external_texture_render_fenced'},
+                          'AImageReader_acquireNextImageAsync', 'gs_android_external_texture_render_buffer_fenced'},
     'android-mediacodec.so': {'gs_android_encoder_surface_create', 'gs_android_encoder_surface_submit'},
     'android-browser.so': {'obs_android_get_java_vm', 'obs_android_get_app_context',
-                           'gs_android_external_texture_render_fenced'},
+                           'gs_android_external_texture_render_buffer_fenced'},
 }
 PERMISSIONS = {'android.permission.INTERNET', 'android.permission.RECORD_AUDIO', 'android.permission.CAMERA',
                'android.permission.SYSTEM_ALERT_WINDOW',

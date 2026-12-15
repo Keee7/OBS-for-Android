@@ -41,11 +41,17 @@ EXPORT void *device_get_device_obj(gs_device_t *device);
 EXPORT gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t *, void *);
 EXPORT bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
 EXPORT void device_android_encoder_surface_destroy(gs_android_encoder_surface_t *);
+EXPORT void *device_android_fence_create(gs_device_t *);
+EXPORT void device_android_fence_wait_and_destroy(gs_device_t *, void *);
+EXPORT void device_android_fence_destroy(gs_device_t *, void *);
+EXPORT void device_android_encoder_surface_set_submit_fences(void **, void **);
 EXPORT gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *, uint32_t, uint32_t);
 EXPORT uint32_t device_android_external_texture_get_id(gs_android_external_texture_t *);
 EXPORT gs_texture_t *device_android_external_texture_render(gs_android_external_texture_t *, const float *);
 EXPORT gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_texture_t *, const float *, int,
 								   int *);
+EXPORT gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_android_external_texture_t *, void *,
+									  const float *, int, int *);
 EXPORT bool device_android_external_texture_set_buffer(gs_android_external_texture_t *, void *ahardware_buffer);
 EXPORT void device_android_external_texture_destroy(gs_android_external_texture_t *);
 #endif
