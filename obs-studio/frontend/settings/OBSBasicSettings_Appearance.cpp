@@ -99,7 +99,13 @@ void OBSBasicSettings::LoadAppearanceSettings(bool reload)
 			themeId = ui->themeVariant->currentData().toString();
 		}
 
+#ifdef __ANDROID__
+		if (!App()->GetTheme() || App()->GetTheme()->id != themeId) {
+			App()->SetTheme(themeId);
+		}
+#else
 		App()->SetTheme(themeId);
+#endif
 	}
 
 	int fontScale = config_get_int(App()->GetUserConfig(), "Appearance", "FontScale");
@@ -124,12 +130,26 @@ void OBSBasicSettings::SaveAppearanceSettings()
 		config_set_string(config, "Appearance", "Theme", QT_TO_UTF8(currentTheme->id));
 	}
 
+#ifdef __ANDROID__
+	const int oldFontScale = (int)config_get_int(config, "Appearance", "FontScale");
+	const int newFontScale = ui->appearanceFontScale->value();
+	const int oldDensity = (int)config_get_int(config, "Appearance", "Density");
+	const int newDensity = ui->appearanceDensityButtonGroup->checkedId();
+
+	config_set_int(config, "Appearance", "FontScale", newFontScale);
+	config_set_int(config, "Appearance", "Density", newDensity);
+
+	if (newFontScale != oldFontScale || newDensity != oldDensity) {
+		App()->SetTheme(currentTheme->id);
+	}
+#else
 	config_set_int(config, "Appearance", "FontScale", ui->appearanceFontScale->value());
 
 	int densityId = ui->appearanceDensityButtonGroup->checkedId();
 	config_set_int(config, "Appearance", "Density", densityId);
 
 	App()->SetTheme(currentTheme->id);
+#endif
 }
 
 void OBSBasicSettings::on_theme_activated(int)

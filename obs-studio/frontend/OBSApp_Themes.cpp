@@ -903,7 +903,9 @@ bool OBSApp::SetTheme(const QString &name)
 		themeWatcher->removePaths(themeWatcher->files());
 	}
 
+#ifndef __ANDROID__
 	setStyleSheet("");
+#endif
 	currentTheme = theme;
 
 	QStringList contents;
