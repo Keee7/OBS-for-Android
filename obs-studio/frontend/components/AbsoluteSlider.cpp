@@ -88,6 +88,13 @@ bool AbsoluteSlider::eventFilter(QObject *obj, QEvent *event)
 		if (keyEvent->key() == Qt::Key_Up || keyEvent->key() == Qt::Key_Down) {
 			return true;
 		}
+	} else if (dragging &&
+		   (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
+		    event->type() == QEvent::Hide)) {
+		dragging = false;
+		if (isSliderDown()) {
+			setSliderDown(false);
+		}
 	}
 
 	return QSlider::eventFilter(obj, event);
@@ -157,11 +164,10 @@ void AbsoluteSlider::setLightweightMode(bool enable)
 
 	lightweightMode = enable;
 	colorsReady = false;
+	setAttribute(Qt::WA_OpaquePaintEvent, false);
 	if (enable) {
 		progressValue = value();
-		setAttribute(Qt::WA_OpaquePaintEvent, orientation() == Qt::Horizontal);
 	} else {
-		setAttribute(Qt::WA_OpaquePaintEvent, false);
 		QSlider::setValue(progressValue);
 	}
 	update();
@@ -193,7 +199,6 @@ void AbsoluteSlider::sliderChange(SliderChange change)
 {
 	if (lightweightMode) {
 		if (change == SliderOrientationChange) {
-			setAttribute(Qt::WA_OpaquePaintEvent, orientation() == Qt::Horizontal);
 			colorsReady = false;
 			update();
 			return;
@@ -281,29 +286,7 @@ void AbsoluteSlider::ensureLightweightColors()
 	if (colorsReady)
 		return;
 
-	QColor bg = palette().color(QPalette::Window);
-	for (QWidget *p = parentWidget(); p; p = p->parentWidget()) {
-		if (!p->size().isEmpty()) {
-			const QPoint centerInParent = mapTo(p, rect().center());
-			QImage pImg(16, 16, QImage::Format_RGBA8888_Premultiplied);
-			pImg.fill(Qt::transparent);
-			QPainter pp(&pImg);
-			pp.translate(8 - centerInParent.x(), 8 - centerInParent.y());
-			QStyleOption pOpt;
-			pOpt.initFrom(p);
-			p->style()->drawPrimitive(QStyle::PE_Widget, &pOpt, &pp, p);
-			pp.end();
-			const QRgb px = pImg.pixel(8, 8);
-			if (qAlpha(px) == 255) {
-				bg = QColor::fromRgb(px);
-				break;
-			}
-		}
-		if (p->autoFillBackground()) {
-			bg = p->palette().color(p->backgroundRole());
-			break;
-		}
-	}
+	const QColor bg = palette().color(QPalette::Window);
 
 	const int probeH = std::max(28, height());
 	QImage probe(72, probeH, QImage::Format_RGBA8888_Premultiplied);
@@ -366,14 +349,18 @@ void AbsoluteSlider::paintEvent(QPaintEvent *event)
 		ensureLightweightColors();
 		QPainter painter(this);
 		const QRect clip = event ? (event->rect() & rect()) : rect();
-		painter.fillRect(clip, cachedBgColor);
+		painter.setClipRect(clip);
+		painter.setRenderHint(QPainter::Antialiasing, true);
+		painter.setPen(Qt::NoPen);
 
 		const QRect groove = lightweightGrooveRect();
 		const int cx = lightweightHandleCenterX(progressValue);
+		const qreal grooveRadius = cachedGrooveHeight / 2.0;
 
-		const QRect grooveVisible = groove & clip;
-		if (!grooveVisible.isEmpty())
-			painter.fillRect(grooveVisible, cachedGrooveColor);
+		if (groove.intersects(clip)) {
+			painter.setBrush(cachedGrooveColor);
+			painter.drawRoundedRect(groove, grooveRadius, grooveRadius);
+		}
 
 		const bool upsideDown = lightweightUpsideDown();
 		const int fillLeft = upsideDown ? cx : groove.left();
@@ -381,15 +368,19 @@ void AbsoluteSlider::paintEvent(QPaintEvent *event)
 		const int fillWidth = std::max(0, fillRight - fillLeft);
 		if (fillWidth > 0) {
 			const QRect fillRect(fillLeft, groove.top(), fillWidth, groove.height());
-			const QRect fillVisible = fillRect & clip;
-			if (!fillVisible.isEmpty())
-				painter.fillRect(fillVisible, cachedFillColor);
+			if (fillRect.intersects(clip)) {
+				painter.setBrush(cachedFillColor);
+				painter.drawRoundedRect(fillRect, grooveRadius, grooveRadius);
+			}
 		}
 
 		const QRect handleRect(cx - cachedHandleWidth / 2, (height() - cachedHandleHeight) / 2,
 				       cachedHandleWidth, cachedHandleHeight);
-		if (handleRect.intersects(clip))
-			painter.fillRect(handleRect & clip, cachedHandleColor);
+		if (handleRect.intersects(clip)) {
+			const qreal handleRadius = std::min<qreal>(4.0, cachedHandleHeight / 2.0);
+			painter.setBrush(cachedHandleColor);
+			painter.drawRoundedRect(handleRect, handleRadius, handleRadius);
+		}
 		return;
 	}
 
