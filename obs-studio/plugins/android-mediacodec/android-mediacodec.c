@@ -143,6 +143,14 @@ struct encoder {
 	 * the measured swap cost. */
 	uint64_t dropped_load;
 	uint64_t submit_budget_us;
+	/* Common-timeline keyframe realignment: after overload shedding drops
+	 * frames, hardware codecs whose I_FRAME_INTERVAL counts submitted frames
+	 * drift off the shared multitrack GOP grid. Request a sync frame on the
+	 * next exact keyint_pts boundary to re-lock the GOP phase. */
+	int64_t keyint_pts;
+	int64_t last_kf_realign_slot;
+	bool keyframe_realign_needed;
+	bool sync_request_disabled;
 	/* 0 = healthy; rises when a submit exceeds the budget, falls when it is
 	 * comfortably below. >=2 collapses the soft limit to the floor.
 	 * degraded_until_ns bounds the collapse: while shedding we never submit,
@@ -1194,6 +1202,11 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	}
 	e->bitrate = kbps * 1000;
 	int keyint = keyint_value ? (int)keyint_value : 2;
+	const int64_t base_den = base->fps_den > 0 ? (int64_t)base->fps_den : (int64_t)e->fps_den;
+	const int64_t keyint_frames =
+		((int64_t)keyint * (int64_t)base->fps_num + base_den / 2) / base_den;
+	e->keyint_pts = keyint_frames > 0 ? keyint_frames * base_den : 0;
+	e->last_kf_realign_slot = -1;
 	if (e->format->p010) {
 		try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
 	} else {
@@ -1384,8 +1397,10 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	 * already 36-44ms, and then jumped straight to the hard limit. */
 	const uint64_t soft_limit = mc_shed_soft_limit(e->degraded);
 	const bool shed = mc_shed_decide(pending_now, e->degraded, soft_limit);
-	if (shed)
+	if (shed) {
 		e->dropped_load++;
+		e->keyframe_realign_needed = true;
+	}
 	const bool shed_changed = e->shedding != shed;
 	e->shedding = shed;
 	const uint64_t shed_dropped = e->dropped_load;
@@ -1423,12 +1438,43 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 		return shed_result;
 	}
 
+	int64_t realign_slot = -1;
+	if (e->keyframe_realign_needed && !e->sync_request_disabled && e->keyint_pts > 0 && pts > 0 &&
+	    (pts % e->keyint_pts) == 0) {
+		const int64_t slot = pts / e->keyint_pts;
+		if (slot > 0 && slot != e->last_kf_realign_slot) {
+			AMediaFormat *sync_fmt = AMediaFormat_new();
+			if (sync_fmt) {
+				AMediaFormat_setInt32(sync_fmt, "request-sync", 0);
+				const media_status_t st = AMediaCodec_setParameters(e->codec, sync_fmt);
+				AMediaFormat_delete(sync_fmt);
+				if (st == AMEDIA_OK) {
+					realign_slot = slot;
+				} else {
+					e->sync_request_disabled = true;
+					e->keyframe_realign_needed = false;
+					mc_log(LOG_WARNING,
+					       "[android-mediacodec] session=%llu event=keyframe-realign-rejected codec=%s status=%d",
+					       (unsigned long long)e->session_id, e->format->codec, (int)st);
+				}
+			}
+		}
+	}
+
 	const uint64_t submit_start_ns = os_gettime_ns();
 	enum submit_result submitted;
 	if (frame)
 		submitted = submit_yuv(e, frame, ns);
 	else
 		submitted = gs_android_encoder_surface_submit(e->surface, texture, ns) ? SUBMIT_OK : SUBMIT_FAILED;
+	if (realign_slot > 0 && submitted == SUBMIT_OK) {
+		e->last_kf_realign_slot = realign_slot;
+		e->keyframe_realign_needed = false;
+		mc_log(LOG_INFO,
+		       "[android-mediacodec] session=%llu event=keyframe-realigned codec=%s slot=%lld pts_ms=%lld",
+		       (unsigned long long)e->session_id, e->format->codec, (long long)realign_slot,
+		       (long long)(ns / 1000000LL));
+	}
 	const uint64_t submit_us = (os_gettime_ns() - submit_start_ns) / 1000ULL;
 	pthread_mutex_lock(&e->mutex);
 	e->swap_us_sum += submit_us;
