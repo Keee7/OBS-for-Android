@@ -139,7 +139,12 @@ void SceneTree::dropEvent(QDropEvent *event)
 
 		int r = x + y * std::ceil(wid / maxWidth);
 
-		QListWidgetItem *item = takeItem(selectedIndexes()[0].row());
+		const QModelIndexList sel = selectedIndexes();
+		if (sel.isEmpty()) {
+			QListWidget::dropEvent(event);
+			return;
+		}
+		QListWidgetItem *item = takeItem(sel[0].row());
 		insertItem(r, item);
 		setCurrentItem(item);
 		resize(size());

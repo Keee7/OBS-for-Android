@@ -218,7 +218,7 @@ void SourceTree::dropEvent(QDropEvent *event)
 	/* if dropping groups on other groups,     */
 	/* disregard as invalid drag/drop          */
 
-	if (dropGroup && hasGroups) {
+	if ((dropGroup && hasGroups) || indices.isEmpty()) {
 		QListView::dropEvent(event);
 		return;
 	}
@@ -278,6 +278,10 @@ void SourceTree::dropEvent(QDropEvent *event)
 	persistentIndices.reserve(indices.count());
 	for (QModelIndex &index : indices) {
 		persistentIndices.append(index);
+	}
+	if (persistentIndices.isEmpty()) {
+		QListView::dropEvent(event);
+		return;
 	}
 	std::sort(persistentIndices.begin(), persistentIndices.end());
 

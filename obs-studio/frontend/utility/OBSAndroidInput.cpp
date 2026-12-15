@@ -852,6 +852,17 @@ private:
 		pendingViewport.clear();
 	}
 
+	static bool isInsideDragEnabledItemView(const QWidget *w)
+	{
+		if (!w || qobject_cast<const QAbstractButton *>(w))
+			return false;
+		for (const QWidget *cur = w; cur; cur = cur->isWindow() ? nullptr : cur->parentWidget()) {
+			if (const auto *view = qobject_cast<const QAbstractItemView *>(cur))
+				return view->dragEnabled();
+		}
+		return false;
+	}
+
 	void handleTouchCancel(QApplication *app)
 	{
 		const bool hadPending = (pendingTarget != nullptr);
@@ -863,7 +874,12 @@ private:
 		reset();
 		if (hadPending || hadScroller || cancelTarget)
 			suppressNextRelease = true;
-		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview") && !cancelTarget->inherits("OBSProjector"))
+		/* Android sends ACTION_CANCEL (TouchCancel) the instant View.startDragAndDrop()
+		 * begins. Sending a synthetic far-away MouseButtonRelease to a drag-enabled
+		 * QAbstractItemView (SourceTree, SceneTree, Filters) clears its selection mid-drag,
+		 * causing dropEvent() to see empty selectedIndexes() and do nothing. */
+		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview") &&
+		    !cancelTarget->inherits("OBSProjector") && !isInsideDragEnabledItemView(cancelTarget))
 			sendCancelRelease(app, cancelTarget);
 	}
 
