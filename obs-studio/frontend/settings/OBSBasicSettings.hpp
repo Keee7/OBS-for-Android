@@ -101,6 +101,8 @@ private:
 	QPointer<QLabel> simpleOutRecWarning;
 #ifdef __ANDROID__
 	QPointer<QLabel> simpleOutRecRateInfo;
+	bool advEncoderPropsLoaded = false;
+	bool audioSourcesLoaded = false;
 #endif
 
 	QHash<QString, QString> softwarePresets;

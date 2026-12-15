@@ -2115,12 +2115,26 @@ void OBSBasicSettings::LoadAdvOutputStreamingEncoderProperties()
 	const char *type = config_get_string(main->Config(), "AdvOut", "Encoder");
 
 	delete streamEncoderProps;
+	streamEncoderProps = nullptr;
+#ifdef __ANDROID__
+	if (advEncoderPropsLoaded) {
+		streamEncoderProps = CreateEncoderPropertyView(type, "streamEncoder.json");
+		streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+		ui->advOutEncoderLayout->addWidget(streamEncoderProps);
+
+		connect(streamEncoderProps, &OBSPropertiesView::Changed, this,
+			&OBSBasicSettings::UpdateStreamDelayEstimate);
+		connect(streamEncoderProps, &OBSPropertiesView::Changed, this,
+			&OBSBasicSettings::AdvReplayBufferChanged);
+	}
+#else
 	streamEncoderProps = CreateEncoderPropertyView(type, "streamEncoder.json");
 	streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	ui->advOutEncoderLayout->addWidget(streamEncoderProps);
 
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::AdvReplayBufferChanged);
+#endif
 
 	curAdvStreamEncoder = type;
 
@@ -2236,11 +2250,21 @@ void OBSBasicSettings::LoadAdvOutputRecordingEncoderProperties()
 	recordEncoderProps = nullptr;
 
 	if (astrcmpi(type, "none") != 0) {
+#ifdef __ANDROID__
+		if (advEncoderPropsLoaded) {
+			recordEncoderProps = CreateEncoderPropertyView(type, "recordEncoder.json");
+			recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+			ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
+			connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
+				&OBSBasicSettings::AdvReplayBufferChanged);
+		}
+#else
 		recordEncoderProps = CreateEncoderPropertyView(type, "recordEncoder.json");
 		recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 		ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
 		connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
 			&OBSBasicSettings::AdvReplayBufferChanged);
+#endif
 	}
 
 	curAdvRecordEncoder = type;
@@ -2440,6 +2464,12 @@ void OBSBasicSettings::LoadOutputSettings()
 	}
 
 	loading = false;
+#ifdef __ANDROID__
+	UpdateStreamDelayEstimate();
+	SimpleRecordingEncoderChanged();
+	SimpleReplayBufferChanged();
+	AdvReplayBufferChanged();
+#endif
 }
 
 void OBSBasicSettings::SetAdvOutputFFmpegEnablement(FFmpegCodecType encoderType, bool enabled, bool enableEncoder)
@@ -2722,7 +2752,13 @@ void OBSBasicSettings::LoadAudioSettings()
 	ui->lowLatencyBuffering->setChecked(enableLLAudioBuffering);
 
 	LoadAudioDevices();
+#ifdef __ANDROID__
+	if (audioSourcesLoaded) {
+		LoadAudioSources();
+	}
+#else
 	LoadAudioSources();
+#endif
 
 	loading = false;
 }
@@ -2871,6 +2907,7 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	loading = false;
 #ifdef __ANDROID__
 	UpdateAndroidHevcMain10Options();
+	UpdateStreamDelayEstimate();
 #endif
 }
 
@@ -4208,6 +4245,23 @@ void OBSBasicSettings::on_listWidget_itemSelectionChanged()
 		 * soon enough anyway. So this solution it is. */
 		QTimer::singleShot(1, this, [&]() { LoadHotkeySettings(); });
 	}
+#ifdef __ANDROID__
+	if (!advEncoderPropsLoaded && row == Pages::OUTPUT) {
+		advEncoderPropsLoaded = true;
+		const bool prevLoading = loading;
+		loading = true;
+		LoadAdvOutputStreamingEncoderProperties();
+		LoadAdvOutputRecordingEncoderProperties();
+		loading = prevLoading;
+		UpdateMultitrackVideo();
+		UpdateStreamDelayEstimate();
+		AdvReplayBufferChanged();
+	}
+	if (!audioSourcesLoaded && row == Pages::AUDIO) {
+		audioSourcesLoaded = true;
+		LoadAudioSources();
+	}
+#endif
 
 	pageIndex = row;
 }
@@ -4672,6 +4726,11 @@ void OBSBasicSettings::AudioChangedRestart()
 
 void OBSBasicSettings::ReloadAudioSources()
 {
+#ifdef __ANDROID__
+	if (!audioSourcesLoaded) {
+		return;
+	}
+#endif
 	LoadAudioSources();
 }
 
@@ -5227,6 +5286,11 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 
 void OBSBasicSettings::UpdateStreamDelayEstimate()
 {
+#ifdef __ANDROID__
+	if (loading) {
+		return;
+	}
+#endif
 	if (ui->outputMode->currentIndex() == 0) {
 		UpdateSimpleOutStreamDelayEstimate();
 	} else {
@@ -5570,6 +5634,11 @@ void OBSBasicSettings::UpdateAutomaticReplayBufferCheckboxes()
 
 void OBSBasicSettings::SimpleReplayBufferChanged()
 {
+#ifdef __ANDROID__
+	if (loading) {
+		return;
+	}
+#endif
 	QString qual = ui->simpleOutRecQuality->currentData().toString();
 	bool streamQuality = qual == "Stream";
 	int abitrate = 0;
@@ -5637,6 +5706,11 @@ void OBSBasicSettings::SimpleReplayBufferChanged()
 
 void OBSBasicSettings::AdvReplayBufferChanged()
 {
+#ifdef __ANDROID__
+	if (loading) {
+		return;
+	}
+#endif
 	obs_data_t *settings;
 	QString encoder = ui->advOutRecEncoder->currentText();
 	bool useStream = QString::compare(encoder, TEXT_USE_STREAM_ENC) == 0;
@@ -5834,6 +5908,11 @@ static void DisableIncompatibleSimpleContainer(QComboBox *cbox, const QString &c
 
 void OBSBasicSettings::SimpleRecordingEncoderChanged()
 {
+#ifdef __ANDROID__
+	if (loading) {
+		return;
+	}
+#endif
 	QString qual = ui->simpleOutRecQuality->currentData().toString();
 	QString warning;
 	bool enforceBitrate = !ui->ignoreRecommended->isChecked();
