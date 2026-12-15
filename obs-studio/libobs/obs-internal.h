@@ -301,6 +301,22 @@ struct obs_display {
 	pthread_mutex_t draw_info_mutex;
 	DARRAY(struct draw_callback) draw_callbacks;
 	bool use_clear_workaround;
+#ifdef __ANDROID__
+	/* Protected by draw_info_mutex: */
+	bool android_bg_paused;
+	/* Owned exclusively by the graphics render thread: */
+	struct {
+		uint64_t window_start_ns;
+		uint64_t last_present_ns;
+		uint64_t presented;
+		uint64_t bg_paused_skipped;
+		uint64_t not_ready_skipped;
+		uint64_t interval_sum_us;
+		uint32_t interval_min_us;
+		uint32_t interval_max_us;
+		uint32_t interval_count;
+	} android_stats;
+#endif
 
 	struct obs_display *next;
 	struct obs_display **prev_next;
@@ -325,6 +341,16 @@ struct obs_tex_frame {
 	uint64_t lock_key;
 	int count;
 	bool released;
+#ifdef __ANDROID__
+	uint64_t android_frame_seq;
+	uint32_t android_pre_divided_count;
+	void *android_produced_sync;
+	void *android_consumed_sync;
+	struct obs_core_video_mix *android_canvas_mix;
+	gs_texture_t *android_canvas_tex;
+	int android_canvas_slot;
+	uint32_t android_canvas_gen;
+#endif
 };
 
 struct obs_task_info {
@@ -351,6 +377,60 @@ struct obs_core_video_mix {
 	bool using_nv12_tex;
 	bool using_p010_tex;
 	bool using_rgb_tex;
+#ifdef __ANDROID__
+#define ANDROID_CANVAS_RING_CAP 6
+	struct {
+		gs_texture_t *tex;
+		void *consumed_sync;
+		bool in_encoder_use;
+	} android_canvas_ring[ANDROID_CANVAS_RING_CAP];
+	size_t android_canvas_ring_count;
+	size_t android_canvas_ring_cursor;
+	int android_cur_canvas_slot;
+	uint32_t android_canvas_gen;
+	gs_texture_t *android_base_render_texture;
+	pthread_mutex_t android_canvas_mutex;
+	bool android_canvas_mutex_init;
+	struct obs_core_video_mix *android_borrowed_mix;
+	int android_borrowed_slot;
+	size_t android_rgb_slots;
+	uint64_t android_div_frame_seq;
+	uint64_t android_cur_frame_seq;
+	uint64_t android_div_anchor_seq;
+	uint32_t android_div_divisor;
+	bool android_div_active;
+	bool android_cur_pre_divided;
+	struct {
+		size_t pool_high_water;
+		uint64_t pool_grows;
+		uint64_t queue_duplicates;
+		uint64_t canvas_borrows;
+		uint64_t canvas_zero_copies;
+		uint64_t canvas_ring_exhausted;
+		uint64_t target_exchanges;
+		uint64_t texture_copies;
+		uint64_t scaled_renders;
+		uint64_t divisor_skips_early;
+		uint64_t canvas_renders;
+		uint64_t canvas_reuses;
+		uint64_t idle_skips;
+		uint64_t gpu_enqueues;
+		/* 5-second windowed counters (graphics thread only): */
+		uint64_t win_start_ns;
+		uint64_t win_canvas_renders;
+		uint64_t win_canvas_reuses;
+		uint64_t win_canvas_borrows;
+		uint64_t win_canvas_zero_copies;
+		uint64_t win_canvas_ring_exhausted;
+		uint64_t win_scaled_renders;
+		uint64_t win_target_exchanges;
+		uint64_t win_texture_copies;
+		uint64_t win_gpu_enqueues;
+		uint64_t win_queue_duplicates;
+		uint64_t win_divisor_skips_early;
+		uint64_t win_idle_skips;
+	} android_rgb_stats;
+#endif
 	/* Borrowed final output texture; only used while queueing this frame. */
 	gs_texture_t *rgb_encode_texture;
 	struct deque vframe_info_buffer;

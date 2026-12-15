@@ -395,6 +395,10 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 				break;
 			}
 		} else {
+#ifdef __ANDROID__
+			if (video->using_rgb_tex)
+				continue; /* Allocated on first raw frame by android_prepare_rgb_readback. */
+#endif
 			video->copy_surfaces[i][0] = gs_stagesurface_create(info->width, info->height, format);
 			if (!video->copy_surfaces[i][0]) {
 				success = false;
@@ -428,10 +432,20 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 		gs_texture_create(video->ovi.base_width, video->ovi.base_height, format, 1, NULL, GS_RENDER_TARGET);
 	if (!video->render_texture)
 		success = false;
+#ifdef __ANDROID__
+	video->android_base_render_texture = video->render_texture;
+	video->android_cur_canvas_slot = -1;
+	video->android_borrowed_slot = -1;
+#endif
 
-	video->output_texture = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
-	if (!video->output_texture)
-		success = false;
+#ifdef __ANDROID__
+	if (!video->using_rgb_tex || video->ovi.base_width != info->width || video->ovi.base_height != info->height)
+#endif
+	{
+		video->output_texture = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
+		if (!video->output_texture)
+			success = false;
+	}
 
 	if (success) {
 		video->render_space = space;
@@ -452,7 +466,31 @@ static bool obs_init_textures(struct obs_core_video_mix *video)
 		}
 
 		if (video->render_texture) {
-			gs_texture_destroy(video->render_texture);
+		#ifdef __ANDROID__
+	if (video->android_canvas_mutex_init) {
+		pthread_mutex_lock(&video->android_canvas_mutex);
+		video->android_canvas_gen++;
+		for (size_t k = 0; k < video->android_canvas_ring_count; k++) {
+			if (video->android_canvas_ring[k].consumed_sync) {
+				gs_android_fence_destroy(video->android_canvas_ring[k].consumed_sync);
+				video->android_canvas_ring[k].consumed_sync = NULL;
+			}
+			if (video->android_canvas_ring[k].tex) {
+				gs_texture_destroy(video->android_canvas_ring[k].tex);
+				video->android_canvas_ring[k].tex = NULL;
+			}
+			video->android_canvas_ring[k].in_encoder_use = false;
+		}
+		video->android_canvas_ring_count = 0;
+		video->android_canvas_ring_cursor = 0;
+		video->android_cur_canvas_slot = -1;
+		if (video->android_base_render_texture)
+			video->render_texture = video->android_base_render_texture;
+		video->android_base_render_texture = NULL;
+		pthread_mutex_unlock(&video->android_canvas_mutex);
+	}
+#endif
+	gs_texture_destroy(video->render_texture);
 			video->render_texture = NULL;
 		}
 
@@ -644,6 +682,12 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 
 	if (pthread_mutex_init(&video->gpu_encoder_mutex, NULL) < 0)
 		return OBS_VIDEO_FAIL;
+#ifdef __ANDROID__
+	if (pthread_mutex_init(&video->android_canvas_mutex, NULL) == 0) {
+		video->android_canvas_mutex_init = true;
+		video->android_canvas_gen++;
+	}
+#endif
 
 	gs_enter_context(obs->video.graphics);
 
@@ -781,6 +825,30 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 #endif
 	}
 
+#ifdef __ANDROID__
+	if (video->android_canvas_mutex_init) {
+		pthread_mutex_lock(&video->android_canvas_mutex);
+		video->android_canvas_gen++;
+		for (size_t k = 0; k < video->android_canvas_ring_count; k++) {
+			if (video->android_canvas_ring[k].consumed_sync) {
+				gs_android_fence_destroy(video->android_canvas_ring[k].consumed_sync);
+				video->android_canvas_ring[k].consumed_sync = NULL;
+			}
+			if (video->android_canvas_ring[k].tex) {
+				gs_texture_destroy(video->android_canvas_ring[k].tex);
+				video->android_canvas_ring[k].tex = NULL;
+			}
+			video->android_canvas_ring[k].in_encoder_use = false;
+		}
+		video->android_canvas_ring_count = 0;
+		video->android_canvas_ring_cursor = 0;
+		video->android_cur_canvas_slot = -1;
+		if (video->android_base_render_texture)
+			video->render_texture = video->android_base_render_texture;
+		video->android_base_render_texture = NULL;
+		pthread_mutex_unlock(&video->android_canvas_mutex);
+	}
+#endif
 	gs_texture_destroy(video->render_texture);
 
 	for (size_t c = 0; c < NUM_CHANNELS; c++) {
@@ -818,6 +886,13 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 
 		pthread_mutex_destroy(&video->gpu_encoder_mutex);
 		pthread_mutex_init_value(&video->gpu_encoder_mutex);
+#ifdef __ANDROID__
+		if (video->android_canvas_mutex_init) {
+			pthread_mutex_destroy(&video->android_canvas_mutex);
+			pthread_mutex_init_value(&video->android_canvas_mutex);
+			video->android_canvas_mutex_init = false;
+		}
+#endif
 		da_free(video->gpu_encoders);
 
 		video->gpu_encoder_active = 0;

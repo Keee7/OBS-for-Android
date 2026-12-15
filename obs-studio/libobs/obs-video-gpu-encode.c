@@ -16,6 +16,11 @@
 ******************************************************************************/
 
 #include "obs-internal.h"
+#ifdef __ANDROID__
+#include "android-video.h"
+#else
+#define android_release_frame_fences(f) ((void)(f))
+#endif
 
 void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 
@@ -121,15 +126,35 @@ static void *gpu_encode_thread(void *data)
 					continue;
 			}
 
-			if (video_pause_check(&encoder->pause, timestamp))
+			if (video_pause_check(&encoder->pause, timestamp)) {
+#ifdef __ANDROID__
+				if (tf.android_pre_divided_count > 0)
+					tf.android_pre_divided_count--;
+				pthread_mutex_lock(&video->gpu_encoder_mutex);
+				video->android_div_active = false;
+				pthread_mutex_unlock(&video->gpu_encoder_mutex);
+#endif
 				continue;
+			}
 
 			// an explicit counter is used instead of remainder calculation
 			// to allow multiple encoders started at the same time to start on
 			// the same frame
-			skip = encoder->frame_rate_divisor_counter++;
-			if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
-				encoder->frame_rate_divisor_counter = 0;
+#ifdef __ANDROID__
+			const bool android_was_pre_divided =
+				(tf.android_pre_divided_count > 0 && encoders.num == 1 &&
+				 encoder->frame_rate_divisor > 1);
+			if (android_was_pre_divided) {
+				tf.android_pre_divided_count--;
+				skip = 0;
+				encoder->frame_rate_divisor_counter = 1 % encoder->frame_rate_divisor;
+			} else
+#endif
+			{
+				skip = encoder->frame_rate_divisor_counter++;
+				if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
+					encoder->frame_rate_divisor_counter = 0;
+			}
 			if (skip)
 				continue;
 
@@ -142,6 +167,10 @@ static void *gpu_encode_thread(void *data)
 
 			if (!encoder->start_ts)
 				encoder->start_ts = timestamp;
+#ifdef __ANDROID__
+			if (!android_was_pre_divided && tf.count == 1)
+				android_anchor_early_divisor(video, encoder, &tf, encoders.num);
+#endif
 
 			if (++lock_count == encoders.num)
 				next_key = 0;
@@ -158,11 +187,25 @@ static void *gpu_encode_thread(void *data)
 				struct encoder_texture tex = {0};
 
 				tex.handle = tf.handle;
+#ifdef __ANDROID__
+				tex.tex[0] = tf.android_canvas_tex ? tf.android_canvas_tex : tf.tex;
+#else
 				tex.tex[0] = tf.tex;
+#endif
 				tex.tex[1] = tf.tex_uv;
 				tex.tex[2] = NULL;
+#ifdef __ANDROID__
+				const bool use_fenced = (encoders.num == 1 && tf.android_produced_sync != NULL);
+				if (use_fenced)
+					gs_android_encoder_surface_set_submit_fences(&tf.android_produced_sync,
+										     &tf.android_consumed_sync);
+#endif
 				success = encoder->info.encode_texture2(encoder->context.data, &tex, encoder->cur_pts,
 									lock_key, &next_key, &pkt, &received);
+#ifdef __ANDROID__
+				if (use_fenced)
+					gs_android_encoder_surface_set_submit_fences(NULL, NULL);
+#endif
 			} else {
 				success = encoder->info.encode_texture(encoder->context.data, tf.handle,
 								       encoder->cur_pts, lock_key, &next_key, &pkt,
@@ -211,6 +254,9 @@ static void *gpu_encode_thread(void *data)
 
 			video_output_inc_texture_skipped_frames(video->video);
 		} else {
+#ifdef __ANDROID__
+			android_release_canvas_ref(&tf);
+#endif
 			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
 		}
 
@@ -240,7 +286,24 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encode_stop = false;
 
 	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
-	for (size_t i = 0; i < NUM_ENCODE_TEXTURES; i++) {
+	size_t slots = NUM_ENCODE_TEXTURES;
+#ifdef __ANDROID__
+	memset(&video->android_rgb_stats, 0, sizeof(video->android_rgb_stats));
+	android_reset_early_divisor(video);
+	if (android_rgb_mix(video)) {
+		slots = ANDROID_RGB_INITIAL_SLOTS;
+		video->android_rgb_slots = slots;
+	}
+	size_t mix_idx = 0;
+	for (size_t m = 0; m < obs->video.mixes.num; m++) {
+		if (obs->video.mixes.array[m] == video) {
+			mix_idx = m;
+			break;
+		}
+	}
+	android_mix_log_gpu_encode_start(video, mix_idx, slots);
+#endif
+	for (size_t i = 0; i < slots; i++) {
 		gs_texture_t *tex = NULL;
 		gs_texture_t *tex_uv = NULL;
 
@@ -293,6 +356,26 @@ void stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 
 void free_gpu_encoding(struct obs_core_video_mix *video)
 {
+#ifdef __ANDROID__
+	android_reset_early_divisor(video);
+	if (video->android_rgb_slots) {
+		blog(LOG_INFO, "Android RGB: %ux%u encoder pool used %zu/%d slots", video->ovi.output_width,
+		     video->ovi.output_height, video->android_rgb_slots, NUM_ENCODE_TEXTURES);
+		blog(LOG_INFO,
+		     "Android RGB stats (%ux%u): high_water=%zu grows=%llu dup=%llu borrow=%llu zcopy=%llu ring_exh=%llu exchange=%llu copy=%llu scaled=%llu early_div_skip=%llu",
+		     video->ovi.output_width, video->ovi.output_height, video->android_rgb_stats.pool_high_water,
+		     (unsigned long long)video->android_rgb_stats.pool_grows,
+		     (unsigned long long)video->android_rgb_stats.queue_duplicates,
+		     (unsigned long long)video->android_rgb_stats.canvas_borrows,
+		     (unsigned long long)video->android_rgb_stats.canvas_zero_copies,
+		     (unsigned long long)video->android_rgb_stats.canvas_ring_exhausted,
+		     (unsigned long long)video->android_rgb_stats.target_exchanges,
+		     (unsigned long long)video->android_rgb_stats.texture_copies,
+		     (unsigned long long)video->android_rgb_stats.scaled_renders,
+		     (unsigned long long)video->android_rgb_stats.divisor_skips_early);
+		video->android_rgb_slots = 0;
+	}
+#endif
 	if (video->gpu_encode_semaphore) {
 		os_sem_destroy(video->gpu_encode_semaphore);
 		video->gpu_encode_semaphore = NULL;
@@ -302,15 +385,16 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encode_inactive = NULL;
 	}
 
-#define free_deque(x)                                               \
-	do {                                                        \
-		while (x.size) {                                    \
-			struct obs_tex_frame frame;                 \
-			deque_pop_front(&x, &frame, sizeof(frame)); \
-			gs_texture_destroy(frame.tex);              \
-			gs_texture_destroy(frame.tex_uv);           \
-		}                                                   \
-		deque_free(&x);                                     \
+#define free_deque(x)                                                            \
+	do {                                                                     \
+		while (x.size) {                                                 \
+			struct obs_tex_frame frame;                              \
+			deque_pop_front(&x, &frame, sizeof(frame));              \
+			android_release_frame_fences(&frame);                    \
+			gs_texture_destroy(frame.tex);                           \
+			gs_texture_destroy(frame.tex_uv);                        \
+		}                                                                \
+		deque_free(&x);                                                  \
 	} while (false)
 
 	free_deque(video->gpu_encoder_queue);

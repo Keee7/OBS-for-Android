@@ -1053,6 +1053,9 @@ EXPORT void obs_display_remove_draw_callback(obs_display_t *display,
 
 EXPORT void obs_display_set_enabled(obs_display_t *display, bool enable);
 EXPORT bool obs_display_enabled(obs_display_t *display);
+#ifdef __ANDROID__
+EXPORT void obs_display_set_android_background_paused(obs_display_t *display, bool paused);
+#endif
 
 EXPORT void obs_display_set_background_color(obs_display_t *display, uint32_t color);
 

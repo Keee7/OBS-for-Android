@@ -209,6 +209,14 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	androidKeepAliveWatchdog->setInterval(1000);
 	connect(androidKeepAliveWatchdog, &QTimer::timeout, this, [this] { SyncAndroidKeepAlive(); });
 
+	// A visible preview follows the video clock, including while an output is active.
+	auto syncPreviewVisibility = [this] {
+		if (ui && ui->preview)
+			obs_display_set_android_background_paused(ui->preview->GetDisplay(),
+							  QGuiApplication::applicationState() != Qt::ApplicationActive);
+	};
+	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, syncPreviewVisibility);
+
 	// Output signals can arrive before libobs clears output->active. Reconcile
 	// on the GUI thread and keep checking until the output really goes idle.
 	auto syncKeepAlive = [this] {
@@ -226,12 +234,14 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
 	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
-	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-		const bool active = (state == Qt::ApplicationActive);
-		obsAndroidKeepAliveSetAppForeground(active);
-		if (active)
-			SyncAndroidKeepAlive(true);
-	});
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
+		[this, syncPreviewVisibility](Qt::ApplicationState state) {
+			const bool active = (state == Qt::ApplicationActive);
+			obsAndroidKeepAliveSetAppForeground(active);
+			syncPreviewVisibility();
+			if (active)
+				SyncAndroidKeepAlive(true);
+		});
 
 	if (!obsAndroidKeepAliveRegisterActions([](int action) {
 		    QMetaObject::invokeMethod(

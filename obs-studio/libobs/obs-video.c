@@ -20,6 +20,9 @@
 
 #include "obs.h"
 #include "obs-internal.h"
+#ifdef __ANDROID__
+#include "android-video.h"
+#endif
 #include "graphics/vec4.h"
 #include "media-io/format-conversion.h"
 #include "media-io/video-frame.h"
@@ -196,10 +199,19 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 
 	/* In some cases we can reuse a previous mix's texture and save re-rendering everything */
 	size_t reuse_idx;
-	if (can_reuse_mix_texture(video, &reuse_idx))
+	if (can_reuse_mix_texture(video, &reuse_idx)) {
 		draw_mix_texture(reuse_idx);
-	else
+#ifdef __ANDROID__
+		video->android_rgb_stats.canvas_reuses++;
+		video->android_rgb_stats.win_canvas_reuses++;
+#endif
+	} else {
 		obs_view_render(video->view);
+#ifdef __ANDROID__
+		video->android_rgb_stats.canvas_renders++;
+		video->android_rgb_stats.win_canvas_renders++;
+#endif
+	}
 
 	video->texture_rendered = true;
 
@@ -267,15 +279,22 @@ static inline gs_effect_t *get_scale_effect(struct obs_core_video_mix *mix, uint
 }
 
 static const char *render_output_texture_name = "render_output_texture";
-static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix)
+static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix, gs_texture_t *texture)
 {
 	struct obs_video_info *const ovi = &mix->ovi;
-	gs_texture_t *texture = mix->render_texture;
 	gs_texture_t *target = mix->output_texture;
+#ifdef __ANDROID__
+	if (!target) /* Unscaled RGB mixes have no intermediate target. */
+		return texture;
+#endif
 	const uint32_t width = gs_texture_get_width(target);
 	const uint32_t height = gs_texture_get_height(target);
 	if ((width == ovi->base_width) && (height == ovi->base_height))
 		return texture;
+#ifdef __ANDROID__
+	mix->android_rgb_stats.scaled_renders++;
+	mix->android_rgb_stats.win_scaled_renders++;
+#endif
 
 	profile_start(render_output_texture_name);
 
@@ -444,10 +463,18 @@ static inline void stage_output_texture(struct obs_core_video_mix *video, int cu
 
 static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
 {
+#ifdef __ANDROID__
+	if (!video->gpu_encoder_avail_queue.size && vframe_info->count == 1)
+		android_grow_rgb_pool(video);
+#endif
 	bool duplicate = !video->gpu_encoder_avail_queue.size ||
 			 (video->gpu_encoder_queue.size && vframe_info->count > 1);
 
 	if (duplicate) {
+#ifdef __ANDROID__
+		video->android_rgb_stats.queue_duplicates++;
+		video->android_rgb_stats.win_queue_duplicates++;
+#endif
 		struct obs_tex_frame *tf =
 			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*tf));
 
@@ -457,12 +484,26 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		}
 
 		tf->count++;
+#ifdef __ANDROID__
+		if (video->android_cur_pre_divided)
+			tf->android_pre_divided_count++;
+#endif
 		os_sem_post(video->gpu_encode_semaphore);
 		goto finish;
 	}
 
 	struct obs_tex_frame tf;
 	deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+#ifdef __ANDROID__
+	if (tf.android_consumed_sync) {
+		gs_android_fence_wait_and_destroy(tf.android_consumed_sync);
+		tf.android_consumed_sync = NULL;
+	}
+	if (tf.android_produced_sync) {
+		gs_android_fence_destroy(tf.android_produced_sync);
+		tf.android_produced_sync = NULL;
+	}
+#endif
 
 	if (tf.released) {
 #ifdef _WIN32
@@ -476,10 +517,24 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	 * reason.  otherwise, it goes to the 'duplicate' case above, which
 	 * will ensure better performance. */
 	if (video->using_rgb_tex) {
-		/* Keep the final composed RGB image on the GPU. Do not swap the
-		 * borrowed render/output texture into the encoding pool. */
+#ifdef __ANDROID__
+		/* output_frame flushes before releasing the graphics context, which
+		 * the Surface consumer must acquire before publishing its fence. */
+		const bool zero_copied = !raw_active && vframe_info->count == 1 &&
+					 android_claim_canvas_slot(video, &tf);
+		if (!zero_copied &&
+		    (raw_active || vframe_info->count > 1 || !android_exchange_scaled_target(video, &tf))) {
+			gs_copy_texture(tf.tex, video->rgb_encode_texture);
+			video->android_rgb_stats.texture_copies++;
+			video->android_rgb_stats.win_texture_copies++;
+		}
+		if (android_rgb_mix(video) && !raw_active)
+			tf.android_produced_sync = gs_android_fence_create();
+		android_record_rgb_pool_water(video);
+#else
 		gs_copy_texture(tf.tex, video->rgb_encode_texture);
 		gs_flush();
+#endif
 	} else if (raw_active || vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
 #ifndef _WIN32
@@ -503,6 +558,12 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
 	tf.released = true;
+#ifdef __ANDROID__
+	tf.android_frame_seq = video->android_cur_frame_seq;
+	tf.android_pre_divided_count = video->android_cur_pre_divided ? 1 : 0;
+	video->android_rgb_stats.gpu_enqueues++;
+	video->android_rgb_stats.win_gpu_enqueues++;
+#endif
 #ifdef _WIN32
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
 	gs_texture_release_sync(tf.tex, ++tf.lock_key);
@@ -552,13 +613,38 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 	gs_enable_depth_test(false);
 	gs_set_cull_mode(GS_NEITHER);
 
+	gs_texture_t *source = video->render_texture;
+#ifdef __ANDROID__
+	video->android_borrowed_mix = NULL;
+	video->android_borrowed_slot = -1;
+	size_t reuse_idx;
+	if (gpu_active && !raw_active && android_can_borrow_canvas(video) &&
+	    can_reuse_mix_texture(video, &reuse_idx)) {
+		struct obs_core_video_mix *donor = obs->video.mixes.array[reuse_idx];
+		source = donor->render_texture;
+		video->android_borrowed_mix = donor;
+		video->android_borrowed_slot = donor->android_cur_canvas_slot;
+		video->texture_rendered = false;
+		video->android_rgb_stats.canvas_borrows++;
+		video->android_rgb_stats.win_canvas_borrows++;
+	} else {
+		android_prepare_canvas_ring_slot(video);
+		source = video->render_texture;
+		render_main_texture(video);
+	}
+#else
 	render_main_texture(video);
+#endif
 
 	if (raw_active || gpu_active) {
+#ifdef __ANDROID__
+		if (android_should_skip_divided_frame(video, raw_active, gpu_active))
+			goto end_scene;
+#endif
 		gs_texture_t *const *convert_textures = video->convert_textures;
 		gs_stagesurf_t *const *copy_surfaces = video->copy_surfaces[cur_texture];
 		size_t channel_count = NUM_CHANNELS;
-		gs_texture_t *output_texture = render_output_texture(video);
+		gs_texture_t *output_texture = render_output_texture(video, source);
 		video->rgb_encode_texture = output_texture;
 
 		if (gpu_active) {
@@ -577,12 +663,19 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 			output_gpu_encoders(video, raw_active);
 		}
 
+#ifdef __ANDROID__
+		if (raw_active && !android_prepare_rgb_readback(video))
+			raw_active = false;
+#endif
 		if (raw_active) {
 			stage_output_texture(video, cur_texture, convert_textures, output_texture, copy_surfaces,
 					     channel_count);
 		}
 	}
 
+#ifdef __ANDROID__
+end_scene:
+#endif
 	gs_set_render_target(NULL, NULL);
 	gs_enable_blending(true);
 
@@ -924,11 +1017,30 @@ static inline void output_frame(struct obs_core_video_mix *video)
 
 static inline void output_frames(void)
 {
+#ifdef __ANDROID__
+	const bool any_display_active = android_has_active_display();
+	pthread_mutex_lock(&obs->data.draw_callbacks_mutex);
+	const bool any_callbacks_active = (obs->data.draw_callbacks.num > 0 || obs->data.rendered_callbacks.num > 0);
+	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
+#endif
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
 		if (mix->view) {
+#ifdef __ANDROID__
+			if (!android_mix_has_consumers(mix, i, any_display_active, any_callbacks_active)) {
+				mix->texture_rendered = false;
+				mix->android_cur_canvas_slot = -1;
+				mix->android_rgb_stats.idle_skips++;
+				mix->android_rgb_stats.win_idle_skips++;
+				android_mix_stats_maybe_flush(mix, i, mix->raw_was_active, mix->gpu_was_active);
+				continue;
+			}
+#endif
 			output_frame(mix);
+#ifdef __ANDROID__
+			android_mix_stats_maybe_flush(mix, i, mix->raw_was_active, mix->gpu_was_active);
+#endif
 		} else {
 			obs->video.mixes.array[i] = NULL;
 			obs_free_video_mix(mix);
