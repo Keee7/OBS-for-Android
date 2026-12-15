@@ -771,10 +771,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	installEventFilter(new SettingsEventFilter());
 
+#ifndef __ANDROID__
 	LoadColorRanges();
 	LoadColorSpaces();
 	LoadColorFormats();
 	LoadFormats();
+#endif
 
 	auto ReloadAudioSources = [](void *data, calldata_t *param) {
 		auto settings = static_cast<OBSBasicSettings *>(data);
@@ -808,10 +810,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	};
 	hotkeyUnregistered.Connect(obs_get_signal_handler(), "hotkey_unregister", ReloadHotkeysIgnore, this);
 
+#ifndef __ANDROID__
 	FillSimpleRecordingValues();
 	if (obs_audio_monitoring_available()) {
 		FillAudioMonitoringDevices();
 	}
+#endif
 
 	connect(ui->channelSetup, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::SurroundWarning);
 	connect(ui->channelSetup, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::SpeakerLayoutChanged);
@@ -887,6 +891,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	connectScaleFilter(ui->advOutRescaleFilter, ui->advOutRescale);
 	connectScaleFilter(ui->advOutRecRescaleFilter, ui->advOutRecRescale);
 
+#ifndef __ANDROID__
 	// Get Bind to IP Addresses
 	OBSProperties ppts = obs_get_output_properties("rtmp_output");
 	obs_property_t *p = obs_properties_get(ppts, "bind_ip");
@@ -909,12 +914,18 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 		ui->ipFamily->addItem(QT_UTF8(name), val);
 	}
+#endif
 
 	ui->multitrackVideoNoticeBox->setVisible(false);
 
+#ifdef __ANDROID__
+	savedTheme = App()->GetTheme();
+	LoadGeneralSettings();
+#else
 	InitStreamPage();
 	InitAppearancePage();
 	LoadSettings(false);
+#endif
 
 	ui->advOutTrack1->setAccessibleName(QTStr("Basic.Settings.Output.Adv.Audio.Track1"));
 	ui->advOutTrack2->setAccessibleName(QTStr("Basic.Settings.Output.Adv.Audio.Track2"));
@@ -964,18 +975,22 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->simpleOutRecAEncoder->setPlaceholderText(QTStr("CodecCompat.CodecPlaceholder"));
 	ui->simpleOutRecFormat->setPlaceholderText(QTStr("CodecCompat.ContainerPlaceholder"));
 
+#ifndef __ANDROID__
 	SimpleRecordingQualityChanged();
 	AdvOutSplitFileChanged();
 	AdvOutRecCheckCodecs();
 	AdvOutRecCheckWarnings();
+#endif
 
 	UpdateAutomaticReplayBufferCheckboxes();
 
 	App()->DisableHotkeys();
 
+#ifndef __ANDROID__
 	channelIndex = ui->channelSetup->currentIndex();
 	sampleRateIndex = ui->sampleRate->currentIndex();
 	llBufferingEnabled = ui->lowLatencyBuffering->isChecked();
+#endif
 
 	QRegularExpression rx("\\d{1,5}x\\d{1,5}");
 	QValidator *validator = new QRegularExpressionValidator(rx, this);
@@ -993,8 +1008,10 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	connect(ui->advOutRecAEncoder, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::AdvAudioEncodersChanged);
 
+#ifndef __ANDROID__
 	UpdateAudioWarnings();
 	UpdateAdvNetworkGroup();
+#endif
 
 	ui->audioMsg->setVisible(false);
 	ui->advancedMsg->setVisible(false);
@@ -1004,12 +1021,243 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 OBSBasicSettings::~OBSBasicSettings()
 {
 	delete ui->filenameFormatting->completer();
+#ifdef __ANDROID__
+	FinishAndroidReuse();
+#else
 	main->EnableOutputs(true);
 
 	App()->UpdateHotkeyFocusSetting();
 
 	EnableThreadedMessageBoxes(false);
+#endif
 }
+
+#ifdef __ANDROID__
+void OBSBasicSettings::EnsureAndroidAppearanceLoaded()
+{
+	if (appearancePageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	if (!appearancePageInitialized) {
+		appearancePageInitialized = true;
+		InitAppearancePage();
+	}
+	appearancePageLoaded = true;
+	LoadAppearanceSettings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidVideoLoaded()
+{
+	if (videoPageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	videoPageLoaded = true;
+	LoadVideoSettings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidAdvancedLoaded()
+{
+	if (advancedPageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	if (!advancedOptionsInitialized) {
+		advancedOptionsInitialized = true;
+		LoadColorRanges();
+		LoadColorSpaces();
+		LoadColorFormats();
+
+		OBSProperties ppts = obs_get_output_properties("rtmp_output");
+		obs_property_t *p = obs_properties_get(ppts, "bind_ip");
+		size_t count = obs_property_list_item_count(p);
+		for (size_t i = 0; i < count; i++) {
+			const char *name = obs_property_list_item_name(p, i);
+			const char *val = obs_property_list_item_string(p, i);
+			ui->bindToIP->addItem(QT_UTF8(name), val);
+		}
+
+		p = obs_properties_get(ppts, "ip_family");
+		count = obs_property_list_item_count(p);
+		for (size_t i = 0; i < count; i++) {
+			const char *name = obs_property_list_item_name(p, i);
+			const char *val = obs_property_list_item_string(p, i);
+			ui->ipFamily->addItem(QT_UTF8(name), val);
+		}
+	}
+	advancedPageLoaded = true;
+	LoadAdvancedSettings();
+	loading = true;
+	UpdateAdvNetworkGroup();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidStreamAndOutputLoaded()
+{
+	if (streamOutputLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	EnsureAndroidVideoLoaded();
+	EnsureAndroidAdvancedLoaded();
+	loading = true;
+	if (!formatsLoaded) {
+		formatsLoaded = true;
+		LoadFormats();
+	}
+	if (!simpleRecValuesFilled) {
+		simpleRecValuesFilled = true;
+		FillSimpleRecordingValues();
+	}
+	if (!streamPageInitialized) {
+		streamPageInitialized = true;
+		InitStreamPage();
+	}
+	streamOutputLoaded = true;
+	LoadStream1Settings();
+	LoadOutputSettings();
+	loading = true;
+	UpdateAndroidHevcMain10Options();
+	AdvOutSplitFileChanged();
+	AdvOutRecCheckCodecs();
+	AdvOutRecCheckWarnings();
+	loading = prevLoading;
+	SimpleRecordingQualityChanged();
+	UpdateStreamDelayEstimate();
+	AdvReplayBufferChanged();
+	UpdateAutomaticReplayBufferCheckboxes();
+}
+
+void OBSBasicSettings::EnsureAndroidAudioLoaded()
+{
+	if (audioPageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	if (!audioMonitoringFilled && obs_audio_monitoring_available()) {
+		audioMonitoringFilled = true;
+		FillAudioMonitoringDevices();
+	}
+	audioPageLoaded = true;
+	audioSourcesLoaded = true;
+	LoadAudioSettings();
+	loading = true;
+	channelIndex = ui->channelSetup->currentIndex();
+	sampleRateIndex = ui->sampleRate->currentIndex();
+	llBufferingEnabled = ui->lowLatencyBuffering->isChecked();
+	UpdateAudioWarnings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidA11yLoaded()
+{
+	if (a11yPageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	a11yPageLoaded = true;
+	LoadA11ySettings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
+{
+	switch (row) {
+	case Pages::APPEARANCE:
+		EnsureAndroidAppearanceLoaded();
+		break;
+	case Pages::STREAM:
+		EnsureAndroidStreamAndOutputLoaded();
+		break;
+	case Pages::OUTPUT:
+		if (!streamOutputLoaded) {
+			advEncoderPropsLoaded = true;
+			EnsureAndroidStreamAndOutputLoaded();
+		} else if (!advEncoderPropsLoaded) {
+			advEncoderPropsLoaded = true;
+			const bool prevLoading = loading;
+			loading = true;
+			LoadAdvOutputStreamingEncoderProperties();
+			LoadAdvOutputRecordingEncoderProperties();
+			loading = prevLoading;
+			UpdateMultitrackVideo();
+			UpdateStreamDelayEstimate();
+			AdvReplayBufferChanged();
+		}
+		break;
+	case Pages::AUDIO:
+		EnsureAndroidAudioLoaded();
+		break;
+	case Pages::VIDEO:
+		EnsureAndroidVideoLoaded();
+		break;
+	case Pages::ACCESSIBILITY:
+		EnsureAndroidA11yLoaded();
+		break;
+	case Pages::ADVANCED:
+		EnsureAndroidAdvancedLoaded();
+		break;
+	default:
+		break;
+	}
+}
+
+void OBSBasicSettings::PrepareForAndroidReuse()
+{
+	if (!reuseSessionActive) {
+		reuseSessionActive = true;
+		main->EnableOutputs(false);
+		App()->DisableHotkeys();
+		EnableThreadedMessageBoxes(true);
+	}
+	sessionModified = false;
+	savedTheme = App()->GetTheme();
+
+	loading = true;
+	pageIndex = Pages::GENERAL;
+	ui->listWidget->setCurrentRow(Pages::GENERAL);
+	ui->settingsPages->setCurrentIndex(Pages::GENERAL);
+
+	appearancePageLoaded = false;
+	streamOutputLoaded = false;
+	audioPageLoaded = false;
+	audioSourcesLoaded = false;
+	videoPageLoaded = false;
+	a11yPageLoaded = false;
+	advancedPageLoaded = false;
+	advEncoderPropsLoaded = false;
+	hotkeysLoaded = false;
+
+	delete streamEncoderProps;
+	streamEncoderProps = nullptr;
+	delete recordEncoderProps;
+	recordEncoderProps = nullptr;
+
+	LoadGeneralSettings();
+	ClearChanged();
+	UpdateAutomaticReplayBufferCheckboxes();
+}
+
+void OBSBasicSettings::FinishAndroidReuse()
+{
+	if (!reuseSessionActive) {
+		return;
+	}
+	reuseSessionActive = false;
+	main->EnableOutputs(true);
+	App()->UpdateHotkeyFocusSetting();
+	EnableThreadedMessageBoxes(false);
+}
+#endif
 
 void OBSBasicSettings::SaveCombo(QComboBox *widget, const char *section, const char *value)
 {
@@ -4006,6 +4254,9 @@ void OBSBasicSettings::SaveSettings()
 {
 	bool resetOutputs = outputsChanged;
 #ifdef __ANDROID__
+	if (Changed()) {
+		sessionModified = true;
+	}
 	const auto oldColorSpace = OBSAndroidVideoColorSpace();
 	const auto oldColorRange = OBSAndroidVideoColorRange();
 #endif
@@ -4145,6 +4396,11 @@ bool OBSBasicSettings::QueryChanges()
 
 bool OBSBasicSettings::QueryAllowedToClose()
 {
+#ifdef __ANDROID__
+	if (!streamOutputLoaded) {
+		return true;
+	}
+#endif
 	bool simple = (ui->outputMode->currentIndex() == 0);
 
 	bool invalidEncoder = false;
@@ -4246,21 +4502,7 @@ void OBSBasicSettings::on_listWidget_itemSelectionChanged()
 		QTimer::singleShot(1, this, [&]() { LoadHotkeySettings(); });
 	}
 #ifdef __ANDROID__
-	if (!advEncoderPropsLoaded && row == Pages::OUTPUT) {
-		advEncoderPropsLoaded = true;
-		const bool prevLoading = loading;
-		loading = true;
-		LoadAdvOutputStreamingEncoderProperties();
-		LoadAdvOutputRecordingEncoderProperties();
-		loading = prevLoading;
-		UpdateMultitrackVideo();
-		UpdateStreamDelayEstimate();
-		AdvReplayBufferChanged();
-	}
-	if (!audioSourcesLoaded && row == Pages::AUDIO) {
-		audioSourcesLoaded = true;
-		LoadAudioSources();
-	}
+	EnsureAndroidPageLoaded(row);
 #endif
 
 	pageIndex = row;
@@ -4303,7 +4545,12 @@ void OBSBasicSettings::on_buttonBox_clicked(QAbstractButton *button)
 
 	if (val == QDialogButtonBox::AcceptRole || val == QDialogButtonBox::RejectRole) {
 		if (val == QDialogButtonBox::RejectRole) {
-			if (savedTheme != App()->GetTheme()) {
+#ifdef __ANDROID__
+			if (Changed()) {
+				sessionModified = true;
+			}
+#endif
+			if (savedTheme && savedTheme != App()->GetTheme()) {
 				App()->SetTheme(savedTheme->id);
 			}
 		}
@@ -5287,7 +5534,7 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 void OBSBasicSettings::UpdateStreamDelayEstimate()
 {
 #ifdef __ANDROID__
-	if (loading) {
+	if (loading || !streamOutputLoaded || !advancedPageLoaded) {
 		return;
 	}
 #endif
@@ -5612,6 +5859,17 @@ void OBSBasicSettings::SimpleStreamingEncoderChanged()
 
 void OBSBasicSettings::UpdateAutomaticReplayBufferCheckboxes()
 {
+#ifdef __ANDROID__
+	if (!streamOutputLoaded) {
+		const char *mode = config_get_string(main->Config(), "Output", "Mode");
+		const bool adv = astrcmpi(mode, "Advanced") == 0;
+		const bool state = adv ? config_get_bool(main->Config(), "AdvOut", "RecRB")
+				       : config_get_bool(main->Config(), "SimpleOutput", "RecRB");
+		ui->replayWhileStreaming->setEnabled(state);
+		ui->keepReplayStreamStops->setEnabled(state && ui->replayWhileStreaming->isChecked());
+		return;
+	}
+#endif
 	bool state = false;
 	switch (ui->outputMode->currentIndex()) {
 	case 0: {

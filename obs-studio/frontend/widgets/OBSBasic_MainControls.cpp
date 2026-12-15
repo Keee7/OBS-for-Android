@@ -254,10 +254,56 @@ void OBSBasic::on_action_Settings_triggered()
 
 	settings_already_executing = true;
 
+#ifdef __ANDROID__
+	struct AndroidCachedSettings {
+		QPointer<OBSBasicSettings> dialog;
+		OBSBasic *owner = nullptr;
+		std::string profileName;
+		std::string locale;
+		const OBSTheme *theme = nullptr;
+		bool videoActive = false;
+		bool replayActive = false;
+	};
+	static AndroidCachedSettings cache;
+
+	const std::string curProfile = GetCurrentProfile().name;
+	const std::string curLocale = App()->GetLocale() ? App()->GetLocale() : "";
+	const OBSTheme *curTheme = App()->GetTheme();
+	const bool curVideoActive = obs_video_active();
+	const bool curReplayActive = obs_frontend_replay_buffer_active();
+
+	const bool canReuse = cache.dialog && cache.owner == this && cache.profileName == curProfile &&
+			      cache.locale == curLocale && cache.theme == curTheme &&
+			      cache.videoActive == curVideoActive && cache.replayActive == curReplayActive;
+
+	if (!canReuse) {
+		delete cache.dialog;
+		cache.dialog = new OBSBasicSettings(this);
+		cache.owner = this;
+		cache.profileName = curProfile;
+		cache.locale = curLocale;
+		cache.theme = curTheme;
+		cache.videoActive = curVideoActive;
+		cache.replayActive = curReplayActive;
+	} else {
+		cache.dialog->PrepareForAndroidReuse();
+	}
+
+	cache.dialog->exec();
+
+	if (cache.dialog) {
+		const bool invalidate = restart || cache.dialog->WasModifiedDuringSession();
+		cache.dialog->FinishAndroidReuse();
+		if (invalidate) {
+			delete cache.dialog;
+		}
+	}
+#else
 	{
 		OBSBasicSettings settings(this);
 		settings.exec();
 	}
+#endif
 
 	settings_already_executing = false;
 

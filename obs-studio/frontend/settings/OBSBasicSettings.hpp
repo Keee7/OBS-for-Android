@@ -101,8 +101,30 @@ private:
 	QPointer<QLabel> simpleOutRecWarning;
 #ifdef __ANDROID__
 	QPointer<QLabel> simpleOutRecRateInfo;
+	bool appearancePageInitialized = false;
+	bool appearancePageLoaded = false;
+	bool streamPageInitialized = false;
+	bool streamOutputLoaded = false;
+	bool formatsLoaded = false;
+	bool simpleRecValuesFilled = false;
+	bool audioPageLoaded = false;
+	bool audioMonitoringFilled = false;
+	bool videoPageLoaded = false;
+	bool a11yPageLoaded = false;
+	bool advancedOptionsInitialized = false;
+	bool advancedPageLoaded = false;
 	bool advEncoderPropsLoaded = false;
 	bool audioSourcesLoaded = false;
+	bool reuseSessionActive = true;
+	bool sessionModified = false;
+
+	void EnsureAndroidAppearanceLoaded();
+	void EnsureAndroidVideoLoaded();
+	void EnsureAndroidStreamAndOutputLoaded();
+	void EnsureAndroidAudioLoaded();
+	void EnsureAndroidA11yLoaded();
+	void EnsureAndroidAdvancedLoaded();
+	void EnsureAndroidPageLoaded(int row);
 #endif
 
 	QHash<QString, QString> softwarePresets;
@@ -472,6 +494,11 @@ protected:
 public:
 	OBSBasicSettings(QWidget *parent);
 	~OBSBasicSettings();
+#ifdef __ANDROID__
+	void PrepareForAndroidReuse();
+	void FinishAndroidReuse();
+	bool WasModifiedDuringSession() const { return sessionModified || Changed(); }
+#endif
 
 	inline const QIcon &GetHotkeyConflictIcon() const { return hotkeyConflictIcon; }
 };
