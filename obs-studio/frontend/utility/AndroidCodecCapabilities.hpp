@@ -33,6 +33,9 @@ bool OBSAndroidCbrEncoderAvailable(const char *id);
 bool OBSAndroidHevcMain10Available(bool pq, bool cbr);
 int OBSAndroidMaxEncoderInstances(const char *mime, bool p010 = false);
 bool OBSAndroidEncoderBitrateRange(const char *mime, bool p010, int &minKbps, int &maxKbps);
+bool OBSAndroidDecoderAvailable(const char *mime);
+bool OBSAndroidEncoderSizeAndRateSupported(const char *mime, uint32_t width, uint32_t height, uint32_t fpsNum,
+					   uint32_t fpsDen, bool p010 = false);
 OBSAndroidSimpleRecordingPlan OBSAndroidPlanSimpleRecording(const char *encoderId, uint32_t width, uint32_t height,
 							    uint32_t fpsNum, uint32_t fpsDen, video_colorspace space,
 							    bool ultraHq);

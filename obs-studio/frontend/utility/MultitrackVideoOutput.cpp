@@ -374,7 +374,7 @@ void MultitrackVideoOutput::PrepareStreaming(
 	const QString &stream_key, const char *audio_encoder_id, std::optional<uint32_t> maximum_aggregate_bitrate,
 	std::optional<uint32_t> maximum_video_tracks, std::optional<std::string> custom_config,
 	obs_data_t *dump_stream_to_file_config, size_t main_audio_mixer, std::optional<size_t> vod_track_mixer,
-	std::optional<bool> use_rtmps, std::optional<QString> extra_canvas)
+	std::optional<bool> use_rtmps, std::optional<QString> extra_canvas, bool desktop_equivalence)
 {
 	{
 		const std::lock_guard<std::mutex> current_lock{current_mutex};
@@ -456,7 +456,7 @@ void MultitrackVideoOutput::PrepareStreaming(
 		if (hasAutoConfigUrl) {
 			auto go_live_post = constructGoLivePost(stream_key, maximum_aggregate_bitrate,
 								maximum_video_tracks, vod_track_mixer.has_value(),
-								canvases);
+								canvases, desktop_equivalence);
 
 			go_live_config =
 				DownloadGoLiveConfig(parent, auto_config_url, go_live_post, multitrack_video_name);

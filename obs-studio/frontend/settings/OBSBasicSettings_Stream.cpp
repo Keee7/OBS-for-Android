@@ -200,6 +200,11 @@ void OBSBasicSettings::LoadStream1Settings()
 		}
 	}
 
+#ifdef __ANDROID__
+	ui->multitrackVideoDesktopEquivalence->setChecked(
+		config_get_bool(main->Config(), "Stream1", "MultitrackVideoDesktopEquivalence"));
+#endif
+
 	UpdateServerList();
 
 	if (is_rtmp_common) {
@@ -377,6 +382,9 @@ void OBSBasicSettings::SaveStream1Settings()
 	SaveCheckBox(ui->multitrackVideoConfigOverrideEnable, "Stream1", "MultitrackVideoConfigOverrideEnabled");
 	SaveText(ui->multitrackVideoConfigOverride, "Stream1", "MultitrackVideoConfigOverride");
 	SaveComboData(ui->multitrackVideoAdditionalCanvas, "Stream1", "MultitrackExtraCanvas");
+#ifdef __ANDROID__
+	SaveCheckBox(ui->multitrackVideoDesktopEquivalence, "Stream1", "MultitrackVideoDesktopEquivalence");
+#endif
 
 	if (oldMultitrackVideoSetting != ui->enableMultitrackVideo->isChecked() ||
 	    oldWHIPSimulcastTotalLayers != ui->whipSimulcastTotalLayers->value()) {

@@ -182,8 +182,13 @@ bool AutoConfigStreamPage::validatePage()
 		if (wiz->testMultitrackVideo) {
 			std::vector<OBSCanvasAutoRelease> canvases;
 			canvases.emplace_back(obs_get_main_canvas());
+			bool desktopEquivalence = false;
+#ifdef __ANDROID__
+			desktopEquivalence = config_get_bool(OBSBasic::Get()->Config(), "Stream1",
+							     "MultitrackVideoDesktopEquivalence");
+#endif
 			auto postData = constructGoLivePost(QString::fromStdString(wiz->key), std::nullopt,
-							    std::nullopt, false, canvases);
+							    std::nullopt, false, canvases, desktopEquivalence);
 
 			OBSDataAutoRelease service_settings = obs_service_get_settings(service);
 			auto multitrack_video_name = QTStr("Basic.Settings.Stream.MultitrackVideoLabel");

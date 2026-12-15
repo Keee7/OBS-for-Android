@@ -814,6 +814,9 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_bool(activeConfiguration, "Stream1", "EnableMultitrackVideo", false);
 	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoMaximumAggregateBitrateAuto", true);
 	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoMaximumVideoTracksAuto", true);
+#ifdef __ANDROID__
+	config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoDesktopEquivalence", false);
+#endif
 
 	const std::string defaultVideoSavePath = GetDefaultVideoSavePath();
 	config_set_default_string(activeConfiguration, "SimpleOutput", "FilePath", defaultVideoSavePath.c_str());

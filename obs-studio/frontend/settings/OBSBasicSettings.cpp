@@ -463,6 +463,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->multitrackVideoConfigOverrideEnable,        CHECK_CHANGED,  STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoConfigOverride,              TEXT_CHANGED,   STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoAdditionalCanvas,            COMBO_CHANGED,   STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoDesktopEquivalence,          CHECK_CHANGED,   STREAM1_CHANGED);
 	HookWidget(ui->outputMode,           COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutputPath,     EDIT_CHANGED,   OUTPUTS_CHANGED);
 	HookWidget(ui->simpleNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
@@ -917,6 +918,10 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 #endif
 
 	ui->multitrackVideoNoticeBox->setVisible(false);
+#ifndef __ANDROID__
+	ui->multitrackVideoDesktopEquivalence->setVisible(false);
+	ui->multitrackVideoDesktopEquivalenceHelp->setVisible(false);
+#endif
 
 #ifdef __ANDROID__
 	savedTheme = App()->GetTheme();
@@ -6797,6 +6802,15 @@ void OBSBasicSettings::UpdateMultitrackVideo()
 	ui->multitrackVideoMaximumVideoTracks->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked() &&
 							  !ui->multitrackVideoMaximumVideoTracksAuto->isChecked());
 	ui->multitrackVideoAdditionalCanvas->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
+#ifdef __ANDROID__
+	SetHelpButton(ui->multitrackVideoDesktopEquivalenceHelp,
+		      QTStr("Basic.Settings.Stream.MultitrackVideoDesktopEquivalence"),
+		      QTStr("Basic.Settings.Stream.MultitrackVideoDesktopEquivalence.Note"), App()->IsThemeDark());
+	ui->multitrackVideoDesktopEquivalence->setVisible(available);
+	ui->multitrackVideoDesktopEquivalenceHelp->setVisible(available);
+	ui->multitrackVideoDesktopEquivalence->setEnabled(toggle_available && ui->enableMultitrackVideo->isChecked());
+	ui->multitrackVideoDesktopEquivalenceHelp->setEnabled(true);
+#endif
 
 	ui->multitrackVideoStreamDumpEnable->setVisible(available && IsCustomService());
 	ui->multitrackVideoConfigOverrideEnable->setVisible(available && IsCustomService());

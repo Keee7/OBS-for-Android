@@ -12,7 +12,7 @@ extern volatile bool recording_active;
 
 GoLiveApi::PostData constructGoLivePost(QString streamKey, const std::optional<uint64_t> &maximum_aggregate_bitrate,
 					const std::optional<uint32_t> &maximum_video_tracks, bool vod_track_enabled,
-					const std::vector<OBSCanvasAutoRelease> &canvases)
+					const std::vector<OBSCanvasAutoRelease> &canvases, bool desktop_equivalence)
 {
 	GoLiveApi::PostData post_data{};
 	post_data.service = "IVS";
@@ -85,7 +85,13 @@ GoLiveApi::PostData constructGoLivePost(QString streamKey, const std::optional<u
 		preferences.maximum_video_tracks =
 			std::min(*android_max_tracks, static_cast<uint32_t>(MAX_OUTPUT_VIDEO_ENCODERS));
 	}
+	/* Experimental opt-in capability equivalence; disabled by default.
+	 * Use at your own risk — this project assumes no responsibility for service policy results. */
+	if (desktop_equivalence) {
+		ApplyAndroidDesktopEquivalence(post_data);
+	}
 #else
+	UNUSED_PARAMETER(desktop_equivalence);
 	if (maximum_video_tracks.has_value()) {
 		/* Cap to maximum supported number of output encoders. */
 		preferences.maximum_video_tracks =

@@ -39,6 +39,7 @@ class QLayout;
 class QString;
 class QLabel;
 class QToolBar;
+class QToolButton;
 
 class OBSMessageBox : QObject {
 	Q_OBJECT
@@ -56,6 +57,7 @@ public:
 };
 
 void SetLabelHelp(QLabel *label, const QString &title, const QString &description, bool darkTheme);
+void SetHelpButton(QToolButton *button, const QString &title, const QString &description, bool darkTheme);
 
 void OBSErrorBox(QWidget *parent, const char *msg, ...);
 

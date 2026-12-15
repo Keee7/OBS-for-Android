@@ -121,6 +121,53 @@ public final class ObsCodecCapabilities {
         return false;
     }
 
+    public static synchronized boolean hasHardwareDecoder(String mime) {
+        if (mime == null || mime.isEmpty() || Build.VERSION.SDK_INT < 29) return false;
+        if (codecs == null) codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        for (MediaCodecInfo info : codecs) {
+            if (info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly() || info.isAlias()) continue;
+            for (String type : info.getSupportedTypes()) {
+                if (!mime.equalsIgnoreCase(type)) continue;
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
+                    if (caps != null && caps.getVideoCapabilities() != null) return true;
+                } catch (IllegalArgumentException | SecurityException e) {
+                    Log.w(TAG, "Ignoring decoder " + info.getName(), e);
+                }
+            }
+        }
+        return false;
+    }
+
+    public static synchronized boolean supportsHardwareEncoderSizeAndRate(String mime, int width, int height,
+            double fps, boolean p010) {
+        if (mime == null || mime.isEmpty() || Build.VERSION.SDK_INT < 29 || width <= 0 || height <= 0
+                || !Double.isFinite(fps) || fps <= 0 || (p010 && Build.VERSION.SDK_INT < 33))
+            return false;
+        int profile = (p010 && "video/hevc".equalsIgnoreCase(mime))
+            ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            : encoderProfile(mime);
+        if (profile < 0) return false;
+        if (codecs == null) codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        for (MediaCodecInfo info : codecs) {
+            if (!info.isEncoder() || !info.isHardwareAccelerated() || info.isSoftwareOnly() || info.isAlias()) continue;
+            for (String type : info.getSupportedTypes()) {
+                if (!mime.equalsIgnoreCase(type)) continue;
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
+                    if (!supportsEncoderProfile(caps, profile, p010, !p010)) continue;
+                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                    if (video != null && (video.areSizeAndRateSupported(width, height, fps)
+                            || video.areSizeAndRateSupported(height, width, fps)))
+                        return true;
+                } catch (IllegalArgumentException | SecurityException e) {
+                    Log.w(TAG, "Ignoring codec " + info.getName(), e);
+                }
+            }
+        }
+        return false;
+    }
+
     public static String[] findAvcEncoders(int width, int height, double fps) {
         return findEncoders("video/avc", width, height, fps, 0);
     }

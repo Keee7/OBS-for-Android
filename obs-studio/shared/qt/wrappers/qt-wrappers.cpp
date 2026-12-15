@@ -22,6 +22,7 @@
 #include <QLayout>
 #include <QComboBox>
 #include <QMessageBox>
+#include <QToolButton>
 #include <QDataStream>
 #include <QKeyEvent>
 #include <QFileDialog>
@@ -208,6 +209,38 @@ void SetLabelHelp(QLabel *label, const QString &title, const QString &descriptio
 #endif
 	label->setText(QStringLiteral("<html>%1 %2</html>").arg(title.toHtmlEscaped(), image));
 	label->setToolTip(description);
+}
+
+void SetHelpButton(QToolButton *button, const QString &title, const QString &description, bool darkTheme)
+{
+	if (!button)
+		return;
+	const QIcon icon(darkTheme ? ":/res/images/help_light.svg" : ":/res/images/help.svg");
+	button->setIcon(icon);
+	button->setIconSize(QSize(16, 16));
+	button->setMinimumSize(QSize(28, 28));
+	button->setAutoRaise(true);
+	button->setFocusPolicy(Qt::StrongFocus);
+	button->setStyleSheet(QStringLiteral(
+		"QToolButton, QToolButton:hover, QToolButton:focus, QToolButton:pressed, QToolButton:disabled {"
+		"  background-color: transparent;"
+		"  background: transparent;"
+		"  border: none;"
+		"  padding: 0px;"
+		"  margin: 0px;"
+		"}"));
+	button->setAccessibleName(title);
+	button->setAccessibleDescription(description);
+	button->setToolTip(description);
+#ifdef __ANDROID__
+	if (!button->property("obsHelpConnected").toBool()) {
+		QObject::connect(button, &QToolButton::clicked, button, [button] {
+			if (!button->toolTip().isEmpty())
+				OBSMessageBox::showHelp(button->window(), button->accessibleName(), button->toolTip());
+		});
+		button->setProperty("obsHelpConnected", true);
+	}
+#endif
 }
 
 uint32_t TranslateQtKeyboardEventModifiers(Qt::KeyboardModifiers mods)

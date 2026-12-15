@@ -728,6 +728,46 @@ bool OBSAndroidEncoderBitrateRange(const char *mime, bool p010, int &minKbps, in
 	return true;
 }
 
+bool OBSAndroidDecoderAvailable(const char *mime)
+{
+	if (!mime || !*mime)
+		return false;
+	QJniEnvironment env;
+	if (!env.isValid())
+		return false;
+	const auto jmime = QJniObject::fromString(QString::fromUtf8(mime));
+	const jboolean ok = QJniObject::callStaticMethod<jboolean>(
+		"com/obsproject/studio/ObsCodecCapabilities", "hasHardwareDecoder",
+		"(Ljava/lang/String;)Z", jmime.object<jstring>());
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		return false;
+	}
+	return ok;
+}
+
+bool OBSAndroidEncoderSizeAndRateSupported(const char *mime, uint32_t width, uint32_t height, uint32_t fpsNum,
+					   uint32_t fpsDen, bool p010)
+{
+	if (!mime || !*mime || !width || !height || !fpsNum || !fpsDen)
+		return false;
+	QJniEnvironment env;
+	if (!env.isValid())
+		return false;
+	const auto jmime = QJniObject::fromString(QString::fromUtf8(mime));
+	const jboolean ok = QJniObject::callStaticMethod<jboolean>(
+		"com/obsproject/studio/ObsCodecCapabilities", "supportsHardwareEncoderSizeAndRate",
+		"(Ljava/lang/String;IIDZ)Z", jmime.object<jstring>(), jint(width), jint(height),
+		jdouble(fpsNum) / double(fpsDen), jboolean(p010));
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		return false;
+	}
+	return ok;
+}
+
 void OBSAndroidRegisterCodecQuery()
 {
 	obsAndroidRegisterLibobsJniContext();

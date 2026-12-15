@@ -342,35 +342,20 @@ QWidget *OBSPropertiesView::NewWidget(obs_property_t *prop, Sender *widget, void
 
 static QWidget *CreatePropertyHelp(QWidget *parent, const char *title, const char *description)
 {
-	const QIcon icon(obs_frontend_is_theme_dark() ? ":/res/images/help_light.svg" : ":/res/images/help.svg");
 	const QString text = QT_UTF8(description);
 #ifdef __ANDROID__
 	auto *help = new QToolButton(parent);
-	const QString label = QT_UTF8(title);
 	help->setObjectName(QStringLiteral("propertyHelpButton"));
-	help->setIconSize(QSize(16, 16));
-	help->setMinimumSize(QSize(28, 28));
-	help->setAutoRaise(true);
-	help->setFocusPolicy(Qt::StrongFocus);
-	help->setStyleSheet(QStringLiteral(
-		"QToolButton, QToolButton:hover, QToolButton:focus, QToolButton:pressed, QToolButton:disabled {"
-		"  background-color: transparent;"
-		"  background: transparent;"
-		"  border: none;"
-		"  padding: 0px;"
-		"  margin: 0px;"
-		"}"));
-	help->setAccessibleName(label);
-	help->setAccessibleDescription(text);
-	QObject::connect(help, &QToolButton::clicked, help,
-			 [help, label, text] { OBSMessageBox::showHelp(help->window(), label, text); });
+	SetHelpButton(help, QT_UTF8(title), text, obs_frontend_is_theme_dark());
+	return help;
 #else
 	UNUSED_PARAMETER(title);
+	const QIcon icon(obs_frontend_is_theme_dark() ? ":/res/images/help_light.svg" : ":/res/images/help.svg");
 	auto *help = new IconLabel(parent);
-#endif
 	help->setIcon(icon);
 	help->setToolTip(text);
 	return help;
+#endif
 }
 
 QWidget *OBSPropertiesView::AddCheckbox(obs_property_t *prop)

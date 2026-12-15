@@ -536,6 +536,11 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 		extraCanvasUUID = uuid;
 	}
 
+	bool desktop_equivalence = false;
+#ifdef __ANDROID__
+	desktop_equivalence = config_get_bool(main->Config(), "Stream1", "MultitrackVideoDesktopEquivalence");
+#endif
+
 	OBSDataAutoRelease settings = obs_service_get_settings(service);
 	QString key = obs_data_get_string(settings, "key");
 
@@ -616,7 +621,7 @@ std::shared_future<void> BasicOutputHandler::SetupMultitrackVideo(obs_service_t 
 							  audio_encoder_id.c_str(), maximum_aggregate_bitrate,
 							  maximum_video_tracks, custom_config, stream_dump_config,
 							  main_audio_mixer, vod_track_mixer, use_rtmps,
-							  extraCanvasUUID);
+							  extraCanvasUUID, desktop_equivalence);
 		} catch (const MultitrackVideoError &error_) {
 			error.emplace(error_);
 		}
