@@ -215,4 +215,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
   ```
 * **Windows 旧前缀**：使用 [scripts/build-deps-windows.sh](scripts/build-deps-windows.sh) 重编 `aom` 与 `ffmpeg`，并在 `SOURCES_ROOT` 下准备好 [deps-android/versions.sh](deps-android/versions.sh) 中列出的 `mbedtls`、`srt`、`cJSON`、`librist`、`libxml2` 源码包。
 
+* **Android Main10 软件编码所需的多位深 `x265`**：FFmpeg 的 Android `libx265` 封装需要同时导出 8-bit 与 10-bit API 入口的 `x265` 静态库。CMake configure 会检查所选 `libx265.a` 的符号，缺少任一入口（例如仅含 8-bit 的旧预编译前缀）会直接失败。Windows 上可用 [scripts/build-deps-windows.sh](scripts/build-deps-windows.sh) 的 `x265` 目标生成 8+10-bit 多库合一归档。为避免修改其他工作区共享的前缀，可先复制一份完整依赖前缀到当前 checkout 隔离的持久目录，再用 `OUTPUT_PREFIX` 指向该副本运行该目标（`WORK_ROOT` 与 `LLVM_BIN` 需为无空格路径），例如：
+
+  ```sh
+  WORK_ROOT=/path/without/spaces/work \
+  SYSROOT=/path/to/ndk/toolchains/llvm/prebuilt/windows-x86_64/sysroot \
+  LLVM_BIN=/path/to/ndk/toolchains/llvm/prebuilt/windows-x86_64/bin \
+  SOURCES_ROOT=/path/to/build-tools/sources \
+  OUTPUT_PREFIX=/path/to/isolated-prefix/arm64-v8a \
+  bash scripts/build-deps-windows.sh x265
+  ```
+
+  用 `-NativeDeps <isolated-prefix>/arm64-v8a` 或环境变量 `OBS_ANDROID_NATIVE_DEPS` 选择依赖目录，命令行参数优先。若两者均未设置，Windows 脚本先检查 `android-deps-ffmpeg8/arm64-v8a`。如果默认目录缺少多位深 x265，脚本只会尝试 `ToolsRoot` 下当前工作区对应的 `android-deps-<工作区名>-multilib/arm64-v8a`。工作区名取仓库目录名，并去掉开头的 `OBS_for_Android-`。例如，`OBS_for_Android-review` 对应 `android-deps-review-multilib/arm64-v8a`。切换依赖目录时，建议使用新的构建目录，避免复用旧的 FFmpeg 缓存路径。
+
 </details>

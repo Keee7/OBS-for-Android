@@ -413,12 +413,44 @@ function(_ffmpeg_android_append_cxx_runtime target_name)
   endif()
 endfunction()
 
+# Android HEVC Main10 software encoding goes through FFmpeg's libx265 wrapper,
+# which calls x265_api_get_209(bit_depth). A single-bit-depth x265 archive links
+# cleanly yet rejects 10-bit surfaces at encoder open time, so verify both API
+# entry points in the linked archive instead of trusting its file name or strings.
+function(_ffmpeg_android_validate_x265 out_var)
+  execute_process(COMMAND "${CMAKE_NM}" -g --defined-only "${${out_var}}"
+    RESULT_VARIABLE _x265_nm_result OUTPUT_VARIABLE _x265_symbols ERROR_QUIET)
+  if(NOT _x265_nm_result EQUAL 0)
+    message(FATAL_ERROR
+      "Unable to inspect Android x265 static library '${${out_var}}'. "
+      "If FFmpeg_X265_LIBRARY is cached from a removed path, clear that cache entry and reconfigure.")
+  endif()
+  set(_x265_has_8bit FALSE)
+  set(_x265_has_10bit FALSE)
+  if(_x265_symbols MATCHES " T x265_api_get_[0-9]+")
+    set(_x265_has_8bit TRUE)
+  endif()
+  if(_x265_symbols MATCHES " T _ZN10x265_10bit[0-9]+x265_api_get_[0-9]+E")
+    set(_x265_has_10bit TRUE)
+  endif()
+  if(NOT _x265_has_8bit OR NOT _x265_has_10bit)
+    message(FATAL_ERROR
+      "Android x265 static library '${${out_var}}' is not an 8+10-bit multilib archive "
+      "(8-bit entry: ${_x265_has_8bit}, 10-bit entry: ${_x265_has_10bit}). "
+      "Rebuild x265 with the project's multilib dependency flow (scripts/build-deps-windows.sh "
+      "target x265 or deps-android/build.sh arm64-v8a x265) and select that dependency prefix.")
+  endif()
+endfunction()
+
 # Android's FFmpeg archives embed references to these static software codecs.
 if(ANDROID AND TARGET FFmpeg::avcodec)
   get_target_property(_avcodec_deps_applied FFmpeg::avcodec _OBS_ANDROID_STATIC_DEPS_APPLIED)
   if(NOT _avcodec_deps_applied)
     _ffmpeg_android_find_static_library(FFmpeg_X265_LIBRARY x265 FFmpeg::avcodec)
     _ffmpeg_android_find_static_library(FFmpeg_AOM_LIBRARY aom FFmpeg::avcodec)
+    if(FFmpeg_X265_LIBRARY)
+      _ffmpeg_android_validate_x265(FFmpeg_X265_LIBRARY)
+    endif()
     if(NOT FFmpeg_X265_LIBRARY OR NOT FFmpeg_AOM_LIBRARY)
       execute_process(COMMAND "${CMAKE_NM}" -g --defined-only "${FFmpeg_avcodec_LIBRARY}"
         RESULT_VARIABLE _codec_nm_result OUTPUT_VARIABLE _codec_symbols ERROR_QUIET)

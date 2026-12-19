@@ -215,4 +215,17 @@ Fresh builds via `deps-android/build.sh` already include all required packages. 
   ```
 * **Windows legacy prefix**: Rebuild `aom` and `ffmpeg` via [scripts/build-deps-windows.sh](scripts/build-deps-windows.sh) with `mbedtls`, `srt`, `cJSON`, `librist`, and `libxml2` archives from [deps-android/versions.sh](deps-android/versions.sh) under `SOURCES_ROOT`.
 
+* **Multilib `x265` requirement for Android Main10 software encoding**: FFmpeg's Android `libx265` wrapper needs an `x265` archive that exports both 8-bit and 10-bit API entry points. CMake configure inspects the selected `libx265.a` symbols and fails if either entry point is missing (for example an 8-bit-only prebuilt prefix). On Windows, [scripts/build-deps-windows.sh](scripts/build-deps-windows.sh) with the `x265` target produces the 8+10-bit multilib archive. To avoid touching prefixes shared by other checkouts, copy a complete dependency prefix to a checkout-isolated persistent directory and run that target with `OUTPUT_PREFIX` pointing at the copy (set `WORK_ROOT` and `LLVM_BIN` to space-free paths), for example:
+
+  ```sh
+  WORK_ROOT=/path/without/spaces/work \
+  SYSROOT=/path/to/ndk/toolchains/llvm/prebuilt/windows-x86_64/sysroot \
+  LLVM_BIN=/path/to/ndk/toolchains/llvm/prebuilt/windows-x86_64/bin \
+  SOURCES_ROOT=/path/to/build-tools/sources \
+  OUTPUT_PREFIX=/path/to/isolated-prefix/arm64-v8a \
+  bash scripts/build-deps-windows.sh x265
+  ```
+
+  Select the prefix with `-NativeDeps <isolated-prefix>/arm64-v8a` or set `OBS_ANDROID_NATIVE_DEPS`. The command-line argument takes precedence. Without either override, Windows tries `android-deps-ffmpeg8/arm64-v8a` first. If that prefix lacks multilib x265, the script checks only `android-deps-<checkout>-multilib/arm64-v8a` under `ToolsRoot`. The checkout name comes from the repository directory with any leading `OBS_for_Android-` removed. For example, `OBS_for_Android-review` uses `android-deps-review-multilib/arm64-v8a`. Use a fresh build directory when switching prefixes to avoid reusing cached FFmpeg paths.
+
 </details>

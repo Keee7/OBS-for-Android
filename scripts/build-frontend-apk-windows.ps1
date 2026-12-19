@@ -185,7 +185,48 @@ $ccache = Resolve-Tool 'ccache' '' @('ccache') (Join-Path $tools 'ccache/ccache.
 
 $qt = Join-Path $tools "Qt/$QtVersion/android_arm64_v8a"
 $hostQt = Join-Path $tools "Qt/$QtVersion/msvc2022_64"
-$prefix = if ($NativeDeps) { [IO.Path]::GetFullPath($NativeDeps) } else { Join-Path $tools 'android-deps-ffmpeg8/arm64-v8a' }
+
+function Test-NativeX265Multilib([string]$NativePrefix) {
+    if (!$NativePrefix) { return $false }
+    foreach ($required in 'lib/libx265.a','lib/libavcodec.a','lib/libavformat.a','include/libavcodec/avcodec.h') {
+        if (!(Test-Path -LiteralPath (Join-Path $NativePrefix $required) -PathType Leaf)) { return $false }
+    }
+    $lib = Join-Path $NativePrefix 'lib/libx265.a'
+    $nm = Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-nm.exe'
+    if (!(Test-Path -LiteralPath $nm -PathType Leaf)) { return $false }
+    $previousPreference = $ErrorActionPreference
+    try {
+        # llvm-nm prints "no symbols" archive warnings on stderr; the script's
+        # Stop preference would otherwise turn them into a false negative.
+        $ErrorActionPreference = 'Continue'
+        $symbols = (& $nm -g --defined-only $lib 2>$null | Out-String)
+        if ($LASTEXITCODE -ne 0) { return $false }
+    } catch { return $false } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    return ($symbols -match '(?m)\sT\s+x265_api_get_\d+') -and
+        ($symbols -match '_ZN10x265_10bit\d+x265_api_get_\d+E')
+}
+
+$prefix = $null
+if ($NativeDeps) {
+    $prefix = [IO.Path]::GetFullPath($NativeDeps)
+} elseif ($env:OBS_ANDROID_NATIVE_DEPS) {
+    $prefix = [IO.Path]::GetFullPath($env:OBS_ANDROID_NATIVE_DEPS)
+} else {
+    $defaultPrefix = Join-Path $tools 'android-deps-ffmpeg8/arm64-v8a'
+    $prefix = $defaultPrefix
+    if (!(Test-NativeX265Multilib $defaultPrefix)) {
+        # Prefer a checkout-isolated persistent dependency prefix under ToolsRoot
+        # when the shared default prefix still ships 8-bit-only x265.
+        $checkoutTag = (Split-Path $repo -Leaf) -replace '^OBS_for_Android-', ''
+        $candidate = Join-Path $tools "android-deps-$checkoutTag-multilib/arm64-v8a"
+        if (Test-NativeX265Multilib $candidate) {
+            $prefix = [IO.Path]::GetFullPath($candidate)
+        }
+    }
+}
+Write-Host "Using native dependency prefix: $prefix"
 
 $env:JAVA_HOME = $javaHome
 $env:ANDROID_SDK_ROOT = $sdk
