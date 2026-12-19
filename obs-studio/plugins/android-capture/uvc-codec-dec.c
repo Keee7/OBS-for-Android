@@ -2,6 +2,7 @@
 
 #include "uvc-codec-dec.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,8 @@
 
 #define COLOR_FORMAT_YUV420_PLANAR 19
 #define COLOR_FORMAT_YUV420_SEMIPLANAR 21
+#define COLOR_FORMAT_P010 54
+#define COLOR_FORMAT_I010 58
 
 static uint32_t required_ps_mask(enum uvc_codec_kind kind)
 {
@@ -239,8 +242,25 @@ struct uvc_codec_dec {
 	struct uvc_h26x_gate gate;
 	int api_level;
 	bool logged_bad_layout;
+	bool surface;
+	bool surface_format_ok;
+	bool surface_format_validated;
+	bool has_color_standard;
+	bool has_color_transfer;
+	bool has_color_range;
+	int32_t color_standard;
+	int32_t color_transfer;
+	int32_t color_range;
+	char failure_reason[160];
 	uint64_t dropped_pre_key;
 };
+
+static void dec_set_failure(struct uvc_codec_dec *dec, const char *reason)
+{
+	if (!dec || !reason)
+		return;
+	snprintf(dec->failure_reason, sizeof(dec->failure_reason), "%s", reason);
+}
 
 static void update_output_format(struct uvc_codec_dec *dec, AMediaFormat *fmt)
 {
@@ -283,10 +303,92 @@ static void update_output_format(struct uvc_codec_dec *dec, AMediaFormat *fmt)
 	     dec->layout.width, dec->layout.height, dec->layout.crop_left, dec->layout.crop_top,
 	     dec->layout.crop_width, dec->layout.crop_height, dec->layout.stride, dec->layout.slice_height,
 	     (unsigned)dec->layout.color_format);
+
+	if (dec->surface) {
+		dec->has_color_standard = AMediaFormat_getInt32(fmt, "color-standard", &dec->color_standard);
+		dec->has_color_transfer = AMediaFormat_getInt32(fmt, "color-transfer", &dec->color_transfer);
+		dec->has_color_range = AMediaFormat_getInt32(fmt, "color-range", &dec->color_range);
+		const bool cs_known = dec->has_color_standard && dec->color_standard != 0;
+		const bool ct_known = dec->has_color_transfer && dec->color_transfer != 0;
+		const bool cr_known = dec->has_color_range && dec->color_range != 0;
+		bool ok = true;
+		const char *why = NULL;
+		const uint32_t fw = dec->layout.width;
+		const uint32_t fh = dec->layout.height;
+		const uint32_t cw = dec->layout.crop_width;
+		const uint32_t ch = dec->layout.crop_height;
+		const uint32_t left = dec->layout.crop_left;
+		const uint32_t top = dec->layout.crop_top;
+		/* The UVC Surface path renders the imported buffer directly without CPU
+		 * color conversion. Only enter it when the decoder explicitly reports the
+		 * exact SDR/BT.709/limited metadata matching the allowed UVC settings.
+		 * 0 or a missing field is treated as unknown, not as a default. */
+		if (!fw || !fh || !cw || !ch || left > fw || top > fh || cw > fw - left || ch > fh - top) {
+			ok = false;
+			why = "invalid output dimensions/crop";
+		} else if (!cs_known) {
+			ok = false;
+			why = "color-standard unknown (require reported BT.709)";
+		} else if (dec->color_standard != 1) {
+			ok = false;
+			why = "color-standard not BT.709 (require reported BT.709)";
+		} else if (!ct_known) {
+			ok = false;
+			why = "color-transfer unknown (require reported SDR)";
+		} else if (dec->color_transfer != 3) {
+			ok = false;
+			why = "color-transfer not SDR (require reported SDR)";
+		} else if (!cr_known) {
+			ok = false;
+			why = "color-range unknown (require reported limited)";
+		} else if (dec->color_range != 2) {
+			ok = false;
+			why = "color-range not limited (require reported limited)";
+		} else if (dec->layout.color_format == COLOR_FORMAT_P010 ||
+			   dec->layout.color_format == COLOR_FORMAT_I010) {
+			ok = false;
+			why = "unsupported 10-bit output format";
+		} else {
+			int32_t profile = 0;
+			if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_PROFILE, &profile)) {
+				if (dec->kind == UVC_CODEC_HEVC && profile == 2) {
+					ok = false;
+					why = "unsupported HEVC Main10 profile";
+				} else if (dec->kind == UVC_CODEC_H264 &&
+					   (profile == 0x10 || profile == 0x20 || profile == 0x40)) {
+					ok = false;
+					why = "unsupported H.264 10-bit/4:2:2/4:4:4 profile";
+				}
+			}
+		}
+		dec->surface_format_ok = ok;
+		if (!ok) {
+			snprintf(dec->failure_reason, sizeof(dec->failure_reason),
+				 "%s (color-standard=%d/%d color-transfer=%d/%d color-range=%d/%d color=0x%x %ux%u crop=%u,%u %ux%u)",
+				 why, dec->has_color_standard ? 1 : 0, (int)dec->color_standard,
+				 dec->has_color_transfer ? 1 : 0, (int)dec->color_transfer,
+				 dec->has_color_range ? 1 : 0, (int)dec->color_range,
+				 (unsigned)dec->layout.color_format, fw, fh, left, top, cw, ch);
+			blog(LOG_WARNING, "uvc-codec: Surface 输出格式不受支持：%s (color-standard=%d/%d "
+			     "color-transfer=%d/%d color-range=%d/%d color=0x%x %ux%u crop=%u,%u %ux%u)",
+			     why, dec->has_color_standard ? 1 : 0, (int)dec->color_standard,
+			     dec->has_color_transfer ? 1 : 0, (int)dec->color_transfer,
+			     dec->has_color_range ? 1 : 0, (int)dec->color_range,
+			     (unsigned)dec->layout.color_format, fw, fh, left, top, cw, ch);
+		} else {
+			blog(LOG_INFO,
+			     "uvc-codec: Surface 输出格式 %ux%u (crop=%u,%u %ux%u color-standard=%d/%d "
+			     "color-transfer=%d/%d color-range=%d/%d color=0x%x)",
+			     fw, fh, left, top, cw, ch, dec->has_color_standard ? 1 : 0, (int)dec->color_standard,
+			     dec->has_color_transfer ? 1 : 0, (int)dec->color_transfer,
+			     dec->has_color_range ? 1 : 0, (int)dec->color_range,
+			     (unsigned)dec->layout.color_format);
+		}
+	}
 }
 
-static media_status_t configure_with_color(AMediaCodec *mc, const char *mime, uint32_t width, uint32_t height,
-					   int32_t color_format, bool low_latency)
+static media_status_t configure_codec(AMediaCodec *mc, const char *mime, uint32_t width, uint32_t height,
+				      int32_t color_format, bool low_latency, struct ANativeWindow *window)
 {
 	AMediaFormat *fmt = AMediaFormat_new();
 	if (!fmt)
@@ -294,13 +396,110 @@ static media_status_t configure_with_color(AMediaCodec *mc, const char *mime, ui
 	AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
 	AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, (int32_t)width);
 	AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)height);
-	if (color_format > 0)
+	if (!window && color_format > 0)
 		AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, color_format);
 	if (low_latency)
 		AMediaFormat_setInt32(fmt, "low-latency", 1);
-	media_status_t st = AMediaCodec_configure(mc, fmt, NULL, NULL, 0);
+	media_status_t st = AMediaCodec_configure(mc, fmt, window, NULL, 0);
 	AMediaFormat_delete(fmt);
 	return st;
+}
+
+static media_status_t configure_with_color(AMediaCodec *mc, const char *mime, uint32_t width, uint32_t height,
+					   int32_t color_format, bool low_latency)
+{
+	return configure_codec(mc, mime, width, height, color_format, low_latency, NULL);
+}
+
+static void init_decoder(struct uvc_codec_dec *dec, AMediaCodec *mc, enum uvc_codec_kind codec, uint32_t width,
+			 uint32_t height, int32_t color_format, bool surface)
+{
+	dec->codec = mc;
+	dec->kind = codec;
+	dec->api_level = android_get_device_api_level();
+	dec->layout.width = width;
+	dec->layout.height = height;
+	dec->layout.stride = width;
+	dec->layout.slice_height = height;
+	dec->layout.crop_width = width;
+	dec->layout.crop_height = height;
+	dec->layout.color_format = color_format;
+	dec->surface = surface;
+	dec->surface_format_ok = true;
+	uvc_h26x_gate_init(&dec->gate, codec);
+}
+
+static void log_codec_started(AMediaCodec *mc, const char *mime, uint32_t width, uint32_t height, int api_level,
+			      bool surface)
+{
+	char *codec_name = NULL;
+	const char *kind = surface ? "surface" : "bytebuffer";
+	if (AMediaCodec_getName(mc, &codec_name) == AMEDIA_OK && codec_name) {
+		blog(LOG_INFO, "uvc-codec: 已启动 %s MediaCodec 解码器 [%s] (%ux%u, api=%d, mode=%s)", mime,
+		     codec_name, width, height, api_level, kind);
+		AMediaCodec_releaseName(mc, codec_name);
+	} else {
+		blog(LOG_INFO, "uvc-codec: 已启动 %s MediaCodec 解码器 (%ux%u, api=%d, mode=%s)", mime, width, height,
+		     api_level, kind);
+	}
+}
+
+static void copy_err(char *err_buf, size_t err_cap, const char *msg)
+{
+	if (err_buf && err_cap && msg)
+		snprintf(err_buf, err_cap, "%s", msg);
+}
+
+struct uvc_codec_dec *uvc_codec_dec_create_surface(enum uvc_codec_kind codec, uint32_t width, uint32_t height,
+						   struct ANativeWindow *window, char *err_buf, size_t err_cap)
+{
+	if (err_buf && err_cap)
+		err_buf[0] = '\0';
+	if (!width || !height || !window) {
+		copy_err(err_buf, err_cap, "invalid surface parameters");
+		return NULL;
+	}
+	const char *mime = (codec == UVC_CODEC_HEVC) ? "video/hevc" : "video/avc";
+	AMediaCodec *mc = AMediaCodec_createDecoderByType(mime);
+	if (!mc) {
+		blog(LOG_ERROR, "uvc-codec: 创建 %s MediaCodec 解码器失败", mime);
+		copy_err(err_buf, err_cap, "createDecoderByType failed");
+		return NULL;
+	}
+
+	media_status_t st = configure_codec(mc, mime, width, height, 0, true, window);
+	if (st != AMEDIA_OK)
+		st = configure_codec(mc, mime, width, height, 0, false, window);
+	if (st != AMEDIA_OK) {
+		blog(LOG_ERROR, "uvc-codec: 配置 %s Surface 解码器失败 (%ux%u, status=%d)", mime, width, height,
+		     (int)st);
+		char detail[64];
+		snprintf(detail, sizeof(detail), "configure surface failed (status=%d)", (int)st);
+		copy_err(err_buf, err_cap, detail);
+		AMediaCodec_delete(mc);
+		return NULL;
+	}
+
+	st = AMediaCodec_start(mc);
+	if (st != AMEDIA_OK) {
+		blog(LOG_ERROR, "uvc-codec: 启动 %s Surface 解码器失败 (status=%d)", mime, (int)st);
+		char detail[64];
+		snprintf(detail, sizeof(detail), "start surface decoder failed (status=%d)", (int)st);
+		copy_err(err_buf, err_cap, detail);
+		AMediaCodec_delete(mc);
+		return NULL;
+	}
+
+	struct uvc_codec_dec *dec = calloc(1, sizeof(*dec));
+	if (!dec) {
+		AMediaCodec_stop(mc);
+		AMediaCodec_delete(mc);
+		copy_err(err_buf, err_cap, "out of memory");
+		return NULL;
+	}
+	init_decoder(dec, mc, codec, width, height, 0, true);
+	log_codec_started(mc, mime, width, height, dec->api_level, true);
+	return dec;
 }
 
 struct uvc_codec_dec *uvc_codec_dec_create(enum uvc_codec_kind codec, uint32_t width, uint32_t height)
@@ -349,33 +548,14 @@ struct uvc_codec_dec *uvc_codec_dec_create(enum uvc_codec_kind codec, uint32_t w
 		AMediaCodec_delete(mc);
 		return NULL;
 	}
-	dec->codec = mc;
-	dec->kind = codec;
-	dec->api_level = android_get_device_api_level();
-	dec->layout.width = width;
-	dec->layout.height = height;
-	dec->layout.stride = width;
-	dec->layout.slice_height = height;
-	dec->layout.crop_width = width;
-	dec->layout.crop_height = height;
-	dec->layout.color_format = chosen_color;
-	uvc_h26x_gate_init(&dec->gate, codec);
+	init_decoder(dec, mc, codec, width, height, chosen_color, false);
 
 	AMediaFormat *out_fmt = AMediaCodec_getOutputFormat(mc);
 	if (out_fmt) {
 		update_output_format(dec, out_fmt);
 		AMediaFormat_delete(out_fmt);
 	}
-
-	char *codec_name = NULL;
-	if (AMediaCodec_getName(mc, &codec_name) == AMEDIA_OK && codec_name) {
-		blog(LOG_INFO, "uvc-codec: 已启动 %s MediaCodec 解码器 [%s] (%ux%u, api=%d)", mime, codec_name, width,
-		     height, dec->api_level);
-		AMediaCodec_releaseName(mc, codec_name);
-	} else {
-		blog(LOG_INFO, "uvc-codec: 已启动 %s MediaCodec 解码器 (%ux%u, api=%d)", mime, width, height,
-		     dec->api_level);
-	}
+	log_codec_started(mc, mime, width, height, dec->api_level, false);
 	return dec;
 }
 
@@ -391,12 +571,37 @@ void uvc_codec_dec_destroy(struct uvc_codec_dec *dec)
 	free(dec);
 }
 
-int uvc_codec_dec_decode(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
-			 uvc_codec_dec_cb cb, void *opaque)
+bool uvc_codec_dec_is_surface(const struct uvc_codec_dec *dec)
 {
-	if (!dec || !dec->codec || !data || len == 0)
-		return 0;
+	return dec && dec->surface;
+}
 
+bool uvc_codec_dec_get_output_size(const struct uvc_codec_dec *dec, uint32_t *width, uint32_t *height)
+{
+	if (!dec)
+		return false;
+	const uint32_t w = dec->layout.crop_width ? dec->layout.crop_width : dec->layout.width;
+	const uint32_t h = dec->layout.crop_height ? dec->layout.crop_height : dec->layout.height;
+	if (!w || !h)
+		return false;
+	if (width)
+		*width = w;
+	if (height)
+		*height = h;
+	return true;
+}
+
+const char *uvc_codec_dec_failure_reason(const struct uvc_codec_dec *dec)
+{
+	if (!dec || !dec->failure_reason[0])
+		return "unknown";
+	return dec->failure_reason;
+}
+
+/* Returns 1 when the access unit passed the gate and was handed to MediaCodec,
+ * 0 when the CSD/keyframe gate dropped it, or < 0 on a fatal input error. */
+static int submit_input_buffer(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us)
+{
 	const uint32_t nal_flags = uvc_h26x_scan_nal_flags(data, len, dec->kind);
 	bool is_config_only = false;
 	if (!uvc_h26x_gate_should_submit(&dec->gate, nal_flags, &is_config_only)) {
@@ -413,13 +618,103 @@ int uvc_codec_dec_decode(struct uvc_codec_dec *dec, const uint8_t *data, size_t 
 			const uint32_t flags = is_config_only ? AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG : 0;
 			media_status_t qst = AMediaCodec_queueInputBuffer(dec->codec, (size_t)in_idx, 0, len,
 									  (int64_t)pts_us, flags);
-			if (qst != AMEDIA_OK)
-				return -1;
+			if (qst != AMEDIA_OK) {
+				dec_set_failure(dec, "queueInputBuffer failed");
+				return UVC_CODEC_DEC_ERR_FATAL;
+			}
 			uvc_h26x_gate_on_queued(&dec->gate, nal_flags);
 		} else {
 			AMediaCodec_queueInputBuffer(dec->codec, (size_t)in_idx, 0, 0, (int64_t)pts_us, 0);
 		}
+	} else if (dec->surface && in_idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+		dec_set_failure(dec, "dequeueInputBuffer failed");
+		return UVC_CODEC_DEC_ERR_FATAL;
 	}
+	return 1;
+}
+
+static int decode_surface_internal(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
+				   uvc_codec_dec_surface_accept_cb accept_cb,
+				   uvc_codec_dec_surface_rendered_cb rendered_cb, void *opaque)
+{
+	int submitted = submit_input_buffer(dec, data, len, pts_us);
+	if (submitted <= 0)
+		return submitted < 0 ? submitted : 0;
+
+	int rendered = 0;
+	for (int iter = 0; iter < 8; ++iter) {
+		AMediaCodecBufferInfo info;
+		memset(&info, 0, sizeof(info));
+		const int64_t timeout = (iter == 0) ? 2000 : 0;
+		ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(dec->codec, &info, timeout);
+		if (out_idx >= 0) {
+			const bool config_only = (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0;
+			const bool has_frame = !config_only && info.size > 0;
+			/* In-band parameter sets may provide color metadata only after start.
+			 * Validate the first displayable frame of each output format. */
+			if (has_frame && !dec->surface_format_validated) {
+				AMediaFormat *fmt = AMediaCodec_getOutputFormat(dec->codec);
+				if (fmt) {
+					update_output_format(dec, fmt);
+					AMediaFormat_delete(fmt);
+				} else {
+					dec->surface_format_ok = false;
+					dec_set_failure(dec, "cannot query Surface output format");
+				}
+				if (!dec->surface_format_ok) {
+					AMediaCodec_releaseOutputBuffer(dec->codec, (size_t)out_idx, false);
+					return UVC_CODEC_DEC_ERR_UNSUPPORTED;
+				}
+				dec->surface_format_validated = true;
+			}
+			bool render = false;
+			if (has_frame)
+				render = accept_cb ? accept_cb(info.presentationTimeUs, opaque) : true;
+			media_status_t rst = AMediaCodec_releaseOutputBuffer(dec->codec, (size_t)out_idx, render);
+			if (rst != AMEDIA_OK) {
+				dec_set_failure(dec, render ? "releaseOutputBuffer(render=true) failed"
+							    : "releaseOutputBuffer(render=false) failed");
+				return UVC_CODEC_DEC_ERR_FATAL;
+			}
+			if (render) {
+				rendered++;
+				if (rendered_cb)
+					rendered_cb(info.presentationTimeUs, opaque);
+			}
+		} else if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+			dec->surface_format_validated = false;
+		} else if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+			continue;
+		} else if (out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+			break;
+		} else {
+			dec_set_failure(dec, "dequeueOutputBuffer failed");
+			return UVC_CODEC_DEC_ERR_FATAL;
+		}
+	}
+	return rendered;
+}
+
+int uvc_codec_dec_decode_surface(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
+				 uvc_codec_dec_surface_accept_cb accept_cb,
+				 uvc_codec_dec_surface_rendered_cb rendered_cb, void *opaque)
+{
+	if (!dec || !dec->codec || !dec->surface || !data || len == 0)
+		return 0;
+	return decode_surface_internal(dec, data, len, pts_us, accept_cb, rendered_cb, opaque);
+}
+
+int uvc_codec_dec_decode(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
+			 uvc_codec_dec_cb cb, void *opaque)
+{
+	if (!dec || !dec->codec || !data || len == 0)
+		return 0;
+	if (dec->surface)
+		return decode_surface_internal(dec, data, len, pts_us, NULL, NULL, NULL);
+
+	int submitted = submit_input_buffer(dec, data, len, pts_us);
+	if (submitted <= 0)
+		return submitted < 0 ? UVC_CODEC_DEC_ERR_FATAL : 0;
 
 	int delivered = 0;
 	for (int iter = 0; iter < 8; ++iter) {
@@ -474,9 +769,55 @@ struct uvc_codec_dec *uvc_codec_dec_create(enum uvc_codec_kind codec, uint32_t w
 	return NULL;
 }
 
+struct uvc_codec_dec *uvc_codec_dec_create_surface(enum uvc_codec_kind codec, uint32_t width, uint32_t height,
+						   struct ANativeWindow *window, char *err_buf, size_t err_cap)
+{
+	(void)codec;
+	(void)width;
+	(void)height;
+	(void)window;
+	if (err_buf && err_cap)
+		err_buf[0] = '\0';
+	return NULL;
+}
+
+bool uvc_codec_dec_is_surface(const struct uvc_codec_dec *dec)
+{
+	(void)dec;
+	return false;
+}
+
+bool uvc_codec_dec_get_output_size(const struct uvc_codec_dec *dec, uint32_t *width, uint32_t *height)
+{
+	(void)dec;
+	(void)width;
+	(void)height;
+	return false;
+}
+
+const char *uvc_codec_dec_failure_reason(const struct uvc_codec_dec *dec)
+{
+	(void)dec;
+	return "unsupported";
+}
+
 void uvc_codec_dec_destroy(struct uvc_codec_dec *dec)
 {
 	(void)dec;
+}
+
+int uvc_codec_dec_decode_surface(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
+				 uvc_codec_dec_surface_accept_cb accept_cb,
+				 uvc_codec_dec_surface_rendered_cb rendered_cb, void *opaque)
+{
+	(void)dec;
+	(void)data;
+	(void)len;
+	(void)pts_us;
+	(void)accept_cb;
+	(void)rendered_cb;
+	(void)opaque;
+	return 0;
 }
 
 int uvc_codec_dec_decode(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,

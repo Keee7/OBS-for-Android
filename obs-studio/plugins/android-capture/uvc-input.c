@@ -54,6 +54,7 @@
 #include <time.h>
 
 #include <obs-module.h>
+#include <graphics/graphics.h>
 #include "../android-common/android-locale.h"
 #include "../android-common/android-mjpeg-decode.h"
 #include "../android-common/android-usb-wait.h"
@@ -76,6 +77,7 @@
 #include "uvc-clock.h"
 #include "uvc-recovery.h"
 #include "uvc-ts-smoother.h"
+#include "uvc-surface.h"
 
 /* ---------------- UVC 常量（规范 4.3.1.1 / A.9） ---------------- */
 
@@ -255,6 +257,9 @@ struct uvc_source {
 	uint32_t requested_interval;
 	enum video_colorspace colorspace;
 	atomic_int color_range;
+	atomic_int unbuffered;
+	atomic_int surface_disabled;
+	struct uvc_surface_state *surface;
 	int32_t audio_device;
 	struct uvc_mode device_modes[MAX_MODES];
 	int device_mode_count;
@@ -2266,6 +2271,8 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 	/* JPEG YCbCr 按 JFIF 规范固定为 Rec. 601 完整范围；BGRA 回退路径照仓内先例填默认矩阵。 */
 	video_format_get_parameters_for_format(f->used_yuv ? VIDEO_CS_601 : VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL,
 					       f->format, out.color_matrix, out.color_range_min, out.color_range_max);
+	atomic_store_explicit(&s->cur_w, (uint32_t)w, memory_order_relaxed);
+	atomic_store_explicit(&s->cur_h, (uint32_t)h, memory_order_relaxed);
 	obs_source_output_video(s->source, &out);
 
 	/* 像素探针：前 3 帧及每 300 帧统计中心与全帧均值/峰值，便于区分采集卡黑场与渲染问题。 */
@@ -2516,6 +2523,8 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 	if (!frame_timestamp(s, received_ns, st->has_pts, st->frame_pts, clock_freq, same_batch_hint, &ts))
 		return false;
 	out->timestamp = ts;
+	atomic_store_explicit(&s->cur_w, (uint32_t)m->w, memory_order_relaxed);
+	atomic_store_explicit(&s->cur_h, (uint32_t)m->h, memory_order_relaxed);
 	/* The legacy output API forces full range on RGB frames. */
 	obs_source_output_video2(s->source, out);
 	return true;
@@ -3540,6 +3549,16 @@ struct uvc_frame_delivery_ctx {
 	unsigned black_frames;
 	bool yuyv_fallback_done;
 	int yuyv_mode_idx;
+
+	/* H.26x decoder mode for the current capture loop. */
+	bool codec_surface;
+	bool surface_fallback_done;
+	bool surface_fallback_reopen_attempted;
+	bool fatal_codec_error;
+	uint64_t surface_session;
+	enum uvc_codec_kind codec_kind;
+	uint32_t codec_req_w;
+	uint32_t codec_req_h;
 };
 
 struct uvc_h26x_cb_ctx {
@@ -3554,6 +3573,288 @@ struct uvc_h26x_cb_ctx {
 	uint32_t out_h;
 	bool pushed;
 };
+
+struct uvc_h26x_surface_cb_ctx {
+	struct uvc_source *s;
+	struct uvc_h26x_ts_ring *ts_ring;
+	uint64_t received_ns;
+	bool has_pts;
+	uint32_t pts;
+	uint32_t clock_freq;
+	bool same_batch_hint;
+	uint64_t surface_session;
+	uint32_t out_w;
+	uint32_t out_h;
+};
+
+static void uvc_surface_filter_enum_cb(obs_source_t *parent, obs_source_t *filter, void *param)
+{
+	UNUSED_PARAMETER(parent);
+	bool *found = param;
+	if (*found || !obs_source_enabled(filter))
+		return;
+	const uint32_t flags = obs_source_get_output_flags(filter);
+	if ((flags & OBS_SOURCE_ASYNC) != 0 && (flags & OBS_SOURCE_VIDEO) != 0)
+		*found = true;
+}
+
+static bool uvc_source_has_async_filter(obs_source_t *source)
+{
+	if (!source)
+		return false;
+	bool found = false;
+	obs_source_enum_filters(source, uvc_surface_filter_enum_cb, &found);
+	return found;
+}
+
+static bool uvc_source_has_deinterlace(obs_source_t *source)
+{
+	return source && obs_source_get_deinterlace_mode(source) != OBS_DEINTERLACE_MODE_DISABLE;
+}
+
+static bool uvc_surface_config_values_ok(enum video_colorspace cs, enum video_range_type range, bool unbuffered)
+{
+	if (!unbuffered)
+		return false;
+	if (range != VIDEO_RANGE_DEFAULT)
+		return false;
+	return cs == VIDEO_CS_DEFAULT || cs == VIDEO_CS_709;
+}
+
+static enum uvc_surface_fail_reason uvc_surface_config_fail_reason(const struct uvc_source *s)
+{
+	if (!s)
+		return UVC_SURFACE_FAIL_READER;
+	if (!atomic_load_explicit(&s->unbuffered, memory_order_relaxed))
+		return UVC_SURFACE_FAIL_UNBUFFERED;
+	const enum video_range_type range =
+		(enum video_range_type)atomic_load_explicit(&s->color_range, memory_order_relaxed);
+	if (range != VIDEO_RANGE_DEFAULT)
+		return UVC_SURFACE_FAIL_RANGE;
+	if (!(s->colorspace == VIDEO_CS_DEFAULT || s->colorspace == VIDEO_CS_709))
+		return UVC_SURFACE_FAIL_COLOR;
+	return UVC_SURFACE_FAIL_NONE;
+}
+
+static enum uvc_surface_fail_reason uvc_surface_runtime_fail_reason(struct uvc_source *s)
+{
+	if (!s || !s->source || !s->surface)
+		return UVC_SURFACE_FAIL_READER;
+	enum uvc_surface_fail_reason reason = uvc_surface_config_fail_reason(s);
+	if (reason != UVC_SURFACE_FAIL_NONE)
+		return reason;
+	if (uvc_source_has_deinterlace(s->source))
+		return UVC_SURFACE_FAIL_DEINTERLACE;
+	if (uvc_source_has_async_filter(s->source))
+		return UVC_SURFACE_FAIL_FILTER;
+	return UVC_SURFACE_FAIL_NONE;
+}
+
+static const char *uvc_codec_kind_name(enum uvc_codec_kind kind)
+{
+	return kind == UVC_CODEC_HEVC ? "HEVC" : "H.264";
+}
+
+static const char *uvc_backend_name(enum uvc_backend_kind backend)
+{
+	return backend == UVC_BACKEND_LIBUVC ? "libuvc" : "native";
+}
+
+static bool on_h26x_surface_accept(int64_t pts_us, void *opaque)
+{
+	struct uvc_h26x_surface_cb_ctx *cb = opaque;
+	if (!cb || !cb->s || pts_us < 0)
+		return false;
+	uint64_t rx_ns = cb->received_ns;
+	bool has_pts = cb->has_pts;
+	uint32_t uvc_pts = cb->pts;
+	bool same_batch = cb->same_batch_hint;
+	struct uvc_h26x_ts_entry matched;
+	if (uvc_h26x_ts_ring_take(cb->ts_ring, (uint64_t)pts_us, &matched)) {
+		rx_ns = matched.received_ns;
+		has_pts = matched.has_pts;
+		uvc_pts = matched.uvc_pts;
+		same_batch = matched.same_batch_hint;
+	}
+	uint64_t ts = 0;
+	return frame_timestamp(cb->s, rx_ns, has_pts, uvc_pts, cb->clock_freq, same_batch, &ts);
+}
+
+static void on_h26x_surface_rendered(int64_t pts_us, void *opaque)
+{
+	UNUSED_PARAMETER(pts_us);
+	struct uvc_h26x_surface_cb_ctx *cb = opaque;
+	if (!cb || !cb->s || !cb->s->surface || !cb->surface_session)
+		return;
+	uvc_surface_note_submitted(cb->s->surface, cb->surface_session);
+}
+
+static void uvc_h26x_close_decoder(struct uvc_frame_delivery_ctx *ctx)
+{
+	if (!ctx)
+		return;
+	if (ctx->codec_dec) {
+		uvc_codec_dec_destroy(ctx->codec_dec);
+		ctx->codec_dec = NULL;
+	}
+	if (ctx->surface_session && ctx->s && ctx->s->surface)
+		uvc_surface_reader_end(ctx->s->surface, ctx->surface_session);
+	ctx->surface_session = 0;
+	ctx->codec_surface = false;
+}
+
+static bool uvc_h26x_fallback_to_cpu(struct uvc_frame_delivery_ctx *ctx, enum uvc_surface_fail_reason reason,
+				     const char *detail)
+{
+	struct uvc_source *s = ctx ? ctx->s : NULL;
+	if (!ctx || !s)
+		return false;
+	if (!ctx->codec_surface)
+		return ctx->codec_dec != NULL;
+
+	const uint64_t session = ctx->surface_session;
+	const enum uvc_codec_kind kind = ctx->codec_kind;
+	const uint32_t req_w = ctx->codec_req_w;
+	const uint32_t req_h = ctx->codec_req_h;
+	char detail_copy[160];
+	detail_copy[0] = '\0';
+	if (detail && detail[0])
+		snprintf(detail_copy, sizeof(detail_copy), "%s", detail);
+
+	ctx->surface_fallback_done = true;
+	/* Async filter / deinterlace are temporary source states: stay on CPU for this
+	 * session only and allow Surface again after the next reopen. Device/codec/
+	 * surface failures stay disabled until settings are reapplied. */
+	const bool transient = reason == UVC_SURFACE_FAIL_FILTER || reason == UVC_SURFACE_FAIL_DEINTERLACE;
+	if (!transient)
+		atomic_store_explicit(&s->surface_disabled, 1, memory_order_relaxed);
+	uvc_h26x_close_decoder(ctx);
+	memset(&ctx->h26x_ts_ring, 0, sizeof(ctx->h26x_ts_ring));
+
+	blog(LOG_WARNING,
+	     "uvc: event=surface fallback session=%llu reason=%s detail=%s action=bytebuffer format=%s "
+	     "requested=%ux%u next=csd_or_keyframe",
+	     (unsigned long long)session, uvc_surface_fail_reason_name(reason),
+	     detail_copy[0] ? detail_copy : "none", uvc_codec_kind_name(kind), req_w, req_h);
+
+	struct uvc_codec_dec *cpu = uvc_codec_dec_create(kind, req_w, req_h);
+	if (!cpu) {
+		blog(LOG_ERROR, "uvc: Surface 回退后创建 %s ByteBuffer 解码器失败", uvc_codec_kind_name(kind));
+		set_status_key(s, "Status.JpegInitFailed", NULL, 0);
+		ctx->fatal_codec_error = true;
+		return false;
+	}
+	ctx->codec_dec = cpu;
+	ctx->codec_surface = false;
+	/* Start the recovery deadline at the new CPU decoder session; the device stream
+	 * may not repeat CSD until it is restarted. */
+	if (ctx->recovery)
+		uvc_recovery_start(ctx->recovery, os_gettime_ns());
+	return true;
+}
+
+static bool uvc_h26x_poll_runtime_failure(struct uvc_frame_delivery_ctx *ctx)
+{
+	if (!ctx)
+		return true;
+	if (ctx->fatal_codec_error)
+		return false;
+	if (!ctx->codec_surface)
+		return true;
+	if (!ctx->s || !ctx->s->surface)
+		return true;
+	enum uvc_surface_fail_reason reason = UVC_SURFACE_FAIL_NONE;
+	if (!uvc_surface_take_failure(ctx->s->surface, &reason))
+		return true;
+	return uvc_h26x_fallback_to_cpu(ctx, reason, NULL);
+}
+
+static bool uvc_h26x_open_decoder(struct uvc_frame_delivery_ctx *ctx, enum uvc_codec_kind kind, uint32_t req_w,
+				  uint32_t req_h)
+{
+	struct uvc_source *s = ctx ? ctx->s : NULL;
+	if (!ctx || !s)
+		return false;
+	ctx->codec_kind = kind;
+	ctx->codec_req_w = req_w;
+	ctx->codec_req_h = req_h;
+	ctx->codec_dec = NULL;
+	ctx->codec_surface = false;
+	ctx->surface_session = 0;
+	ctx->fatal_codec_error = false;
+
+	const bool disabled = atomic_load_explicit(&s->surface_disabled, memory_order_relaxed) != 0;
+	enum uvc_surface_fail_reason why = uvc_surface_runtime_fail_reason(s);
+	if (s->surface == NULL)
+		why = UVC_SURFACE_FAIL_READER;
+	const bool want_surface = !ctx->surface_fallback_done && !disabled && why == UVC_SURFACE_FAIL_NONE &&
+				  s->surface != NULL;
+
+	if (want_surface) {
+		uint64_t session = 0;
+		struct ANativeWindow *window = NULL;
+		enum uvc_surface_fail_reason reader_reason = UVC_SURFACE_FAIL_NONE;
+		if (!uvc_surface_reader_begin(s->surface, req_w, req_h, &session, &window, &reader_reason)) {
+			ctx->surface_fallback_done = true;
+			atomic_store_explicit(&s->surface_disabled, 1, memory_order_relaxed);
+			blog(LOG_WARNING,
+			     "uvc: event=surface fallback session=0 reason=%s detail=reader-init action=bytebuffer "
+			     "format=%s requested=%ux%u next=csd_or_keyframe",
+			     uvc_surface_fail_reason_name(reader_reason != UVC_SURFACE_FAIL_NONE
+								  ? reader_reason
+								  : UVC_SURFACE_FAIL_READER),
+			     uvc_codec_kind_name(kind), req_w, req_h);
+		} else {
+			char err[160] = {0};
+			struct uvc_codec_dec *dec =
+				uvc_codec_dec_create_surface(kind, req_w, req_h, window, err, sizeof(err));
+			if (!dec) {
+				uvc_surface_reader_end(s->surface, session);
+				ctx->surface_fallback_done = true;
+				atomic_store_explicit(&s->surface_disabled, 1, memory_order_relaxed);
+				blog(LOG_WARNING,
+				     "uvc: event=surface fallback session=%llu reason=%s detail=%s action=bytebuffer "
+				     "format=%s requested=%ux%u next=csd_or_keyframe",
+				     (unsigned long long)session,
+				     uvc_surface_fail_reason_name(UVC_SURFACE_FAIL_CODEC_INIT),
+				     err[0] ? err : "surface codec init failed", uvc_codec_kind_name(kind), req_w,
+				     req_h);
+			} else {
+				ctx->codec_dec = dec;
+				ctx->codec_surface = true;
+				ctx->surface_session = session;
+				uint32_t ow = req_w, oh = req_h;
+				if (!uvc_codec_dec_get_output_size(dec, &ow, &oh)) {
+					ow = req_w;
+					oh = req_h;
+				}
+				/* Clear stale CPU async frames; this session draws via Surface only. */
+				obs_source_output_video(s->source, NULL);
+				uvc_surface_session_set_format(s->surface, session, ow, oh);
+				uvc_surface_session_activate(s->surface, session);
+				blog(LOG_INFO,
+				     "uvc: event=surface enabled backend=%s format=%s requested=%ux%u codec_out=%ux%u "
+				     "low_latency_unbuffered=1 color=auto_sdr range=default session=%llu",
+				     uvc_backend_name(s->backend), uvc_codec_kind_name(kind), req_w, req_h, ow, oh,
+				     (unsigned long long)session);
+				return true;
+			}
+		}
+	} else {
+		const char *why_name = why != UVC_SURFACE_FAIL_NONE
+					       ? uvc_surface_fail_reason_name(why)
+					       : (disabled ? "previous-fallback" : "unavailable");
+		blog(LOG_INFO, "uvc: event=surface mode=cpu reason=%s backend=%s format=%s requested=%ux%u",
+		     why_name, uvc_backend_name(s->backend), uvc_codec_kind_name(kind), req_w, req_h);
+	}
+
+	struct uvc_codec_dec *cpu = uvc_codec_dec_create(kind, req_w, req_h);
+	if (!cpu)
+		return false;
+	ctx->codec_dec = cpu;
+	ctx->codec_surface = false;
+	return true;
+}
 
 static void on_h26x_decoded_frame(const struct uvc_codec_dec_frame *frame, void *opaque)
 {
@@ -3601,10 +3902,12 @@ static void on_h26x_decoded_frame(const struct uvc_codec_dec_frame *frame, void 
 	if (!frame_timestamp(cb->s, rx_ns, has_pts, uvc_pts, cb->clock_freq, same_batch, &ts))
 		return;
 	out->timestamp = ts;
-	obs_source_output_video2(cb->s->source, out);
+	atomic_store_explicit(&cb->s->cur_w, frame->width, memory_order_relaxed);
+	atomic_store_explicit(&cb->s->cur_h, frame->height, memory_order_relaxed);
 	cb->out_w = frame->width;
 	cb->out_h = frame->height;
 	cb->pushed = true;
+	obs_source_output_video2(cb->s->source, out);
 }
 
 /* Validates an assembled MJPEG, H.264/HEVC, or uncompressed frame, pushes it to OBS,
@@ -3728,29 +4031,67 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 		}
 		const uint64_t codec_pts_us = uvc_h26x_ts_ring_push(&ctx->h26x_ts_ring, received_ns, st->has_pts,
 								    st->frame_pts, same_batch_hint);
-		struct uvc_h26x_cb_ctx cb = {
-			.s = s,
-			.ts_ring = &ctx->h26x_ts_ring,
-			.received_ns = received_ns,
-			.has_pts = st->has_pts,
-			.pts = st->frame_pts,
-			.clock_freq = d->clock_frequency,
-			.same_batch_hint = same_batch_hint,
-		};
-		const int dec_r = uvc_codec_dec_decode(ctx->codec_dec, st->frame_buf, flen, codec_pts_us,
-						       on_h26x_decoded_frame, &cb);
-		if (dec_r < 0) {
-			s->frames_dropped++;
-			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
-				blog(LOG_WARNING, "uvc: %s MediaCodec 解码出错（%u 字节）", mode_kind_name(mode->kind),
-				     (unsigned)flen);
-			return UVC_DELIVER_CONTINUE;
+		if (ctx->codec_surface) {
+			struct uvc_h26x_surface_cb_ctx scb = {
+				.s = s,
+				.ts_ring = &ctx->h26x_ts_ring,
+				.received_ns = received_ns,
+				.has_pts = st->has_pts,
+				.pts = st->frame_pts,
+				.clock_freq = d->clock_frequency,
+				.same_batch_hint = same_batch_hint,
+				.surface_session = ctx->surface_session,
+			};
+			const int dec_r = uvc_codec_dec_decode_surface(
+				ctx->codec_dec, st->frame_buf, flen, codec_pts_us, on_h26x_surface_accept,
+				on_h26x_surface_rendered, &scb);
+			if (dec_r < 0) {
+				char detail[160];
+				snprintf(detail, sizeof(detail), "%s",
+					 uvc_codec_dec_failure_reason(ctx->codec_dec));
+				const enum uvc_surface_fail_reason reason =
+					(dec_r == UVC_CODEC_DEC_ERR_UNSUPPORTED) ? UVC_SURFACE_FAIL_FORMAT
+										 : UVC_SURFACE_FAIL_CODEC;
+				s->frames_dropped++;
+				uvc_h26x_fallback_to_cpu(ctx, reason, detail);
+				return UVC_DELIVER_CONTINUE;
+			}
+			if (dec_r == 0)
+				return UVC_DELIVER_CONTINUE;
+			uint32_t ow = 0, oh = 0;
+			if (uvc_codec_dec_get_output_size(ctx->codec_dec, &ow, &oh)) {
+				uvc_surface_session_set_format(s->surface, ctx->surface_session, ow, oh);
+				scb.out_w = ow;
+				scb.out_h = oh;
+			}
+			ctx->last_delivered_batch_id = ctx->batch_id;
+			s->cur_w = scb.out_w ? scb.out_w : mode->w;
+			s->cur_h = scb.out_h ? scb.out_h : mode->h;
+		} else {
+			struct uvc_h26x_cb_ctx cb = {
+				.s = s,
+				.ts_ring = &ctx->h26x_ts_ring,
+				.received_ns = received_ns,
+				.has_pts = st->has_pts,
+				.pts = st->frame_pts,
+				.clock_freq = d->clock_frequency,
+				.same_batch_hint = same_batch_hint,
+			};
+			const int dec_r = uvc_codec_dec_decode(ctx->codec_dec, st->frame_buf, flen, codec_pts_us,
+							       on_h26x_decoded_frame, &cb);
+			if (dec_r < 0) {
+				s->frames_dropped++;
+				if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0)
+					blog(LOG_WARNING, "uvc: %s MediaCodec 解码出错（%u 字节）",
+					     mode_kind_name(mode->kind), (unsigned)flen);
+				return UVC_DELIVER_CONTINUE;
+			}
+			if (!cb.pushed)
+				return UVC_DELIVER_CONTINUE;
+			ctx->last_delivered_batch_id = ctx->batch_id;
+			s->cur_w = cb.out_w ? cb.out_w : mode->w;
+			s->cur_h = cb.out_h ? cb.out_h : mode->h;
 		}
-		if (!cb.pushed)
-			return UVC_DELIVER_CONTINUE;
-		ctx->last_delivered_batch_id = ctx->batch_id;
-		s->cur_w = cb.out_w ? cb.out_w : mode->w;
-		s->cur_h = cb.out_h ? cb.out_h : mode->h;
 	} else {
 		uvc_cadence_observe_pts(&s->cadence, st->has_pts, st->frame_pts);
 		ctx->last_delivered_batch_id = ctx->batch_id;
@@ -3953,12 +4294,11 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 {
 	struct uvc_dev d = {.bridge_fd = fd, .chosen = -1};
 	struct uvc_stream st = {0};
-	struct uvc_frame_delivery_ctx fctx = {.yuyv_mode_idx = -1};
+	struct uvc_frame_delivery_ctx fctx = {.s = s, .yuyv_mode_idx = -1};
 	struct uvc_audio_worker audio_worker = {0};
 	struct uvc_libuvc_mode lmodes[MAX_MODES];
 	struct uvc_libuvc_session *sess = NULL;
 	tjhandle tj = NULL;
-	struct uvc_codec_dec *codec_dec = NULL;
 	bool modes_changed = false;
 	bool progress = false;
 	const uint64_t round_out_start = s->frames_out;
@@ -4094,9 +4434,8 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 			goto out;
 		}
 	} else if (is_h26x_kind(mode->kind)) {
-		codec_dec = uvc_codec_dec_create(mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264, mode->w,
-						 mode->h);
-		if (!codec_dec) {
+		if (!uvc_h26x_open_decoder(&fctx, mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264,
+					   mode->w, mode->h)) {
 			blog(LOG_ERROR, "uvc[libuvc]: 初始化 %s 硬件解码器失败", mode_kind_name(mode->kind));
 			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
 			goto out;
@@ -4130,12 +4469,10 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 	struct uvc_recovery recovery;
 	const uint64_t start_ns = os_gettime_ns();
 	uvc_recovery_start(&recovery, start_ns);
-	fctx.s = s;
 	fctx.d = &d;
 	fctx.mode = mode;
 	fctx.st = &st;
 	fctx.tj = tj;
-	fctx.codec_dec = codec_dec;
 	fctx.recovery = &recovery;
 	fctx.fps_window_start = start_ns;
 
@@ -4144,6 +4481,39 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 	uint64_t last_good_ns = start_ns;
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
+		if (!uvc_h26x_poll_runtime_failure(&fctx))
+			break;
+		/* A CPU decoder created by Surface fallback waits for CSD that the running
+		 * USB stream usually does not repeat. Reuse the shared recovery deadline
+		 * (reset by every usable frame) and reopen the stream once if frames keep
+		 * arriving but stay unusable. Surface remains disabled on device failures. */
+		if (fctx.surface_fallback_done && !fctx.codec_surface &&
+		    !fctx.surface_fallback_reopen_attempted &&
+		    uvc_recovery_poll(&recovery, os_gettime_ns()) != UVC_RECOVERY_WAIT) {
+			fctx.surface_fallback_reopen_attempted = true;
+			blog(LOG_WARNING,
+			     "uvc[libuvc]: Surface 回退后 CPU 会话无可用帧，安全重开 USB 流一次");
+			if (uvc_libuvc_stop_stream(sess, 2000) != 0) {
+				blog(LOG_WARNING, "uvc[libuvc]: 回退后安全重开停流超时，退出本轮会话");
+				break;
+			}
+			uint32_t reopen_iv = 0, reopen_pay = 0, reopen_max = 0;
+			const int rr = uvc_libuvc_start(sess, &lmodes[d.chosen], req_interval, strict_mode,
+							max_iv_delta, &reopen_iv, &reopen_pay, &reopen_max,
+							err_buf, sizeof(err_buf));
+			if (rr != 0) {
+				blog(LOG_ERROR, "uvc[libuvc]: 回退后安全重开失败：%s",
+				     err_buf[0] ? err_buf : "unknown");
+				break;
+			}
+			d.frame_interval = reopen_iv ? reopen_iv : req_interval;
+			d.payload_size = reopen_pay;
+			d.frame_buf_size = reopen_max;
+			memset(&fctx.h26x_ts_ring, 0, sizeof(fctx.h26x_ts_ring));
+			last_good_ns = os_gettime_ns();
+			uvc_recovery_start(&recovery, last_good_ns);
+			continue;
+		}
 		const uint8_t *fdata = NULL;
 		size_t flen = 0;
 		uint32_t fw = 0, fh = 0;
@@ -4151,6 +4521,8 @@ static bool uvc_run_once_libuvc(struct uvc_source *s, const char *open_name, int
 		uint64_t received_ns = 0;
 
 		const int gr = uvc_libuvc_get_frame(sess, &fdata, &flen, &fw, &fh, &ffmt, &received_ns, 200);
+		if (!uvc_h26x_poll_runtime_failure(&fctx))
+			break;
 		if (gr < 0) {
 			blog(LOG_ERROR, "uvc[libuvc]: 采帧失败 (%d)，退出本轮会话", gr);
 			set_status_int(s, "Status.PumpError", gr);
@@ -4252,8 +4624,7 @@ out:
 			sess = NULL;
 		}
 	}
-	if (codec_dec)
-		uvc_codec_dec_destroy(codec_dec);
+	uvc_h26x_close_decoder(&fctx);
 	if (tj)
 		tjDestroy(tj);
 	if (fd >= 0)
@@ -4277,13 +4648,12 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	struct uvc_raw_payload_state raw = {0};
 	struct uvc_bulk_payload_assembler bulk_asm = {0};
 	struct uvc_iso_assembler iso_asm = {0};
-	struct uvc_frame_delivery_ctx fctx = {.yuyv_mode_idx = -1};
+	struct uvc_frame_delivery_ctx fctx = {.s = s, .yuyv_mode_idx = -1};
 	bool raw_packets = false;
 	bool bulk_payload_mode = false;
 	unsigned capture_epoch = 1;
 	struct obs_android_usb_device devs[8];
 	tjhandle tj = NULL;
-	struct uvc_codec_dec *codec_dec = NULL;
 	struct uvc_audio_worker audio_worker = {0};
 	bool streaming = false;
 	bool vs_claimed = false;
@@ -4697,9 +5067,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 			goto out;
 		}
 	} else if (is_h26x_kind(mode->kind)) {
-		codec_dec = uvc_codec_dec_create(mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264, mode->w,
-						 mode->h);
-		if (!codec_dec) {
+		if (!uvc_h26x_open_decoder(&fctx, mode->kind == MODE_HEVC ? UVC_CODEC_HEVC : UVC_CODEC_H264,
+					   mode->w, mode->h)) {
 			blog(LOG_ERROR, "uvc: 初始化 %s MediaCodec 解码器失败", mode_kind_name(mode->kind));
 			set_status_key(s, "Status.JpegInitFailed", NULL, 0);
 			goto out;
@@ -4771,16 +5140,16 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	bool abort_stream = false; /* BMH ERR 超 10 秒：解析循环置位，出循环后拆会话 */
 	struct uvc_recovery recovery;
 	uvc_recovery_start(&recovery, last_wait_log_ns);
-	fctx.s = s;
 	fctx.d = &d;
 	fctx.mode = mode;
 	fctx.st = &st;
 	fctx.tj = tj;
-	fctx.codec_dec = codec_dec;
 	fctx.recovery = &recovery;
 	fctx.fps_window_start = last_wait_log_ns;
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
+		if (!uvc_h26x_poll_runtime_failure(&fctx))
+			break;
 		const int fatal = active_pump_error(&pump);
 		if (fatal) {
 			struct uvc_pump_view stats;
@@ -5564,8 +5933,7 @@ out:
 	uvc_audio_worker_stop(&audio_worker);
 	/* All callbacks must finish before closing the device/context or freeing parser buffers. */
 	stop_active_pump(&pump);
-	if (codec_dec)
-		uvc_codec_dec_destroy(codec_dec);
+	uvc_h26x_close_decoder(&fctx);
 	if (tj)
 		tjDestroy(tj);
 	if (active_pump_cancel_timed_out(&pump)) {
@@ -5888,6 +6256,7 @@ static bool uvc_resolve_unbuffered(obs_data_t *settings)
 
 static void uvc_apply_async_buffering(struct uvc_source *s, bool unbuffered)
 {
+	atomic_store_explicit(&s->unbuffered, unbuffered ? 1 : 0, memory_order_relaxed);
 	if (obs_source_async_unbuffered(s->source) != unbuffered)
 		obs_source_set_async_unbuffered(s->source, unbuffered);
 	if (obs_source_async_decoupled(s->source) != unbuffered)
@@ -6138,6 +6507,7 @@ static void uvc_settings_apply(struct uvc_source *s, obs_data_t *settings)
 		obs_data_set_string(settings, "usb_device_id", resolved_id);
 	s->bulk_raw_fallback = false;
 	s->bulk_payload_fallback = false;
+	atomic_store_explicit(&s->surface_disabled, 0, memory_order_relaxed);
 	s->backend = backend_string_to_kind(obs_data_get_string(settings, "uvc_backend"));
 
 	const char *fmt = obs_data_get_string(settings, "video_format");
@@ -6226,6 +6596,11 @@ static void *uvc_create(obs_data_t *settings, obs_source_t *source)
 	if (pthread_mutex_init(&s->mtx, NULL) != 0)
 		blog(LOG_ERROR, "uvc: 初始化互斥锁失败，状态文本更新将不受互斥保护");
 	atomic_init(&s->color_range, uvc_color_range(settings));
+	atomic_init(&s->unbuffered, 0);
+	atomic_init(&s->surface_disabled, 0);
+	s->surface = uvc_surface_state_create();
+	if (!s->surface)
+		blog(LOG_WARNING, "uvc: 初始化 Surface 状态失败，将仅使用 ByteBuffer 解码路径");
 	/* For a brand-new UVC source (no user-selected usb_device yet), auto-select the
 	 * first currently attached USB Video Class (UVC) device so adding a source works
 	 * out of the box without accidentally selecting USB drives/audio DACs/peripherals. */
@@ -6254,6 +6629,13 @@ static void uvc_destroy(void *data)
 		return;
 	uvc_stop_thread(s);
 	uvc_source_release_retire_gate(s);
+	if (s->surface) {
+		obs_enter_graphics();
+		uvc_surface_cleanup_graphics(s->surface);
+		obs_leave_graphics();
+		uvc_surface_state_destroy(s->surface);
+		s->surface = NULL;
+	}
 	android_usb_wait_destroy(&s->usb_wait);
 	pthread_mutex_destroy(&s->mtx);
 	pthread_mutex_destroy(&s->lifecycle_mtx);
@@ -6271,6 +6653,71 @@ static void uvc_deactivate(void *data)
 	uvc_stop_thread(s);
 	uvc_clear_negotiated_mode(s);
 	obs_source_output_video(s->source, NULL);
+	atomic_store_explicit(&s->cur_w, 0, memory_order_relaxed);
+	atomic_store_explicit(&s->cur_h, 0, memory_order_relaxed);
+}
+
+static void uvc_video_tick(void *data, float seconds)
+{
+	UNUSED_PARAMETER(seconds);
+	struct uvc_source *s = data;
+	if (!s || !s->surface)
+		return;
+	if (uvc_surface_is_active(s->surface)) {
+		if (uvc_source_has_deinterlace(s->source))
+			uvc_surface_request_failure_current(s->surface, UVC_SURFACE_FAIL_DEINTERLACE);
+		else if (uvc_source_has_async_filter(s->source))
+			uvc_surface_request_failure_current(s->surface, UVC_SURFACE_FAIL_FILTER);
+		else {
+			const enum uvc_surface_fail_reason reason = uvc_surface_config_fail_reason(s);
+			if (reason != UVC_SURFACE_FAIL_NONE)
+				uvc_surface_request_failure_current(s->surface, reason);
+		}
+	}
+	uvc_surface_tick(s->surface, os_gettime_ns());
+}
+
+static void uvc_video_render(void *data, gs_effect_t *effect)
+{
+	UNUSED_PARAMETER(effect);
+	struct uvc_source *s = data;
+	if (!s)
+		return;
+	if (s->surface) {
+		uint32_t w = 0, h = 0;
+		gs_texture_t *tex = uvc_surface_render_frame(s->surface, &w, &h);
+		if (tex && w && h) {
+			const bool prev_linear = gs_set_linear_srgb(false);
+			gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+			while (gs_effect_loop(draw, "Draw"))
+				obs_source_draw(tex, 0, 0, w, h, false);
+			gs_set_linear_srgb(prev_linear);
+			return;
+		}
+	}
+	obs_source_draw_async_frame(s->source);
+}
+
+static uint32_t uvc_get_width(void *data)
+{
+	struct uvc_source *s = data;
+	if (!s)
+		return 0;
+	uint32_t w = 0, h = 0;
+	if (s->surface && uvc_surface_get_dimensions(s->surface, &w, &h) && w)
+		return w;
+	return atomic_load_explicit(&s->cur_w, memory_order_relaxed);
+}
+
+static uint32_t uvc_get_height(void *data)
+{
+	struct uvc_source *s = data;
+	if (!s)
+		return 0;
+	uint32_t w = 0, h = 0;
+	if (s->surface && uvc_surface_get_dimensions(s->surface, &w, &h) && h)
+		return h;
+	return atomic_load_explicit(&s->cur_h, memory_order_relaxed);
 }
 
 static int settings_effective_fmt_kind(obs_data_t *settings)
@@ -6305,6 +6752,10 @@ static void uvc_update(void *data, obs_data_t *settings)
 	const int new_fps = (int)obs_data_get_int(settings, "fps");
 	const int new_fmt = fmt_string_to_kind(obs_data_get_string(settings, "video_format"));
 
+	const bool old_unbuffered = atomic_load_explicit(&s->unbuffered, memory_order_relaxed) != 0;
+	const enum video_range_type old_range =
+		(enum video_range_type)atomic_load_explicit(&s->color_range, memory_order_relaxed);
+	const enum video_colorspace old_cs = s->colorspace;
 	const bool res_changed = strcmp(new_res ? new_res : "", s->res_setting) != 0;
 	const bool custom_res_changed = strcmp(new_res ? new_res : "", "custom") == 0 &&
 					(new_w != s->width || new_h != s->height);
@@ -6324,10 +6775,26 @@ static void uvc_update(void *data, obs_data_t *settings)
 	const bool new_yuv_low_latency = obs_data_get_bool(settings, "yuv_low_latency");
 	const bool new_raw_ll = new_yuv_low_latency && is_yuv_mode_kind(settings_effective_fmt_kind(settings));
 	const bool raw_ll_changed = new_raw_ll != raw_low_latency(s);
+	const int raw_new_cs = (int)obs_data_get_int(settings, "yuv_colorspace");
+	const enum video_colorspace new_cs =
+		(raw_new_cs == VIDEO_CS_601 || raw_new_cs == VIDEO_CS_SRGB || raw_new_cs == VIDEO_CS_2100_PQ ||
+		 raw_new_cs == VIDEO_CS_2100_HLG)
+			? (enum video_colorspace)raw_new_cs
+			: VIDEO_CS_709;
+	const bool old_surface_cfg_ok = uvc_surface_config_values_ok(old_cs, old_range, old_unbuffered);
+	const bool new_surface_cfg_ok =
+		uvc_surface_config_values_ok(new_cs, uvc_color_range(settings), unbuffered);
+	bool surface_cfg_changed = false;
+	if (old_surface_cfg_ok != new_surface_cfg_ok) {
+		pthread_mutex_lock(&s->mtx);
+		surface_cfg_changed = s->negotiated_valid ? is_h26x_kind(s->negotiated_kind)
+							 : is_h26x_kind(new_fmt);
+		pthread_mutex_unlock(&s->mtx);
+	}
 	bool changed = (dev_changed && !path_synced) || backend_changed || fmt_changed || res_changed ||
 		       custom_res_changed || iv_changed || custom_fps_changed || raw_ll_changed ||
 		       obs_data_get_int(settings, "yuv_colorspace") != s->colorspace ||
-		       obs_data_get_int(settings, "audio_device") != s->audio_device;
+		       obs_data_get_int(settings, "audio_device") != s->audio_device || surface_cfg_changed;
 	if (changed) {
 		uvc_stop_thread(s);
 		uvc_clear_negotiated_mode(s);
@@ -6439,6 +6906,8 @@ static bool on_safe_eject(obs_properties_t *props, obs_property_t *property, voi
 	const bool drained = uvc_retire_wait_drained(s, 2500);
 	uvc_clear_negotiated_mode(s);
 	obs_source_output_video(s->source, NULL);
+	atomic_store_explicit(&s->cur_w, 0, memory_order_relaxed);
+	atomic_store_explicit(&s->cur_h, 0, memory_order_relaxed);
 
 	const char *status_key = drained ? "Status.SafelyEjected" : "Status.SafelyEjecting";
 	set_status_key(s, status_key, NULL, 0);
@@ -7256,13 +7725,20 @@ static obs_properties_t *uvc_properties(void *data)
 struct obs_source_info uvc_input_info = {
 	.id = "android_video_input",
 	.type = OBS_SOURCE_TYPE_INPUT,
-	/* 异步源：靠 obs_source_output_video 推帧，宽高由 libobs 从帧里推 */
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
+	/* 混合架构：CPU 异步帧（MJPEG/raw/H.26x ByteBuffer）+ 可选 H.264/HEVC MediaCodec Surface
+	 * 直通绘制（OBS_SOURCE_CUSTOM_DRAW + video_render）；Surface 不可用或运行期条件不满足时
+	 * 保持旧 ByteBuffer 异步路径。 */
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE |
+			OBS_SOURCE_CUSTOM_DRAW,
 	.get_name = uvc_getname,
 	.create = uvc_create,
 	.destroy = uvc_destroy,
 	.activate = uvc_activate,
 	.deactivate = uvc_deactivate,
+	.video_tick = uvc_video_tick,
+	.video_render = uvc_video_render,
+	.get_width = uvc_get_width,
+	.get_height = uvc_get_height,
 	.update = uvc_update,
 	.save = uvc_save,
 	.get_defaults = uvc_get_defaults,

@@ -14,7 +14,7 @@ set_source_files_properties(${_libuvc_sources} PROPERTIES
   COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-sign-compare;-Wno-unused-variable;-Wno-deprecated-declarations;-Wno-shorten-64-to-32"
 )
 
-target_sources(android-capture PRIVATE uvc-input.c uvc-bulk-pump.c uvc-iso-pump.c uvc-backend-libuvc.c uvc-codec-dec.c ${_libuvc_sources})
+target_sources(android-capture PRIVATE uvc-input.c uvc-bulk-pump.c uvc-iso-pump.c uvc-backend-libuvc.c uvc-codec-dec.c uvc-surface.c ${_libuvc_sources})
 target_include_directories(android-capture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuvc/include")
 target_link_libraries(android-capture PRIVATE OBS::libobs $<$<PLATFORM_ID:Android>:log>)
 

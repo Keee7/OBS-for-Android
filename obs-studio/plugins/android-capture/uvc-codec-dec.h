@@ -53,6 +53,10 @@ struct uvc_h26x_gate {
 typedef void (*uvc_codec_dec_cb)(const struct uvc_codec_dec_frame *frame, void *opaque);
 
 struct uvc_codec_dec;
+struct ANativeWindow;
+
+#define UVC_CODEC_DEC_ERR_FATAL (-1)
+#define UVC_CODEC_DEC_ERR_UNSUPPORTED (-2)
 
 /* Inspect an Annex-B H.264 or HEVC access unit and return a bitmask of enum uvc_h26x_nal_flag. */
 uint32_t uvc_h26x_scan_nal_flags(const uint8_t *data, size_t len, enum uvc_codec_kind codec);
@@ -72,12 +76,38 @@ bool uvc_codec_resolve_output_frame(const struct uvc_codec_output_layout *layout
 				    struct uvc_codec_dec_frame *out);
 
 struct uvc_codec_dec *uvc_codec_dec_create(enum uvc_codec_kind codec, uint32_t width, uint32_t height);
+
+/* Optional MediaCodec Surface output. The caller owns the ANativeWindow (typically backed by an
+ * AImageReader) and must keep it valid until the decoder is destroyed/stopped. Configures the
+ * decoder with the surface instead of linear NV12/I420 output, and renders output buffers with
+ * releaseOutputBuffer(render=true). */
+struct uvc_codec_dec *uvc_codec_dec_create_surface(enum uvc_codec_kind codec, uint32_t width, uint32_t height,
+						   struct ANativeWindow *window, char *err_buf, size_t err_cap);
+bool uvc_codec_dec_is_surface(const struct uvc_codec_dec *dec);
+bool uvc_codec_dec_get_output_size(const struct uvc_codec_dec *dec, uint32_t *width, uint32_t *height);
+const char *uvc_codec_dec_failure_reason(const struct uvc_codec_dec *dec);
+
+typedef bool (*uvc_codec_dec_surface_accept_cb)(int64_t pts_us, void *opaque);
+typedef void (*uvc_codec_dec_surface_rendered_cb)(int64_t pts_us, void *opaque);
+
 void uvc_codec_dec_destroy(struct uvc_codec_dec *dec);
 
-/* Feed one UVC Frame-Based Annex-B access unit and synchronously invoke cb for each decoded frame.
- * Returns number of decoded frames delivered (>= 0), or -1 on fatal decoder error. */
+/* Feed one UVC Frame-Based Annex-B access unit.
+ * ByteBuffer mode: synchronously invokes cb for each decoded frame and returns the number of
+ * decoded frames delivered (>= 0), or < 0 on fatal decoder error.
+ * Surface mode: cb is not invoked; renderable output buffers are submitted with
+ * releaseOutputBuffer(render=true) and the number of rendered buffers (>= 0) is returned,
+ * or < 0 on fatal decoder/format error. Config-only output slots are never rendered. */
 int uvc_codec_dec_decode(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
 			 uvc_codec_dec_cb cb, void *opaque);
+
+/* Surface-mode decode with optional per-output gating/notification callbacks.
+ * accept_cb (if non-NULL) is called for each renderable output before it is released; returning
+ * false releases the slot without rendering. rendered_cb (if non-NULL) is called after a slot was
+ * successfully released with render=true. */
+int uvc_codec_dec_decode_surface(struct uvc_codec_dec *dec, const uint8_t *data, size_t len, uint64_t pts_us,
+				 uvc_codec_dec_surface_accept_cb accept_cb,
+				 uvc_codec_dec_surface_rendered_cb rendered_cb, void *opaque);
 
 #define UVC_H26X_TS_RING_CAP 32
 
