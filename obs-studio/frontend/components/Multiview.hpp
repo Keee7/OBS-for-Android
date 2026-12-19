@@ -4,6 +4,11 @@
 
 #include <vector>
 
+#ifdef __ANDROID__
+#include <memory>
+class OBSAndroidMultiviewCache;
+#endif
+
 enum class MultiviewLayout : uint8_t {
 	HORIZONTAL_TOP_8_SCENES = 0,
 	HORIZONTAL_BOTTOM_8_SCENES = 1,
@@ -26,6 +31,9 @@ public:
 	OBSSource GetSourceByPosition(int x, int y);
 
 private:
+#ifdef __ANDROID__
+	std::unique_ptr<OBSAndroidMultiviewCache> androidCache;
+#endif
 	bool drawLabel, drawSafeArea;
 	MultiviewLayout multiviewLayout;
 	size_t maxSrcs;

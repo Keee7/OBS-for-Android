@@ -3166,6 +3166,20 @@ void obs_remove_main_render_callback(void (*draw)(void *param, uint32_t cx, uint
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 }
 
+size_t obs_get_main_render_callback_count(void)
+{
+	size_t count;
+
+	if (!obs)
+		return 0;
+
+	pthread_mutex_lock(&obs->data.draw_callbacks_mutex);
+	count = obs->data.draw_callbacks.num;
+	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
+
+	return count;
+}
+
 void obs_add_main_rendered_callback(void (*rendered)(void *param), void *param)
 {
 	struct rendered_callback data = {rendered, param};

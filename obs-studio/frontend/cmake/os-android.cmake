@@ -9,6 +9,8 @@
 target_sources(
   obs-studio
   PRIVATE
+    components/OBSAndroidMultiviewCache.cpp
+    components/OBSAndroidMultiviewReuse.cpp
     utility/AndroidCodecCapabilities.cpp
     utility/AndroidRuntimeBootstrap.cpp
     utility/CrashHandler_Android.cpp

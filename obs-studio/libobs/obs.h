@@ -923,6 +923,7 @@ EXPORT void obs_remove_tick_callback(void (*tick)(void *param, float seconds), v
 
 EXPORT void obs_add_main_render_callback(void (*draw)(void *param, uint32_t cx, uint32_t cy), void *param);
 EXPORT void obs_remove_main_render_callback(void (*draw)(void *param, uint32_t cx, uint32_t cy), void *param);
+EXPORT size_t obs_get_main_render_callback_count(void);
 
 EXPORT void obs_add_main_rendered_callback(void (*rendered)(void *param), void *param);
 EXPORT void obs_remove_main_rendered_callback(void (*rendered)(void *param), void *param);

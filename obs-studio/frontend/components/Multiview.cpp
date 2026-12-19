@@ -7,11 +7,18 @@
 
 #ifdef __ANDROID__
 #include <OBSApp.hpp>
+#include <components/OBSAndroidMultiviewCache.hpp>
+#include <components/OBSAndroidMultiviewReuse.hpp>
 #include <util/dstr.h>
+
+#include <algorithm>
 #endif
 
 Multiview::Multiview()
 {
+#ifdef __ANDROID__
+	androidCache = std::make_unique<OBSAndroidMultiviewCache>();
+#endif
 	InitSafeAreas(&actionSafeMargin, &graphicsSafeMargin, &fourByThreeSafeMargin, &leftLine, &topLine, &rightLine);
 }
 
@@ -31,7 +38,14 @@ Multiview::~Multiview()
 	gs_vertexbuffer_destroy(leftLine);
 	gs_vertexbuffer_destroy(topLine);
 	gs_vertexbuffer_destroy(rightLine);
+#ifdef __ANDROID__
+	if (androidCache)
+		androidCache->DestroyGfx();
+#endif
 	obs_leave_graphics();
+#ifdef __ANDROID__
+	androidCache.reset();
+#endif
 }
 
 static OBSSource CreateLabel(const char *name, size_t h)
@@ -254,6 +268,23 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 	OBSSource programSrc = main->GetProgramSource();
 	bool studioMode = main->IsPreviewProgramMode();
 
+#ifdef __ANDROID__
+	const int androidOptMask =
+		(androidCache && multiviewLayout != MultiviewLayout::HORIZONTAL_TOP_24_SCENES)
+			? androidCache->BeginFrame()
+			: 0;
+	const bool androidOptBorders = (androidOptMask & 1) != 0;
+	const bool androidSharedMain =
+		(androidOptMask & 4) != 0 && !studioMode &&
+		multiviewLayout != MultiviewLayout::SCENES_ONLY_4_SCENES &&
+		multiviewLayout != MultiviewLayout::SCENES_ONLY_9_SCENES &&
+		multiviewLayout != MultiviewLayout::SCENES_ONLY_16_SCENES &&
+		multiviewLayout != MultiviewLayout::SCENES_ONLY_25_SCENES &&
+		OBSAndroidMultiviewCache::BakeSharedMain(
+			*androidCache, (uint32_t)std::max(1, int(ppiCX * scale)),
+			(uint32_t)std::max(1, int(ppiCY * scale)), fw, fh);
+#endif
+
 	auto drawBox = [&](float cx, float cy, uint32_t colorVal) {
 		gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
 		gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
@@ -408,11 +439,27 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 		gs_matrix_pop();
 	};
 
+	auto paintPanel = [&](bool fillOuter, float bx, float by, float bw, float bh, uint32_t color) {
+#ifdef __ANDROID__
+		if (androidOptBorders) {
+			OBSAndroidMultiviewCache::DrawBorder(bx, by, bw, bh, thickness, color);
+			return;
+		}
+#endif
+		if (fillOuter)
+			paintAreaWithColor(bx, by, bw, bh, color);
+		paintAreaWithColor(bx + thickness, by + thickness, bw - thicknessx2, bh - thicknessx2,
+				   backgroundColor);
+	};
+
 	// Define the whole usable region for the multiview
 	startRegion(x, y, targetCX * scale, targetCY * scale, 0.0f, fw, 0.0f, fh);
 
 	// Change the background color to highlight all sources
-	drawBox(fw, fh, outerColor);
+#ifdef __ANDROID__
+	if (!androidOptBorders)
+#endif
+		drawBox(fw, fh, outerColor);
 
 	/* ----------------------------- */
 	/* draw sources                  */
@@ -423,8 +470,7 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 
 		if (i >= multiviewScenes.size()) {
 			// Just paint the background and continue
-			paintAreaWithColor(sourceX, sourceY, scenesCX, scenesCY, outerColor);
-			paintAreaWithColor(siX, siY, siCX, siCY, backgroundColor);
+			paintPanel(true, sourceX, sourceY, scenesCX, scenesCY, outerColor);
 			continue;
 		}
 
@@ -439,8 +485,7 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 		}
 
 		// Paint the background
-		paintAreaWithColor(sourceX, sourceY, scenesCX, scenesCY, colorVal);
-		paintAreaWithColor(siX, siY, siCX, siCY, backgroundColor);
+		paintPanel(true, sourceX, sourceY, scenesCX, scenesCY, colorVal);
 
 		/* ----------- */
 
@@ -449,7 +494,18 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 		gs_matrix_translate3f(siX, siY, 0.0f);
 		gs_matrix_scale3f(siScaleX, siScaleY, 1.0f);
 		setRegion(siX, siY, siCX, siCY);
+#ifdef __ANDROID__
+		if (obsAndroidMultiviewCanReuseMainCanvas(src)) {
+			if (androidSharedMain)
+				androidCache->DrawSharedMain(fw, fh);
+			else
+				obs_render_main_texture();
+		} else {
+			obs_source_video_render(src);
+		}
+#else
 		obs_source_video_render(src);
+#endif
 		endRegion();
 		gs_matrix_pop();
 
@@ -494,7 +550,7 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 	calcPreviewProgram(false);
 
 	// Paint the background
-	paintAreaWithColor(sourceX, sourceY, ppiCX, ppiCY, backgroundColor);
+	paintPanel(false, sourceX - thickness, sourceY - thickness, pvwprgCX, pvwprgCY, outerColor);
 
 	// Scale and Draw the preview
 	gs_matrix_push();
@@ -504,7 +560,12 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 	if (studioMode) {
 		obs_source_video_render(previewSrc);
 	} else {
-		obs_render_main_texture();
+#ifdef __ANDROID__
+		if (androidSharedMain)
+			androidCache->DrawSharedMain(fw, fh);
+		else
+#endif
+			obs_render_main_texture();
 	}
 
 	if (drawSafeArea) {
@@ -541,14 +602,19 @@ void Multiview::Render(uint32_t cx, uint32_t cy)
 	offset = labelOffset(multiviewLayout, programLabel, pvwprgCX);
 	calcPreviewProgram(true);
 
-	paintAreaWithColor(sourceX, sourceY, ppiCX, ppiCY, backgroundColor);
+	paintPanel(false, sourceX - thickness, sourceY - thickness, pvwprgCX, pvwprgCY, outerColor);
 
 	// Scale and Draw the program
 	gs_matrix_push();
 	gs_matrix_translate3f(sourceX, sourceY, 0.0f);
 	gs_matrix_scale3f(ppiScaleX, ppiScaleY, 1.0f);
 	setRegion(sourceX, sourceY, ppiCX, ppiCY);
-	obs_render_main_texture();
+#ifdef __ANDROID__
+	if (androidSharedMain)
+		androidCache->DrawSharedMain(fw, fh);
+	else
+#endif
+		obs_render_main_texture();
 	endRegion();
 	gs_matrix_pop();
 
