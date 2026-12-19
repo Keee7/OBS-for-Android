@@ -104,6 +104,7 @@ struct mp_media {
 	os_sem_t *sem;
 	bool preload_frame;
 	bool stopping;
+	bool hold_at_eof;
 	bool looping;
 	bool active;
 	bool reset;
@@ -116,6 +117,7 @@ struct mp_media {
 	bool reset_ts;
 	bool seek;
 	bool seek_next_ts;
+	bool initial_seek_exact;
 	int64_t seek_pos;
 };
 

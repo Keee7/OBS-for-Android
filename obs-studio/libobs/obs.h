@@ -1188,6 +1188,12 @@ EXPORT void obs_source_default_render(obs_source_t *source);
  * Requires the graphics context. Does not recurse through filters/video_render. */
 EXPORT void obs_source_draw_async_frame(obs_source_t *source);
 
+/** Returns true when obs_source_draw_async_frame() would currently draw a frame
+ * produced by the current async generation (after filters and deinterlace have
+ * processed it). Use after obs_source_output_video(source, NULL) to start a new
+ * generation. Does not modify state. */
+EXPORT bool obs_source_async_frame_drawable(obs_source_t *source);
+
 /** Adds a filter to the source (which is used whenever the source is used) */
 EXPORT void obs_source_filter_add(obs_source_t *source, obs_source_t *filter);
 

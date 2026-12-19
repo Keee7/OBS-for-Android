@@ -676,6 +676,228 @@ static void seek_to(mp_media_t *m, int64_t pos)
 		mp_decode_flush(&m->a);
 }
 
+static bool mp_media_abort_requested(mp_media_t *m)
+{
+	bool abort = false;
+	pthread_mutex_lock(&m->mutex);
+	abort = m->kill || m->stopping || m->reset;
+	pthread_mutex_unlock(&m->mutex);
+	return abort;
+}
+
+static void mp_decode_drop_frame(struct mp_decode *d)
+{
+	AVFrame *frame = d->in_frame;
+
+#ifdef __ANDROID__
+	if (d->android_surface && frame && frame->format == AV_PIX_FMT_MEDIACODEC && frame->data[3])
+		av_mediacodec_release_buffer((AVMediaCodecBuffer *)frame->data[3], 0);
+#endif
+	if (d->in_frame)
+		av_frame_unref(d->in_frame);
+	if (d->hw_frame && d->hw_frame != d->in_frame)
+		av_frame_unref(d->hw_frame);
+	if (d->sw_frame && d->sw_frame != d->in_frame)
+		av_frame_unref(d->sw_frame);
+	d->frame_ready = false;
+	d->frame = NULL;
+}
+
+static void mp_decode_restore_frame(struct mp_decode *d, AVFrame *held, int64_t frame_pts, int64_t next_pts)
+{
+	if (!d->in_frame)
+		return;
+	av_frame_unref(d->in_frame);
+	av_frame_move_ref(d->in_frame, held);
+	d->frame = d->in_frame;
+	d->frame_pts = frame_pts;
+	d->next_pts = next_pts;
+	d->eof = false;
+	d->frame_ready = true;
+}
+
+/* Decode forward from the demux keyframe, dropping audio/video frames earlier
+ * than target_ns so the ready frame is at the requested position instead of the
+ * preceding keyframe. Discarded frames are unreferenced immediately; when the
+ * target lies past EOF the last decoded frame of each stream is restored. */
+static bool mp_media_decode_discard_before_target(mp_media_t *m, int64_t target_ns)
+{
+	bool video_done = !m->has_video;
+	bool audio_done = !m->has_audio;
+	AVFrame *last_video = NULL;
+	AVFrame *last_audio = NULL;
+	bool have_last_video = false;
+	bool have_last_audio = false;
+	int64_t last_video_pts = 0, last_video_next = 0;
+	int64_t last_audio_pts = 0, last_audio_next = 0;
+	bool interrupted = false;
+	bool ok = true;
+	int64_t audio_target_ns = target_ns;
+
+	while (!(video_done && audio_done)) {
+		if (mp_media_abort_requested(m)) {
+			interrupted = true;
+			break;
+		}
+
+		if (m->has_video && !video_done) {
+			if (m->v.frame_ready) {
+				if (m->v.frame_pts >= target_ns) {
+					video_done = true;
+					if (m->v.frame_pts > audio_target_ns)
+						audio_target_ns = m->v.frame_pts;
+				} else {
+					AVFrame *src = m->v.frame ? m->v.frame : m->v.in_frame;
+					if (!last_video)
+						last_video = av_frame_alloc();
+					if (last_video && src) {
+						av_frame_unref(last_video);
+						have_last_video = av_frame_ref(last_video, src) == 0;
+					} else {
+						have_last_video = false;
+					}
+					if (have_last_video) {
+						last_video_pts = m->v.frame_pts;
+						last_video_next = m->v.next_pts;
+					}
+					mp_decode_drop_frame(&m->v);
+				}
+			} else if (m->v.eof) {
+				video_done = true;
+			}
+		}
+
+		if (m->has_audio && !audio_done) {
+			if (m->a.frame_ready) {
+				/* Wait for the video target frame to be known so audio
+				 * never starts ahead of the video frame we resume at. */
+				if (video_done && m->a.frame_pts >= audio_target_ns) {
+					audio_done = true;
+				} else if (video_done) {
+					AVFrame *src = m->a.frame ? m->a.frame : m->a.in_frame;
+					if (!last_audio)
+						last_audio = av_frame_alloc();
+					if (last_audio && src) {
+						av_frame_unref(last_audio);
+						have_last_audio = av_frame_ref(last_audio, src) == 0;
+					} else {
+						have_last_audio = false;
+					}
+					if (have_last_audio) {
+						last_audio_pts = m->a.frame_pts;
+						last_audio_next = m->a.next_pts;
+					}
+					mp_decode_drop_frame(&m->a);
+				}
+			} else if (m->a.eof) {
+				audio_done = true;
+			}
+		}
+
+		if (video_done && audio_done)
+			break;
+
+		const bool need_video = m->has_video && !video_done && !m->v.frame_ready && !m->v.eof;
+		const bool need_audio = m->has_audio && !audio_done && !m->a.frame_ready && !m->a.eof;
+		if (!need_video && !need_audio) {
+			if (m->has_video && !video_done && !m->v.frame_ready)
+				video_done = true;
+			if (m->has_audio && !audio_done && !m->a.frame_ready)
+				audio_done = true;
+			continue;
+		}
+
+		if (!m->eof) {
+			int ret = mp_media_next_packet(m);
+			if (ret == AVERROR_EOF || ret == AVERROR_EXIT) {
+				m->eof = true;
+			} else if (ret < 0) {
+				ok = false;
+				break;
+			}
+		}
+
+		m->obsframe.data[0] = NULL;
+
+		if (need_video && !mp_decode_frame(&m->v)) {
+			ok = false;
+			break;
+		}
+		if (need_audio && !mp_decode_frame(&m->a)) {
+			ok = false;
+			break;
+		}
+	}
+
+	if (ok && !interrupted) {
+		if (m->has_video && !m->v.frame_ready && have_last_video)
+			mp_decode_restore_frame(&m->v, last_video, last_video_pts, last_video_next);
+		if (m->has_audio && !m->a.frame_ready && have_last_audio)
+			mp_decode_restore_frame(&m->a, last_audio, last_audio_pts, last_audio_next);
+	}
+
+	av_frame_free(&last_video);
+	av_frame_free(&last_audio);
+	return ok && !interrupted;
+}
+
+/* Initial resume seek: keep the existing demux keyframe fallback, but decode
+ * forward on the worker thread to the requested position before presenting or
+ * resuming playback. Only used for the initial reopen seek, leaving normal
+ * user seeks and other media sources on the existing path. */
+static bool seek_to_exact(mp_media_t *m, int64_t pos)
+{
+	AVStream *stream = NULL;
+	int stream_index = 0;
+
+	if (m->has_video && m->v.stream) {
+		stream = m->v.stream;
+		stream_index = stream->index;
+	} else if (m->has_audio && m->a.stream) {
+		stream = m->a.stream;
+		stream_index = stream->index;
+	} else if (m->fmt && m->fmt->nb_streams > 0) {
+		stream = m->fmt->streams[0];
+		stream_index = 0;
+	}
+	if (!stream)
+		return false;
+
+	int seek_flags;
+	if (m->fmt->duration == AV_NOPTS_VALUE)
+		seek_flags = AVSEEK_FLAG_FRAME;
+	else
+		seek_flags = AVSEEK_FLAG_BACKWARD;
+
+	int64_t seek_target = seek_flags == AVSEEK_FLAG_BACKWARD
+				      ? av_rescale_q(pos, AV_TIME_BASE_Q, stream->time_base)
+				      : pos;
+
+	if (m->is_local_file) {
+		int ret = av_seek_frame(m->fmt, stream_index, seek_target, seek_flags);
+		if (ret < 0)
+			blog(LOG_WARNING, "MP: Failed to seek: %s", av_err2str(ret));
+
+		if (m->has_video)
+			mp_decode_flush(&m->v);
+		if (m->has_audio)
+			mp_decode_flush(&m->a);
+		m->eof = false;
+
+		if (!mp_media_decode_discard_before_target(m, pos * 1000)) {
+			if (!mp_media_abort_requested(m))
+				blog(LOG_WARNING, "MP: Initial exact seek decode failed");
+			return false;
+		}
+	}
+
+	if (m->pause && m->seek_next_ts && m->v_preload_cb && m->has_video) {
+		if (mp_media_prepare_frames(m))
+			mp_media_next_video(m, true);
+	}
+	return true;
+}
+
 bool mp_media_reset(mp_media_t *m)
 {
 	bool stopping;
@@ -714,7 +936,9 @@ bool mp_media_reset(mp_media_t *m)
 		m->next_ns = 0;
 	}
 
-	m->pause = false;
+	/* Do not clear m->pause here: a pause request may already have been
+	 * applied before the worker's startup reset, and explicit stop/restart
+	 * paths clear pause themselves (mp_media_play/mp_media_stop/eof). */
 
 	if (!active && m->is_local_file && m->v_preload_cb)
 		mp_media_next_video(m, true);
@@ -752,16 +976,34 @@ bool mp_media_eof(mp_media_t *m)
 
 	if (eof) {
 		bool looping;
+		bool hold;
 
 		pthread_mutex_lock(&m->mutex);
 		looping = m->looping;
 		if (!looping) {
 			m->active = false;
 			m->stopping = true;
+			m->pause = false;
+		}
+		hold = !looping && m->hold_at_eof;
+		if (hold) {
+			/* A control request queued before EOF must not reposition the finished item. */
+			m->reset = false;
+			m->seek = false;
+			m->reset_ts = false;
+			m->preload_frame = false;
 		}
 		pthread_mutex_unlock(&m->mutex);
 
-		mp_media_reset(m);
+		if (hold) {
+			/* Keep the final timestamp/frame and notify once. The worker
+			 * then blocks on the semaphore until killed; the caller must
+			 * destroy the media rather than reuse it. */
+			if (m->stop_cb)
+				m->stop_cb(m->opaque);
+		} else {
+			mp_media_reset(m);
+		}
 	}
 
 	return eof;
@@ -904,6 +1146,23 @@ static inline bool mp_media_thread(mp_media_t *m)
 	}
 	if (!mp_media_reset(m)) {
 		return false;
+	}
+
+	/* Apply a seek that was queued before the worker entered its loop (initial
+	 * reopen position or an early caller seek). Doing it after reset and before
+	 * waiting on the semaphore keeps a paused startup at the requested position
+	 * and emits the seek frame through the normal paused preload path. */
+	pthread_mutex_lock(&m->mutex);
+	bool initial_seek = m->seek;
+	int64_t initial_seek_pos = m->seek_pos;
+	m->seek = false;
+	pthread_mutex_unlock(&m->mutex);
+	if (initial_seek) {
+		m->seek_next_ts = true;
+		if (m->initial_seek_exact && m->is_local_file)
+			seek_to_exact(m, initial_seek_pos);
+		else
+			seek_to(m, initial_seek_pos);
 	}
 
 	for (;;) {
@@ -1057,6 +1316,19 @@ bool mp_media_init(mp_media_t *media, const struct mp_media_info *info)
 	media->request_preload = info->request_preload;
 	media->is_local_file = info->is_local_file;
 	media->reconnecting = info->reconnecting;
+	/* Cached/full_decode and other existing callers keep the legacy EOF reset. */
+	media->hold_at_eof = info->hold_at_eof && !info->full_decode;
+	/* Apply the optional startup state before the worker thread starts. */
+	if (!info->full_decode && info->initial_active) {
+		media->active = true;
+		media->looping = false;
+		media->pause = info->initial_paused;
+		if (info->initial_seek) {
+			media->seek = true;
+			media->seek_pos = info->initial_seek_ms * 1000;
+			media->initial_seek_exact = info->initial_seek_exact;
+		}
+	}
 	da_init(media->packet_pool);
 
 	if (!info->is_local_file || media->speed < 1 || media->speed > 200)
@@ -1135,6 +1407,7 @@ void mp_media_play(mp_media_t *m, bool loop, bool reconnecting)
 
 	m->looping = loop;
 	m->active = true;
+	m->pause = false;
 	m->reconnecting = reconnecting;
 
 	pthread_mutex_unlock(&m->mutex);
@@ -1171,6 +1444,7 @@ void mp_media_stop(mp_media_t *m)
 		m->reset = true;
 		m->active = false;
 		m->stopping = true;
+		m->pause = false;
 	}
 	pthread_mutex_unlock(&m->mutex);
 

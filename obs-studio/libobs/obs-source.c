@@ -258,6 +258,7 @@ static bool obs_source_init(struct obs_source *source)
 	obs_context_init_control(&source->context, source, (obs_destroy_cb)obs_source_destroy);
 
 	source->deinterlace_top_first = true;
+	source->async_generation = 1;
 	source->audio_mixers = 0xFF;
 
 	source->private_settings = obs_data_create();
@@ -2252,6 +2253,8 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	source->async_trc = frame->trc;
 
 	gs_enter_context(obs->video.graphics);
+	source->async_cur_texture_generation = 0;
+	source->async_prev_texture_generation = 0;
 
 	for (size_t c = 0; c < MAX_AV_PLANES; c++) {
 		gs_texture_destroy(source->async_textures[c]);
@@ -2658,12 +2661,26 @@ static inline void check_to_swap_bgrx_bgra(obs_source_t *source, struct obs_sour
 	}
 }
 
+static struct obs_source_frame *get_async_frame(obs_source_t *source, uint64_t *generation)
+{
+	pthread_mutex_lock(&source->async_mutex);
+	struct obs_source_frame *frame = source->cur_async_frame;
+	source->cur_async_frame = NULL;
+	if (generation)
+		*generation = source->async_generation;
+	if (frame)
+		os_atomic_inc_long(&frame->refs);
+	pthread_mutex_unlock(&source->async_mutex);
+	return frame;
+}
+
 static void obs_source_update_async_video(obs_source_t *source)
 {
 	if (!source->async_rendered) {
 		source->async_rendered = true;
 
-		struct obs_source_frame *frame = obs_source_get_frame(source);
+		uint64_t generation;
+		struct obs_source_frame *frame = get_async_frame(source, &generation);
 		if (frame) {
 			check_to_swap_bgrx_bgra(source, frame);
 
@@ -2673,8 +2690,10 @@ static void obs_source_update_async_video(obs_source_t *source)
 			}
 
 			if (source->async_update_texture) {
-				update_async_textures(source, frame, source->async_textures, source->async_texrender);
+				const bool texture_updated = update_async_textures(source, frame, source->async_textures,
+										   source->async_texrender);
 				source->async_update_texture = false;
+				source->async_cur_texture_generation = texture_updated ? generation : 0;
 			}
 
 			source->async_last_rendered_ts = frame->timestamp;
@@ -2821,6 +2840,35 @@ void obs_source_draw_async_frame(obs_source_t *source)
 		deinterlace_render(source);
 	else
 		obs_source_render_async_video(source);
+}
+
+bool obs_source_async_frame_drawable(obs_source_t *source)
+{
+	if (!obs_source_valid(source, "obs_source_async_frame_drawable") ||
+	    !(source->info.output_flags & OBS_SOURCE_ASYNC))
+		return false;
+
+	bool drawable = false;
+	pthread_mutex_lock(&source->async_mutex);
+	const uint64_t generation = source->async_generation;
+	if (deinterlacing_enabled(source)) {
+		if (source->async_cur_texture_generation == generation &&
+		    source->async_prev_texture_generation == generation && source->async_width &&
+		    source->async_height) {
+			gs_texture_t *cur_tex = source->async_texrender
+							? gs_texrender_get_texture(source->async_texrender)
+							: source->async_textures[0];
+			gs_texture_t *prev_tex = source->async_prev_texrender
+							 ? gs_texrender_get_texture(source->async_prev_texrender)
+							 : source->async_prev_textures[0];
+			drawable = cur_tex && prev_tex;
+		}
+	} else {
+		drawable = source->async_active && source->async_cur_texture_generation == generation &&
+			   source->async_textures[0] != NULL;
+	}
+	pthread_mutex_unlock(&source->async_mutex);
+	return drawable;
 }
 
 static inline void obs_source_render_filters(obs_source_t *source)
@@ -3737,6 +3785,9 @@ static void obs_source_output_video_internal(obs_source_t *source, const struct 
 		pthread_mutex_lock(&source->async_mutex);
 		source->async_active = false;
 		source->last_frame_ts = 0;
+		source->async_generation++;
+		if (!source->async_generation)
+			source->async_generation = 1;
 		free_async_cache(source);
 		pthread_mutex_unlock(&source->async_mutex);
 		return;
@@ -4486,23 +4537,9 @@ static struct obs_source_frame *get_closest_frame_bounded(obs_source_t *source, 
  */
 struct obs_source_frame *obs_source_get_frame(obs_source_t *source)
 {
-	struct obs_source_frame *frame = NULL;
-
 	if (!obs_source_valid(source, "obs_source_get_frame"))
 		return NULL;
-
-	pthread_mutex_lock(&source->async_mutex);
-
-	frame = source->cur_async_frame;
-	source->cur_async_frame = NULL;
-
-	if (frame) {
-		os_atomic_inc_long(&frame->refs);
-	}
-
-	pthread_mutex_unlock(&source->async_mutex);
-
-	return frame;
+	return get_async_frame(source, NULL);
 }
 
 void obs_source_release_frame(obs_source_t *source, struct obs_source_frame *frame)

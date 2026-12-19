@@ -1010,6 +1010,12 @@ struct obs_source {
 	uint32_t async_convert_width[MAX_AV_PLANES];
 	uint32_t async_convert_height[MAX_AV_PLANES];
 	uint64_t async_last_rendered_ts;
+	/* Async video generation tracking. Bumped by an explicit
+	 * obs_source_output_video(NULL), and recorded when a frame from the current
+	 * generation is actually uploaded to the draw textures. */
+	uint64_t async_generation;
+	uint64_t async_cur_texture_generation;
+	uint64_t async_prev_texture_generation;
 
 	pthread_mutex_t caption_cb_mutex;
 	DARRAY(struct caption_cb_info) caption_cb_list;

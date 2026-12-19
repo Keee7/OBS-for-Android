@@ -31,8 +31,22 @@ media_playback_t *media_playback_create(const struct mp_media_info *info)
 	media_playback_t *mp = bzalloc(sizeof(*mp));
 	mp->is_cached = info->is_local_file && info->full_decode;
 
-	if ((mp->is_cached && !mp_cache_init(&mp->cache, info)) ||
-	    (!mp->is_cached && !mp_media_init(&mp->media, info))) {
+	if (mp->is_cached) {
+		if (!mp_cache_init(&mp->cache, info)) {
+			bfree(mp);
+			return NULL;
+		}
+		/* The cached path has its own startup ordering; keep its existing
+		 * behaviour by applying an optional initial state through the normal
+		 * cache control calls. */
+		if (info->initial_active) {
+			mp_cache_play(&mp->cache, false);
+			if (info->initial_seek)
+				mp_cache_seek(&mp->cache, info->initial_seek_ms);
+			if (info->initial_paused)
+				mp_cache_play_pause(&mp->cache, true);
+		}
+	} else if (!mp_media_init(&mp->media, info)) {
 		bfree(mp);
 		return NULL;
 	}

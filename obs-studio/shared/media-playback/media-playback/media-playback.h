@@ -60,6 +60,26 @@ struct mp_media_info {
 	bool reconnecting;
 	bool request_preload;
 	bool full_decode;
+	/* Playlist item mode (threaded, non-cached playback only): on natural
+	 * non-looping EOF, park the media at its final timestamp/frame and notify
+	 * stop_cb once without resetting, rewinding, preloading the first frame,
+	 * or emitting audio. The caller owns advancing/ending and destroys the
+	 * media to restart it. Default false preserves the existing
+	 * rewind-and-preload EOF behaviour for ffmpeg_source, cached/full_decode
+	 * and looping playback. */
+	bool hold_at_eof;
+	/* Optional startup state for threaded (non-cached) playback, applied before
+	 * the media worker thread starts so an initial seek/pause request cannot
+	 * race the worker's startup reset. When initial_active is set, the caller
+	 * must not also call media_playback_play()/seek()/play_pause() for the
+	 * initial state. */
+	bool initial_active;
+	bool initial_paused;
+	bool initial_seek;
+	/* Decode forward from the demux keyframe and discard frames earlier than
+	 * initial_seek_ms on the worker thread (used for paused/resumed reopen). */
+	bool initial_seek_exact;
+	int64_t initial_seek_ms;
 };
 
 extern media_playback_t *media_playback_create(const struct mp_media_info *info);

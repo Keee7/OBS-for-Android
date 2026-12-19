@@ -239,16 +239,20 @@ void deinterlace_update_async_video(obs_source_t *source)
 
 	const bool updated = source->cur_async_frame != NULL;
 	struct obs_source_frame *frame = source->prev_async_frame;
+	const uint64_t generation = source->async_generation;
 	source->prev_async_frame = NULL;
+	if (frame)
+		os_atomic_inc_long(&frame->refs);
 
 	pthread_mutex_unlock(&source->async_mutex);
 
 	if (frame) {
-		os_atomic_inc_long(&frame->refs);
-
+		bool prev_updated = false;
 		if (set_async_texture_size(source, frame)) {
-			update_async_textures(source, frame, source->async_prev_textures, source->async_prev_texrender);
+			prev_updated = update_async_textures(source, frame, source->async_prev_textures,
+							     source->async_prev_texrender);
 		}
+		source->async_prev_texture_generation = prev_updated ? generation : 0;
 
 		obs_source_release_frame(source, frame);
 
@@ -264,6 +268,10 @@ void deinterlace_update_async_video(obs_source_t *source)
 			source->async_prev_texrender = source->async_texrender;
 			source->async_texrender = prev;
 		}
+
+		uint64_t prev_generation = source->async_cur_texture_generation;
+		source->async_cur_texture_generation = source->async_prev_texture_generation;
+		source->async_prev_texture_generation = prev_generation;
 	}
 }
 
