@@ -215,7 +215,15 @@ void OBSQTDisplay::CreateDisplay()
 		if (!androidDisplay->attachExternalDisplay(androidExternalDisplayId, androidExternalDismissed))
 			return;
 	} else {
-		if (!androidDisplay->attach(window))
+		// Role selects the Android host backend: main-window previews use a behind-window
+		// SurfaceView, floating windows use a mediaOverlay SurfaceView, and dialog-embedded
+		// previews always use TextureView so they compose above every SurfaceView layer.
+		const OBSAndroidDisplayRole role =
+			isWindow() ? OBSAndroidDisplayRole::FloatingWindow
+				   : (this->window() && this->window()->inherits("QMainWindow")
+					      ? OBSAndroidDisplayRole::MainEmbedded
+					      : OBSAndroidDisplayRole::DialogEmbedded);
+		if (!androidDisplay->attach(window, role))
 			return;
 	}
 

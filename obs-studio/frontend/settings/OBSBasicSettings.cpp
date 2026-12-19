@@ -30,6 +30,7 @@
 #include <utility/audio-encoders.hpp>
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
+#include <widgets/OBSAndroidDisplay.hpp>
 #include <widgets/OBSAndroidKeepAlive.hpp>
 #include <QCheckBox>
 #endif
@@ -388,6 +389,13 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->replayWhileStreaming, CHECK_CHANGED,  GENERAL_CHANGED);
 	HookWidget(ui->keepReplayStreamStops,CHECK_CHANGED,  GENERAL_CHANGED);
 #ifdef __ANDROID__
+	androidUiRefreshRate = new QComboBox(ui->groupBox_15);
+	androidUiRefreshRate->setObjectName(QStringLiteral("androidUiRefreshRate"));
+	if (ui->formLayout_32) {
+		ui->formLayout_32->addRow(QTStr("Basic.Settings.General.AndroidUiRefreshRate"), androidUiRefreshRate);
+	}
+	HookWidget(androidUiRefreshRate, COMBO_CHANGED, GENERAL_CHANGED);
+
 	keepScreenOnDuringCapture =
 		new QCheckBox(QTStr("Basic.Settings.General.KeepScreenOnDuringCapture"), ui->groupBox_16);
 	keepScreenOnDuringCapture->setObjectName(QStringLiteral("keepScreenOnDuringCapture"));
@@ -1666,6 +1674,17 @@ void OBSBasicSettings::LoadGeneralSettings()
 	ui->keepReplayStreamStops->setChecked(keepReplayStreamStops);
 
 #ifdef __ANDROID__
+	if (androidUiRefreshRate) {
+		androidUiRefreshRate->clear();
+		androidUiRefreshRate->addItem(QTStr("Basic.Settings.General.AndroidUiRefreshRate.Auto"), 0);
+		for (int hz : obsAndroidSupportedRefreshRates()) {
+			androidUiRefreshRate->addItem(QStringLiteral("%1 Hz").arg(hz), hz);
+		}
+		const int savedHz = static_cast<int>(
+			config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate"));
+		const int idx = androidUiRefreshRate->findData(savedHz);
+		androidUiRefreshRate->setCurrentIndex(idx >= 0 ? idx : 0);
+	}
 	if (keepScreenOnDuringCapture) {
 		bool keepScreenOn =
 			config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
@@ -3630,6 +3649,11 @@ void OBSBasicSettings::SaveGeneralSettings()
 	}
 
 #ifdef __ANDROID__
+	if (androidUiRefreshRate && WidgetChanged(androidUiRefreshRate)) {
+		const int hz = androidUiRefreshRate->currentData().toInt();
+		config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate", hz);
+		obsAndroidSetPreferredRefreshRate(hz);
+	}
 	bool syncAndroidControls = false;
 	if (keepScreenOnDuringCapture && WidgetChanged(keepScreenOnDuringCapture)) {
 		const bool enabled = keepScreenOnDuringCapture->isChecked();

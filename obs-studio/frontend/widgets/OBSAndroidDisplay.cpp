@@ -17,6 +17,7 @@
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <cmath>
@@ -91,6 +92,21 @@ void nativePresentationDismissed(JNIEnv *, jclass, jlong id)
 	dispatchToQtMainThread(id, [](OBSAndroidDisplay *display) { display->dismissed(); });
 }
 
+jstring nativeGetSystemProperty(JNIEnv *env, jclass, jstring keyObj)
+{
+	if (!env || !keyObj)
+		return nullptr;
+	const char *key = env->GetStringUTFChars(keyObj, nullptr);
+	if (!key)
+		return nullptr;
+	char value[PROP_VALUE_MAX] = {0};
+	const int len = __system_property_get(key, value);
+	env->ReleaseStringUTFChars(keyObj, key);
+	if (len <= 0)
+		return nullptr;
+	return env->NewStringUTF(value);
+}
+
 bool registerSurfaceCallback()
 {
 	static const bool registered = [] {
@@ -98,6 +114,8 @@ bool registerSurfaceCallback()
 		return env.registerNativeMethods(displayHostClass, {
 			{ "nativeSurfaceChanged", "(JLandroid/view/Surface;I)V",
 			  reinterpret_cast<void *>(nativeSurfaceChanged) },
+			{ "nativeGetSystemProperty", "(Ljava/lang/String;)Ljava/lang/String;",
+			  reinterpret_cast<void *>(nativeGetSystemProperty) },
 		});
 	}();
 	return registered;
@@ -176,7 +194,7 @@ OBSAndroidDisplay::~OBSAndroidDisplay()
 		host.callMethod<void>("close");
 }
 
-bool OBSAndroidDisplay::attach(QWindow *window)
+bool OBSAndroidDisplay::attach(QWindow *window, OBSAndroidDisplayRole role)
 {
 	if (host.isValid())
 		return true;
@@ -191,7 +209,8 @@ bool OBSAndroidDisplay::attach(QWindow *window)
 
 	externalMode = false;
 	parent = QJniObject(view);
-	host = QJniObject(displayHostClass, "(Landroid/view/ViewGroup;J)V", parent.object(), jlong(id));
+	host = QJniObject(displayHostClass, "(Landroid/view/ViewGroup;JI)V", parent.object(), jlong(id),
+			  jint(static_cast<int>(role)));
 	return host.isValid();
 }
 
@@ -269,6 +288,51 @@ QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
 		}
 	}
 	return event->globalPosition().toPoint();
+}
+
+QList<int> obsAndroidSupportedRefreshRates()
+{
+	QList<int> rates;
+	const QJniObject activity = obsAndroidActivity();
+	if (!activity.isValid())
+		return rates;
+
+	const QJniObject arrObj = QJniObject::callStaticObjectMethod(displayHostClass, "getSupportedRefreshRates",
+								     "(Landroid/app/Activity;)[I", activity.object());
+	QJniEnvironment env;
+	if (env.checkAndClearExceptions() || !arrObj.isValid())
+		return rates;
+
+	auto arr = arrObj.object<jintArray>();
+	if (!arr)
+		return rates;
+
+	const jsize len = env->GetArrayLength(arr);
+	if (len <= 0)
+		return rates;
+
+	rates.reserve(len);
+	jint *elems = env->GetIntArrayElements(arr, nullptr);
+	if (elems) {
+		for (jsize i = 0; i < len; ++i) {
+			if (elems[i] > 0)
+				rates.append(static_cast<int>(elems[i]));
+		}
+		env->ReleaseIntArrayElements(arr, elems, JNI_ABORT);
+	}
+	return rates;
+}
+
+void obsAndroidSetPreferredRefreshRate(int targetHz)
+{
+	const QJniObject activity = obsAndroidActivity();
+	if (!activity.isValid())
+		return;
+
+	QJniObject::callStaticMethod<void>(displayHostClass, "setPreferredRefreshRate", "(Landroid/app/Activity;I)V",
+					   activity.object(), static_cast<jint>(targetHz));
+	QJniEnvironment env;
+	env.checkAndClearExceptions();
 }
 
 void obsAndroidDisplayLog(const char *fmt, ...)

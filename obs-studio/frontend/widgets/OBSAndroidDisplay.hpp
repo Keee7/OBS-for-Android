@@ -25,13 +25,19 @@ struct ObsAndroidExternalDisplay {
 
 QList<ObsAndroidExternalDisplay> obsAndroidExternalDisplays();
 
+enum class OBSAndroidDisplayRole : int {
+	MainEmbedded = 0,
+	FloatingWindow = 1,
+	DialogEmbedded = 2,
+};
+
 // Hosts one OBS display inside the native view of its Qt widget, or on an external Presentation display.
 class OBSAndroidDisplay {
 public:
 	OBSAndroidDisplay(QObject *context, std::function<void()> changed);
 	~OBSAndroidDisplay();
 
-	bool attach(QWindow *window);
+	bool attach(QWindow *window, OBSAndroidDisplayRole role);
 	bool attachExternalDisplay(int displayId, std::function<void()> onDismissed);
 	void *acquireWindow() const;
 	QSize surfaceSize() const { return externalSize; }
@@ -52,5 +58,7 @@ private:
 
 void obsAndroidAttachRawTouchTracker(const QWidget *w);
 QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event);
+QList<int> obsAndroidSupportedRefreshRates();
+void obsAndroidSetPreferredRefreshRate(int targetHz);
 void obsAndroidDisplayLog(const char *fmt, ...);
 #endif

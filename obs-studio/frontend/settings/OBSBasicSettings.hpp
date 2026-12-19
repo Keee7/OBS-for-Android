@@ -217,6 +217,7 @@ private:
 
 	void UpdateColorFormatSpaceWarning();
 #ifdef __ANDROID__
+	QComboBox *androidUiRefreshRate = nullptr;
 	QCheckBox *keepScreenOnDuringCapture = nullptr;
 	QCheckBox *notificationQuickActions = nullptr;
 	QCheckBox *floatingControlsEnabled = nullptr;

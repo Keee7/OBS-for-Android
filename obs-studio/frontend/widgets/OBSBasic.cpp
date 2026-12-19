@@ -209,13 +209,25 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	androidKeepAliveWatchdog->setInterval(1000);
 	connect(androidKeepAliveWatchdog, &QTimer::timeout, this, [this] { SyncAndroidKeepAlive(); });
 
-	// A visible preview follows the video clock, including while an output is active.
+	// A visible preview follows the video clock, including while an output is active
+	// or while another app's floating window temporarily holds focus (ApplicationInactive).
 	auto syncPreviewVisibility = [this] {
-		if (ui && ui->preview)
-			obs_display_set_android_background_paused(ui->preview->GetDisplay(),
-							  QGuiApplication::applicationState() != Qt::ApplicationActive);
+		if (ui && ui->preview) {
+			const auto appState = QGuiApplication::applicationState();
+			const bool bgPaused =
+				(appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden);
+			obs_display_set_android_background_paused(ui->preview->GetDisplay(), bgPaused);
+		}
 	};
-	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, syncPreviewVisibility);
+	auto applyAndroidUiRefreshRate = [] {
+		const int hz = static_cast<int>(
+			config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate"));
+		obsAndroidSetPreferredRefreshRate(hz);
+	};
+	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, [syncPreviewVisibility, applyAndroidUiRefreshRate] {
+		syncPreviewVisibility();
+		applyAndroidUiRefreshRate();
+	});
 
 	// Output signals can arrive before libobs clears output->active. Reconcile
 	// on the GUI thread and keep checking until the output really goes idle.
@@ -234,13 +246,17 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
 	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
+	if (QGuiApplication::applicationState() == Qt::ApplicationActive)
+		applyAndroidUiRefreshRate();
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
-		[this, syncPreviewVisibility](Qt::ApplicationState state) {
+		[this, syncPreviewVisibility, applyAndroidUiRefreshRate](Qt::ApplicationState state) {
 			const bool active = (state == Qt::ApplicationActive);
 			obsAndroidKeepAliveSetAppForeground(active);
 			syncPreviewVisibility();
-			if (active)
+			if (active) {
 				SyncAndroidKeepAlive(true);
+				applyAndroidUiRefreshRate();
+			}
 		});
 
 	if (!obsAndroidKeepAliveRegisterActions([](int action) {
