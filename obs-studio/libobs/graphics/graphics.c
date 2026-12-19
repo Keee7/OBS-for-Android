@@ -1420,26 +1420,51 @@ gs_texture_t *gs_texture_create(uint32_t width, uint32_t height, enum gs_color_f
 struct android_surface_wrapper {
 	gs_android_encoder_surface_t *backend;
 	bool (*submit)(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
+	void (*set_levels)(gs_android_encoder_surface_t *, float, float);
 	void (*destroy)(gs_android_encoder_surface_t *);
 };
 
 static void (*android_set_submit_fences_fn)(void **, void **) = NULL;
 
-gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *window)
+gs_android_encoder_surface_t *gs_android_encoder_surface_create_ex(
+	void *window, const struct gs_android_encoder_surface_config *config)
 {
-	if (!gs_valid("gs_android_encoder_surface_create") || !window)
+	if (!gs_valid("gs_android_encoder_surface_create_ex") || !window || !config)
 		return NULL;
 	struct gs_exports *e = &thread_graphics->exports;
 	android_set_submit_fences_fn = e->device_android_encoder_surface_set_submit_fences;
 	gs_android_encoder_surface_t *backend =
-		e->device_android_encoder_surface_create(thread_graphics->device, window);
+		e->device_android_encoder_surface_create_ex(thread_graphics->device, window, config);
 	if (!backend)
 		return NULL;
 	struct android_surface_wrapper *s = bzalloc(sizeof(*s));
 	s->backend = backend;
 	s->submit = e->device_android_encoder_surface_submit;
+	s->set_levels = e->device_android_encoder_surface_set_hdr_levels;
 	s->destroy = e->device_android_encoder_surface_destroy;
 	return s;
+}
+
+gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *window)
+{
+	const struct gs_android_encoder_surface_config config = {
+		.is_10bit = false,
+		.mode = GS_ANDROID_ENCODER_SURFACE_AUTO,
+		.transfer = GS_ANDROID_ENCODER_TRANSFER_SRGB,
+		.matrix = GS_ANDROID_ENCODER_MATRIX_709,
+		.full_range = false,
+	};
+	return gs_android_encoder_surface_create_ex(window, &config);
+}
+
+void gs_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *surface, float sdr_white_nits,
+					       float hdr_nominal_peak_level)
+{
+	struct android_surface_wrapper *s = surface;
+	if (!s)
+		return;
+	if (s->set_levels)
+		s->set_levels(s->backend, sdr_white_nits, hdr_nominal_peak_level);
 }
 
 bool gs_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,

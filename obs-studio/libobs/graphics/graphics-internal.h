@@ -30,6 +30,9 @@
 struct gs_exports {
 #ifdef __ANDROID__
 	gs_android_encoder_surface_t *(*device_android_encoder_surface_create)(gs_device_t *, void *);
+	gs_android_encoder_surface_t *(*device_android_encoder_surface_create_ex)(
+		gs_device_t *, void *, const struct gs_android_encoder_surface_config *);
+	void (*device_android_encoder_surface_set_hdr_levels)(gs_android_encoder_surface_t *, float, float);
 	bool (*device_android_encoder_surface_submit)(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
 	void (*device_android_encoder_surface_destroy)(gs_android_encoder_surface_t *);
 	void *(*device_android_fence_create)(gs_device_t *);

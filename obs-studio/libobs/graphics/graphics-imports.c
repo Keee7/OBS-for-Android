@@ -42,6 +42,8 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	bool success = true;
 #ifdef __ANDROID__
 	GRAPHICS_IMPORT(device_android_encoder_surface_create);
+	GRAPHICS_IMPORT(device_android_encoder_surface_create_ex);
+	GRAPHICS_IMPORT(device_android_encoder_surface_set_hdr_levels);
 	GRAPHICS_IMPORT(device_android_encoder_surface_submit);
 	GRAPHICS_IMPORT(device_android_encoder_surface_destroy);
 	GRAPHICS_IMPORT(device_android_fence_create);

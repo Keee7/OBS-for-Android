@@ -39,6 +39,9 @@ EXPORT void device_leave_context(gs_device_t *device);
 EXPORT void *device_get_device_obj(gs_device_t *device);
 #ifdef __ANDROID__
 EXPORT gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t *, void *);
+EXPORT gs_android_encoder_surface_t *
+device_android_encoder_surface_create_ex(gs_device_t *, void *, const struct gs_android_encoder_surface_config *);
+EXPORT void device_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *, float, float);
 EXPORT bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
 EXPORT void device_android_encoder_surface_destroy(gs_android_encoder_surface_t *);
 EXPORT void *device_android_fence_create(gs_device_t *);

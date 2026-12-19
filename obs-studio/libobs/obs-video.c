@@ -658,14 +658,25 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 		video->rgb_encode_texture = output_texture;
 
 		if (gpu_active) {
-			convert_textures = video->convert_textures_encode;
+#ifdef __ANDROID__
+			/* RGB-rendered mixes (RGBA / P010 RGBA16F) feed RGB texture
+			 * encoders directly from rgb_encode_texture. */
+			if (!video->using_rgb_tex)
+#endif
+				convert_textures = video->convert_textures_encode;
 #ifdef _WIN32
 			copy_surfaces = video->copy_surfaces_encode;
 			channel_count = 1;
 #endif
 		}
 
+#ifdef __ANDROID__
+		/* P010 Surface encoding reads the RGBA16F output texture directly;
+		 * only raw consumers need the GPU P010 conversion targets. */
+		if (video->gpu_conversion && (!video->using_rgb_tex || raw_active)) {
+#else
 		if (video->gpu_conversion) {
+#endif
 			render_convert_texture(video, convert_textures, output_texture);
 		}
 

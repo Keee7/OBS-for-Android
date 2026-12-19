@@ -865,8 +865,10 @@ static void set_hdr10_metadata(AMediaFormat *format)
 {
 	float peak = obs_get_video_hdr_nominal_peak_level();
 	const uint16_t nits = peak > 0.f && peak <= 10000.f ? (uint16_t)peak : 1000;
-	/* CTA-861.3 static metadata type 1, with Rec.2020 primaries and D65 white. */
-	const uint16_t values[] = {35400, 14600, 8500, 39850, 6550, 2300, 15635, 16450, nits, 0, nits, nits};
+	/* CTA-861.3 static metadata type 1, with Display P3 primaries and D65
+	 * white to match the container mastering metadata written by
+	 * obs-ffmpeg/ffmpeg-mux (ffmpeg-mux.c). */
+	const uint16_t values[] = {34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, nits, 0, nits, nits};
 	uint8_t data[1 + sizeof(values)] = {0};
 	for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
 		data[1 + i * 2] = (uint8_t)values[i];
@@ -922,7 +924,8 @@ static const char *input_mode_label(enum mc_input_mode mode)
 }
 
 static bool start_candidate(struct encoder *e, const char *component, int w, int h, int query_num, int keyint,
-			    int control_value, int32_t input_color_format, bool relaxed, const char *mismatch)
+			    int control_value, int32_t input_color_format, bool relaxed, const char *mismatch,
+			    enum gs_android_encoder_surface_mode surface_mode)
 {
 	const char *fail_stage = "createCodecByName";
 	media_status_t fail_status = AMEDIA_OK;
@@ -984,19 +987,47 @@ static bool start_candidate(struct encoder *e, const char *component, int w, int
 			fail_status = status;
 			goto error;
 		}
-		obs_enter_graphics();
-		e->surface = gs_android_encoder_surface_create(e->window);
-		obs_leave_graphics();
-		if (!e->surface) {
-			fail_stage = "encoder_surface_create";
-			goto error;
-		}
-		if (e->color_range == MC_COLOR_RANGE_FULL) {
+		if (e->format->p010) {
+			const int32_t dataspace = mc_dataspace(e->color_standard, e->color_transfer, e->color_range);
+			if (ANativeWindow_setBuffersDataSpace(e->window, dataspace) != 0) {
+				mc_log(LOG_WARNING,
+				       "[android-mediacodec] ANativeWindow_setBuffersDataSpace(0x%08x) rejected for %s",
+				       dataspace, component);
+				fail_stage = "setBuffersDataSpace";
+				goto error;
+			}
+		} else if (e->color_range == MC_COLOR_RANGE_FULL) {
 			const int32_t dataspace = mc_dataspace(e->color_standard, e->color_transfer, e->color_range);
 			if (ANativeWindow_setBuffersDataSpace(e->window, dataspace) != 0)
 				mc_log(LOG_WARNING,
 				       "[android-mediacodec] ANativeWindow_setBuffersDataSpace(0x%08x) rejected for %s",
 				       dataspace, component);
+		}
+		obs_enter_graphics();
+		if (e->format->p010) {
+			struct gs_android_encoder_surface_config cfg = {
+				.is_10bit = true,
+				.mode = surface_mode,
+				.transfer = e->colorspace == VIDEO_CS_2100_PQ
+						    ? GS_ANDROID_ENCODER_TRANSFER_PQ
+						    : (e->colorspace == VIDEO_CS_2100_HLG
+							       ? GS_ANDROID_ENCODER_TRANSFER_HLG
+							       : GS_ANDROID_ENCODER_TRANSFER_SRGB),
+				.matrix = (e->colorspace == VIDEO_CS_2100_PQ ||
+					   e->colorspace == VIDEO_CS_2100_HLG)
+						  ? GS_ANDROID_ENCODER_MATRIX_2020
+						  : (e->colorspace == VIDEO_CS_601 ? GS_ANDROID_ENCODER_MATRIX_601
+										   : GS_ANDROID_ENCODER_MATRIX_709),
+				.full_range = e->color_range == MC_COLOR_RANGE_FULL,
+			};
+			e->surface = gs_android_encoder_surface_create_ex(e->window, &cfg);
+		} else {
+			e->surface = gs_android_encoder_surface_create(e->window);
+		}
+		obs_leave_graphics();
+		if (!e->surface) {
+			fail_stage = "encoder_surface_create";
+			goto error;
 		}
 		e->input_mode = MC_INPUT_SURFACE;
 	} else {
@@ -1144,17 +1175,34 @@ static bool try_start_candidates(struct encoder *e, int w, int h, int query_num,
 		       component, e->mode, control_value, (long long)low, (long long)high, controls_ok, supported);
 		bool started = false;
 		if (supported) {
-			if (e->format->p010)
+			if (e->format->p010) {
+				if (raw_yuv) {
+					started = start_candidate(e, component, w, h, query_num, keyint,
+								  control_value, MC_COLOR_P010, relaxed, mismatch,
+								  GS_ANDROID_ENCODER_SURFACE_AUTO);
+				} else {
+					/* Try RGB10 first, then retry on a fresh codec and
+					 * fresh createInputSurface window with YUV10. */
+					started = start_candidate(e, component, w, h, query_num, keyint,
+								  control_value, MC_COLOR_SURFACE, relaxed, mismatch,
+								  GS_ANDROID_ENCODER_SURFACE_RGB10);
+					if (!started)
+						started = start_candidate(e, component, w, h, query_num,
+									  keyint, control_value, MC_COLOR_SURFACE,
+									  relaxed, mismatch,
+									  GS_ANDROID_ENCODER_SURFACE_YUV10);
+				}
+			} else if (!raw_yuv)
 				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_P010, relaxed, mismatch);
-			else if (!raw_yuv)
-				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_SURFACE, relaxed, mismatch);
+							  MC_COLOR_SURFACE, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO);
 			else
 				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_YUV420_SEMIPLANAR, relaxed, mismatch) ||
+							  MC_COLOR_YUV420_SEMIPLANAR, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO) ||
 					  start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_YUV420_PLANAR, relaxed, mismatch);
+							  MC_COLOR_YUV420_PLANAR, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO);
 		}
 		bfree(component);
 		bfree(mismatch);
@@ -1304,9 +1352,30 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	e->keyint_pts = keyint_frames > 0 ? keyint_frames * base_den : 0;
 	e->last_kf_realign_slot = -1;
 	if (e->format->p010) {
-		try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
+		const bool try_surface = obs_encoder_gpu_encode_available(obs);
+		bool surface_range_rejected = false;
+		if (try_surface) {
+			try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
+			surface_range_rejected = e->range_rejected;
+		}
+		if (!e->started) {
+			e->range_rejected = false;
+			if (try_surface)
+				mc_log(LOG_WARNING,
+				       "[android-mediacodec] Surface direct encoding failed for %s (%dx%d range=%d); falling back to ByteBuffer P010",
+				       e->format->codec, w, h, e->color_range);
+			if (try_start_candidates(e, w, h, query_num, keyint, (int)quality, true)) {
+				obs_encoder_fallback_to_raw(obs);
+				mc_log(LOG_INFO,
+				       "[android-mediacodec] session=%llu event=bytebuffer-fallback codec=%s input=%s",
+				       (unsigned long long)e->session_id, e->format->codec,
+				       input_mode_label(e->input_mode));
+			} else if (surface_range_rejected && !e->range_rejected) {
+				e->range_rejected = true;
+			}
+		}
 	} else {
-		const bool try_surface = (obs_encoder_get_caps(obs) & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
+		const bool try_surface = obs_encoder_gpu_encode_available(obs);
 		bool surface_range_rejected = false;
 		if (try_surface) {
 			try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
@@ -1567,8 +1636,13 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	enum submit_result submitted;
 	if (frame)
 		submitted = submit_yuv(e, frame, ns);
-	else
+	else {
+		if (e->format->p010)
+			gs_android_encoder_surface_set_hdr_levels(e->surface,
+								 obs_get_video_sdr_white_level(),
+								 obs_get_video_hdr_nominal_peak_level());
 		submitted = gs_android_encoder_surface_submit(e->surface, texture, ns) ? SUBMIT_OK : SUBMIT_FAILED;
+	}
 	if (realign_slot > 0 && submitted == SUBMIT_OK) {
 		e->last_kf_realign_slot = realign_slot;
 		e->keyframe_realign_needed = false;
@@ -1746,8 +1820,8 @@ static struct obs_encoder_info encoder_info = {
 	.encode_raw_flush = flush,
 	.encode_texture2 = encode,
 	.encode_texture_flush = flush,
-	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_DYN_BITRATE |
-		OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE,
+	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB |
+		OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE,
 };
 static bool encoder_available(const struct codec_spec *format, int profile)
 {
@@ -1775,10 +1849,8 @@ bool obs_module_load(void)
 		info.codec = format->codec;
 		info.type_data = (void *)format;
 		if (format->p010) {
-			info.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE;
-			info.encode_texture2 = NULL;
-			info.encode_texture_flush = NULL;
 			info.get_video_info = p010_video_info;
+			info.caps |= OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F;
 		}
 		obs_register_encoder(&info);
 	}

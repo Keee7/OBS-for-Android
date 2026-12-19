@@ -18,6 +18,10 @@
 #include "obs.h"
 #include "obs-internal.h"
 #include "util/util_uint64.h"
+#ifdef __ANDROID__
+#include <string.h>
+#include <sys/system_properties.h>
+#endif
 
 #define encoder_active(encoder) os_atomic_load_bool(&encoder->active)
 #define set_encoder_active(encoder, val) os_atomic_set_bool(&encoder->active, val)
@@ -246,7 +250,7 @@ static inline bool gpu_encode_available(const struct obs_encoder *encoder)
 		return false;
 	if (!(encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE))
 		return false;
-	if (encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB)
+	if (encoder->info.caps & (OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F))
 		return encoder->info.encode_texture2 && video->using_rgb_tex;
 	return video->using_p010_tex || video->using_nv12_tex;
 }
@@ -268,7 +272,9 @@ static void maybe_set_up_gpu_rescale(struct obs_encoder *encoder)
 	enum video_format format;
 	enum video_colorspace space;
 	enum video_range_type range;
-	const bool rgb_input = (encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB) != 0;
+	const bool rgb16f_input = (encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F) != 0;
+	const bool rgb_input =
+		rgb16f_input || (encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB) != 0;
 	enum obs_scale_type scale_type = encoder->gpu_scale_type;
 
 	if (!encoder->media)
@@ -284,7 +290,9 @@ static void maybe_set_up_gpu_rescale(struct obs_encoder *encoder)
 	width = encoder->scaled_width ? encoder->scaled_width : info->width;
 	height = encoder->scaled_height ? encoder->scaled_height : info->height;
 	format = encoder->preferred_format != VIDEO_FORMAT_NONE ? encoder->preferred_format : info->format;
-	if (rgb_input)
+	if (rgb16f_input)
+		format = VIDEO_FORMAT_P010;
+	else if (rgb_input)
 		format = VIDEO_FORMAT_RGBA;
 	space = encoder->preferred_space != VIDEO_CS_DEFAULT ? encoder->preferred_space : info->colorspace;
 	range = encoder->preferred_range != VIDEO_RANGE_DEFAULT ? encoder->preferred_range : info->range;
@@ -741,8 +749,22 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 
 	encoder->info = encoder->orig_info;
 	maybe_set_up_gpu_rescale(encoder);
-	const bool rgb_gpu_missing = (encoder->orig_info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB) &&
-				     !gpu_encode_available(encoder);
+	const bool rgb_caps = (encoder->orig_info.caps &
+			       (OBS_ENCODER_CAP_PASS_TEXTURE_RGB |
+				OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F)) != 0;
+	bool rgb_gpu_missing = rgb_caps && !gpu_encode_available(encoder);
+#ifdef __ANDROID__
+	if (rgb_caps && !rgb_gpu_missing) {
+		char value[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.obs.encoder.force_rgb_gpu_missing", value) > 0 &&
+		    strcmp(value, "1") == 0) {
+			blog(LOG_WARNING,
+			     "Encoder '%s': RGB GPU mix forced unavailable by debug.obs.encoder.force_rgb_gpu_missing",
+			     encoder->context.name);
+			rgb_gpu_missing = true;
+		}
+	}
+#endif
 	if (rgb_gpu_missing && !encoder->orig_info.encode) {
 		maybe_clear_encoder_core_video_mix(encoder);
 		obs_encoder_set_last_error(encoder, "Cannot create the required RGB GPU encoding mix");
@@ -751,7 +773,8 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 	if (rgb_gpu_missing) {
 		blog(LOG_WARNING, "Encoder '%s': RGB GPU encoding mix unavailable; falling back to raw video input",
 		     encoder->context.name);
-		encoder->info.caps &= ~(OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB);
+		encoder->info.caps &= ~(OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB |
+					OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F);
 		encoder->info.encode_texture2 = NULL;
 		encoder->info.encode_texture_flush = NULL;
 		maybe_clear_encoder_core_video_mix(encoder);
@@ -843,7 +866,8 @@ void obs_encoder_fallback_to_raw(obs_encoder_t *encoder)
 	if (!can_reroute)
 		return;
 
-	encoder->info.caps &= ~(OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB);
+	encoder->info.caps &= ~(OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB |
+				OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F);
 	encoder->info.encode_texture2 = NULL;
 	encoder->info.encode_texture_flush = NULL;
 	maybe_clear_encoder_core_video_mix(encoder);
@@ -2285,6 +2309,12 @@ uint32_t obs_get_encoder_caps(const char *encoder_id)
 uint32_t obs_encoder_get_caps(const obs_encoder_t *encoder)
 {
 	return obs_encoder_valid(encoder, "obs_encoder_get_caps") ? encoder->orig_info.caps : 0;
+}
+
+bool obs_encoder_gpu_encode_available(const obs_encoder_t *encoder)
+{
+	return obs_encoder_valid(encoder, "obs_encoder_gpu_encode_available") &&
+	       gpu_encode_available(encoder);
 }
 
 bool obs_encoder_paused(const obs_encoder_t *encoder)

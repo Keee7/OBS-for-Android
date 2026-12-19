@@ -232,7 +232,8 @@ static void *gpu_encode_thread(void *data)
 				ept->fer = fer_ts;
 			}
 
-			if (success || !(encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB))
+			if (success || !(encoder->info.caps &
+					 (OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F)))
 				send_off_encoder_packet(encoder, success, received, &pkt);
 			else
 				obs_encoder_gpu_error(encoder);
@@ -290,7 +291,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 #ifdef __ANDROID__
 	memset(&video->android_rgb_stats, 0, sizeof(video->android_rgb_stats));
 	android_reset_early_divisor(video);
-	if (android_rgb_mix(video)) {
+	if (android_dynamic_rgb_pool(video)) {
 		slots = ANDROID_RGB_INITIAL_SLOTS;
 		video->android_rgb_slots = slots;
 	}
@@ -308,7 +309,11 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		gs_texture_t *tex_uv = NULL;
 
 		if (video->using_rgb_tex) {
-			tex = gs_texture_create(info->width, info->height, GS_BGRA, 1, NULL, GS_RENDER_TARGET);
+			const enum gs_color_format format = video->render_texture
+								    ? gs_texture_get_color_format(video->render_texture)
+								    : GS_BGRA;
+			tex = gs_texture_create(info->width, info->height, format, 1, NULL,
+						GS_RENDER_TARGET);
 		} else if (info->format == VIDEO_FORMAT_P010) {
 			gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
 					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);

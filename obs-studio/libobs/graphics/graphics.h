@@ -304,10 +304,36 @@ typedef void gs_sync_t;
 #ifdef __ANDROID__
 typedef void gs_android_encoder_surface_t;
 typedef void gs_android_external_texture_t;
+enum gs_android_encoder_transfer {
+	GS_ANDROID_ENCODER_TRANSFER_SRGB = 0,
+	GS_ANDROID_ENCODER_TRANSFER_PQ,
+	GS_ANDROID_ENCODER_TRANSFER_HLG,
+};
+enum gs_android_encoder_matrix {
+	GS_ANDROID_ENCODER_MATRIX_709 = 0,
+	GS_ANDROID_ENCODER_MATRIX_601,
+	GS_ANDROID_ENCODER_MATRIX_2020,
+};
+enum gs_android_encoder_surface_mode {
+	GS_ANDROID_ENCODER_SURFACE_AUTO = 0,
+	GS_ANDROID_ENCODER_SURFACE_RGB10,
+	GS_ANDROID_ENCODER_SURFACE_YUV10,
+};
+struct gs_android_encoder_surface_config {
+	bool is_10bit;
+	enum gs_android_encoder_surface_mode mode;
+	enum gs_android_encoder_transfer transfer;
+	enum gs_android_encoder_matrix matrix;
+	bool full_range;
+};
 /* Create/destroy and all external-texture operations require a graphics
  * context. Submit manages short context acquisitions itself and must be called
  * without the graphics lock: a stalled codec must not stall scene rendering. */
 EXPORT gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *native_window);
+EXPORT gs_android_encoder_surface_t *
+gs_android_encoder_surface_create_ex(void *native_window, const struct gs_android_encoder_surface_config *config);
+EXPORT void gs_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *surface, float sdr_white_nits,
+						       float hdr_nominal_peak_level);
 EXPORT bool gs_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,
 					      int64_t timestamp_ns);
 EXPORT void gs_android_encoder_surface_destroy(gs_android_encoder_surface_t *surface);

@@ -57,6 +57,30 @@ static bool p1a_merged_enabled(void)
 #ifndef EGL_CONDITION_SATISFIED_KHR
 #define EGL_CONDITION_SATISFIED_KHR 0x30F6
 #endif
+#ifndef EGL_YUV_BUFFER_EXT
+#define EGL_YUV_BUFFER_EXT 0x3300
+#endif
+#ifndef EGL_YUV_NUMBER_OF_PLANES_EXT
+#define EGL_YUV_NUMBER_OF_PLANES_EXT 0x3311
+#endif
+#ifndef EGL_YUV_SUBSAMPLE_EXT
+#define EGL_YUV_SUBSAMPLE_EXT 0x3312
+#endif
+#ifndef EGL_YUV_SUBSAMPLE_4_2_0_EXT
+#define EGL_YUV_SUBSAMPLE_4_2_0_EXT 0x3313
+#endif
+#ifndef EGL_YUV_PLANE_BPP_EXT
+#define EGL_YUV_PLANE_BPP_EXT 0x331A
+#endif
+#ifndef EGL_YUV_PLANE_BPP_10_EXT
+#define EGL_YUV_PLANE_BPP_10_EXT 0x331D
+#endif
+#ifndef EGL_COLOR_COMPONENT_TYPE_EXT
+#define EGL_COLOR_COMPONENT_TYPE_EXT 0x3339
+#endif
+#ifndef EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT
+#define EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT 0x333B
+#endif
 
 /* OBS FBOs use a top-down texture convention. Flip once when crossing the
  * Android window/SurfaceTexture boundary; then apply the producer's matrix. */
@@ -67,11 +91,155 @@ static const char *vertex_source = "#version 300 es\n"
 				   "gl_Position=vec4(p*2.0-1.0,0.0,1.0);"
 				   "uv=(transform*vec4(p.x,1.0-p.y,0.0,1.0)).xy; }\n";
 
-static const char *encoder_fragment = "#version 300 es\n"
-				      "precision highp float; uniform sampler2D image; in vec2 uv; out vec4 color;\n"
-				      "void main() { vec3 c=clamp(texture(image,uv).rgb,0.0,1.0);"
-				      "c=mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));"
-				      "color=vec4(c,1.0); }\n";
+/* Exact ports of obs-studio/libobs/data/color.effect transfer functions.
+ * transfer_mode: 0 = sRGB, 1 = PQ (Rec. 2100 ST2084), 2 = HLG (ARIB STD-B67). */
+#define ENCODER_SHADER_COMMON_HEAD                                                                     \
+	"precision highp float;\n"                                                                      \
+	"precision highp int;\n"                                                                        \
+	"uniform sampler2D image;\n"                                                                    \
+	"uniform ivec2 dst_size;\n"                                                                     \
+	"uniform int transfer_mode;\n"                                                                  \
+	"uniform float sdr_white_nits;\n"                                                               \
+	"uniform float hdr_lw;\n"
+
+#define ENCODER_TRANSFER_FUNCTIONS                                                                     \
+	"float linear_to_st2084_channel(float x) {\n"                                                   \
+	"    float c = pow(abs(x), 0.1593017578);\n"                                                    \
+	"    return pow((0.8359375 + 18.8515625 * c) / (1.0 + 18.6875 * c), 78.84375);\n"               \
+	"}\n"                                                                                           \
+	"vec3 linear_to_st2084(vec3 rgb) {\n"                                                           \
+	"    return vec3(linear_to_st2084_channel(rgb.r), linear_to_st2084_channel(rgb.g),\n"           \
+	"                linear_to_st2084_channel(rgb.b));\n"                                           \
+	"}\n"                                                                                           \
+	"float st2084_to_linear_channel(float u) {\n"                                                   \
+	"    float c = pow(abs(u), 1.0 / 78.84375);\n"                                                  \
+	"    return pow(abs(max(c - 0.8359375, 0.0) / (18.8515625 - 18.6875 * c)), 1.0 / 0.1593017578);\n" \
+	"}\n"                                                                                           \
+	"float eetf_0_Lmax(float maxRGB1_pq, float Lw, float Lmax) {\n"                                 \
+	"    float Lw_pq = linear_to_st2084_channel(Lw / 10000.0);\n"                                   \
+	"    float E1 = clamp(maxRGB1_pq / Lw_pq, 0.0, 1.0);\n"                                         \
+	"    float maxLum = linear_to_st2084_channel(Lmax / 10000.0) / Lw_pq;\n"                        \
+	"    float KS = (1.5 * maxLum) - 0.5;\n"                                                        \
+	"    float E2 = E1;\n"                                                                          \
+	"    if (E1 > KS) {\n"                                                                          \
+	"        float T = (E1 - KS) / (1.0 - KS);\n"                                                   \
+	"        float Tsquared = T * T;\n"                                                             \
+	"        float Tcubed = Tsquared * T;\n"                                                        \
+	"        float P = (2.0 * Tcubed - 3.0 * Tsquared + 1.0) * KS +\n"                              \
+	"                  (Tcubed - 2.0 * Tsquared + T) * (1.0 - KS) +\n"                              \
+	"                  (-2.0 * Tcubed + 3.0 * Tsquared) * maxLum;\n"                                \
+	"        E2 = P;\n"                                                                             \
+	"    }\n"                                                                                       \
+	"    float E3 = E2;\n"                                                                          \
+	"    float E4 = E3 * Lw_pq;\n"                                                                  \
+	"    return E4;\n"                                                                              \
+	"}\n"                                                                                           \
+	"vec3 maxRGB_eetf_internal(vec3 rgb_linear, float maxRGB1_linear, float maxRGB1_pq, float Lw,\n" \
+	"                          float Lmax) {\n"                                                     \
+	"    float maxRGB2_pq = eetf_0_Lmax(maxRGB1_pq, Lw, Lmax);\n"                                   \
+	"    float maxRGB2_linear = st2084_to_linear_channel(maxRGB2_pq);\n"                            \
+	"    maxRGB1_linear = max(6.10352e-5, maxRGB1_linear);\n"                                       \
+	"    rgb_linear *= maxRGB2_linear / maxRGB1_linear;\n"                                          \
+	"    return rgb_linear;\n"                                                                      \
+	"}\n"                                                                                           \
+	"vec3 maxRGB_eetf_linear_to_linear(vec3 rgb_linear, float Lw, float Lmax) {\n"                  \
+	"    float maxRGB1_linear = max(max(rgb_linear.r, rgb_linear.g), rgb_linear.b);\n"               \
+	"    float maxRGB1_pq = linear_to_st2084_channel(maxRGB1_linear);\n"                            \
+	"    return maxRGB_eetf_internal(rgb_linear, maxRGB1_linear, maxRGB1_pq, Lw, Lmax);\n"          \
+	"}\n"                                                                                           \
+	"float linear_to_hlg_channel(float u) {\n"                                                      \
+	"    float ln2_i = 1.0 / log(2.0);\n"                                                           \
+	"    float m = 0.17883277 / ln2_i;\n"                                                           \
+	"    return (u <= (1.0 / 12.0)) ? sqrt(3.0 * u) : ((log2((12.0 * u) - 0.28466892) * m) + 0.55991073);\n" \
+	"}\n"                                                                                           \
+	"vec3 linear_to_hlg(vec3 rgb, float Lw) {\n"                                                   \
+	"    rgb = clamp(rgb, 0.0, 1.0);\n"                                                             \
+	"    if (Lw > 1000.0) {\n"                                                                      \
+	"        rgb = maxRGB_eetf_linear_to_linear(rgb, Lw, 1000.0);\n"                                \
+	"        rgb *= 10000.0 / Lw;\n"                                                                \
+	"    } else {\n"                                                                                \
+	"        rgb *= 10.0;\n"                                                                        \
+	"    }\n"                                                                                       \
+	"    float Yd = dot(rgb, vec3(0.2627, 0.678, 0.0593));\n"                                       \
+	"    Yd = max(6.10352e-5, Yd);\n"                                                               \
+	"    rgb *= pow(Yd, -1.0 / 6.0);\n"                                                             \
+	"    return vec3(linear_to_hlg_channel(rgb.r), linear_to_hlg_channel(rgb.g), linear_to_hlg_channel(rgb.b));\n" \
+	"}\n"                                                                                           \
+	"vec3 rec709_to_rec2020(vec3 v) {\n"                                                            \
+	"    float r = dot(v, vec3(0.62740389593469903, 0.32928303837788370, 0.043313065687417225));\n" \
+	"    float g = dot(v, vec3(0.069097289358232075, 0.91954039507545871, 0.011362315566309178));\n" \
+	"    float b = dot(v, vec3(0.016391438875150280, 0.088013307877225749, 0.89559525324762401));\n" \
+	"    return vec3(r, g, b);\n"                                                                   \
+	"}\n"
+
+#define ENCODER_TRANSFER_MAIN_BODY                                                                     \
+	"    ivec2 tex_size = textureSize(image, 0);\n"                                                 \
+	"    vec3 c;\n"                                                                                 \
+	"    if (tex_size == dst_size) {\n"                                                             \
+	"        ivec2 px = ivec2(clamp(int(gl_FragCoord.x), 0, tex_size.x - 1),\n"                      \
+	"                         clamp(tex_size.y - 1 - int(gl_FragCoord.y), 0, tex_size.y - 1));\n"   \
+	"        c = texelFetch(image, px, 0).rgb;\n"                                                   \
+	"    } else {\n"                                                                                \
+	"        c = texture(image, uv).rgb;\n"                                                         \
+	"    }\n"                                                                                       \
+	"    if (transfer_mode == 1) {\n"                                                               \
+	"        c *= sdr_white_nits / 10000.0;\n"                                                      \
+	"        c = rec709_to_rec2020(c);\n"                                                           \
+	"        c = linear_to_st2084(max(c, vec3(0.0)));\n"                                            \
+	"        c = clamp(c, 0.0, 1.0);\n"                                                             \
+	"    } else if (transfer_mode == 2) {\n"                                                        \
+	"        c *= sdr_white_nits / 10000.0;\n"                                                      \
+	"        c = rec709_to_rec2020(c);\n"                                                           \
+	"        c = clamp(c, 0.0, 1.0);\n"                                                             \
+	"        c = linear_to_hlg(c, hdr_lw);\n"                                                       \
+	"        c = clamp(c, 0.0, 1.0);\n"                                                             \
+	"    } else {\n"                                                                                \
+	"        c = clamp(c, 0.0, 1.0);\n"                                                             \
+	"        c = mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n" \
+	"    }\n"
+
+static const char *encoder_fragment =
+	"#version 300 es\n"
+	ENCODER_SHADER_COMMON_HEAD
+	"in vec2 uv;\n"
+	"out vec4 color;\n"
+	ENCODER_TRANSFER_FUNCTIONS
+	"void main() {\n"
+	ENCODER_TRANSFER_MAIN_BODY
+	"    color = vec4(c, 1.0);\n"
+	"}\n";
+
+/* RGB output is written as nonlinear RGB0; the GL_EXT_YUV_target layout(yuv)
+ * output converts RGB0 to YCbCr using the configured matrix and range. */
+static const char *encoder_fragment_yuv =
+	"#version 300 es\n"
+	"#extension GL_EXT_YUV_target : require\n"
+	ENCODER_SHADER_COMMON_HEAD
+	"uniform int yuv_matrix;\n"
+	"uniform int yuv_full_range;\n"
+	"in vec2 uv;\n"
+	"layout(yuv) out vec4 color;\n"
+	ENCODER_TRANSFER_FUNCTIONS
+	"void main() {\n"
+	ENCODER_TRANSFER_MAIN_BODY
+	"    float Kr = (yuv_matrix == 2) ? 0.2627 : ((yuv_matrix == 1) ? 0.299 : 0.2126);\n"
+	"    float Kb = (yuv_matrix == 2) ? 0.0593 : ((yuv_matrix == 1) ? 0.114 : 0.0722);\n"
+	"    float Kg = 1.0 - Kr - Kb;\n"
+	"    float Yn = Kr * c.r + Kg * c.g + Kb * c.b;\n"
+	"    float Un = (c.b - Yn) / (2.0 * (1.0 - Kb));\n"
+	"    float Vn = (c.r - Yn) / (2.0 * (1.0 - Kr));\n"
+	"    float Y, U, V;\n"
+	"    if (yuv_full_range != 0) {\n"
+	"        Y = Yn;\n"
+	"        U = (512.0 + Un * 1023.0) / 1023.0;\n"
+	"        V = (512.0 + Vn * 1023.0) / 1023.0;\n"
+	"    } else {\n"
+	"        Y = (64.0 + Yn * 876.0) / 1023.0;\n"
+	"        U = (512.0 + Un * 896.0) / 1023.0;\n"
+	"        V = (512.0 + Vn * 896.0) / 1023.0;\n"
+	"    }\n"
+	"    color = vec4(clamp(vec3(Y, U, V), 0.0, 1.0), 1.0);\n"
+	"}\n";
 
 static const char *external_fragment =
 	"#version 300 es\n"
@@ -206,11 +374,181 @@ struct encoder_surface {
 	EGLSurface surface;
 	ANativeWindow *window;
 	PFNEGLPRESENTATIONTIMEANDROIDPROC presentation_time;
-	GLuint program, vao;
+	GLuint program, vao, sampler;
 	GLint transform, image;
+	GLint dst_size_loc;
+	GLint transfer_mode_loc, sdr_white_nits_loc, hdr_lw_loc;
+	GLint yuv_matrix_loc, yuv_full_range_loc;
 	bool srgb_write_control;
+	bool is_10bit;
+	bool is_yuv_surface;
+	enum gs_android_encoder_transfer transfer;
+	enum gs_android_encoder_matrix matrix;
+	bool full_range;
+	float sdr_white_nits;
+	float hdr_nominal_peak_level;
 	struct submit_stats stats;
 };
+
+static bool choose_encoder_egl_config(EGLDisplay display, bool is_10bit, EGLConfig *out_config,
+				      EGLint out_rgba[4])
+{
+	if (out_rgba) {
+		out_rgba[0] = 0;
+		out_rgba[1] = 0;
+		out_rgba[2] = 0;
+		out_rgba[3] = 0;
+	}
+	if (!is_10bit) {
+		const EGLint config_attributes[] = {EGL_SURFACE_TYPE,
+						    EGL_WINDOW_BIT,
+						    EGL_RENDERABLE_TYPE,
+						    EGL_OPENGL_ES3_BIT,
+						    EGL_RED_SIZE,
+						    8,
+						    EGL_GREEN_SIZE,
+						    8,
+						    EGL_BLUE_SIZE,
+						    8,
+						    EGL_ALPHA_SIZE,
+						    8,
+						    EGL_RECORDABLE_ANDROID,
+						    EGL_TRUE,
+						    EGL_NONE};
+		EGLint count = 0;
+		return eglChooseConfig(display, config_attributes, out_config, 1, &count) && count > 0;
+	}
+
+	const EGLint config_attributes[] = {EGL_SURFACE_TYPE,
+					    EGL_WINDOW_BIT,
+					    EGL_RENDERABLE_TYPE,
+					    EGL_OPENGL_ES3_BIT,
+					    EGL_RED_SIZE,
+					    10,
+					    EGL_GREEN_SIZE,
+					    10,
+					    EGL_BLUE_SIZE,
+					    10,
+					    EGL_ALPHA_SIZE,
+					    2,
+					    EGL_RECORDABLE_ANDROID,
+					    EGL_TRUE,
+					    EGL_NONE};
+	EGLConfig configs[32];
+	EGLint count = 0;
+	if (!eglChooseConfig(display, config_attributes, configs, 32, &count) || count <= 0) {
+		blog(LOG_INFO, "Android interop: no 10-bit recordable EGLConfig (0x%x)", eglGetError());
+		return false;
+	}
+	/* The ANativeWindow buffer is AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM, so
+	 * require an exact 10-10-10-2 fixed-point recordable window config; a float
+	 * or wider config (e.g. RGBA16F) would make the GLES surface and the
+	 * consumer buffer disagree on component type. */
+	const bool have_float_formats = gl_android_has_egl_extension(
+		eglQueryString(display, EGL_EXTENSIONS), "EGL_EXT_pixel_format_float");
+	for (EGLint i = 0; i < count; i++) {
+		EGLint r = 0, g = 0, b = 0, a = 0, recordable = EGL_FALSE;
+		if (!eglGetConfigAttrib(display, configs[i], EGL_RED_SIZE, &r) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_GREEN_SIZE, &g) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_BLUE_SIZE, &b) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_ALPHA_SIZE, &a) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_RECORDABLE_ANDROID, &recordable))
+			continue;
+		if (recordable != EGL_TRUE)
+			continue;
+		if (r != 10 || g != 10 || b != 10 || a != 2)
+			continue;
+		bool is_float = false;
+		if (have_float_formats) {
+			EGLint type = 0;
+			if (eglGetConfigAttrib(display, configs[i], EGL_COLOR_COMPONENT_TYPE_EXT, &type))
+				is_float = type == EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT;
+		}
+		if (is_float)
+			continue;
+		*out_config = configs[i];
+		if (out_rgba) {
+			out_rgba[0] = r;
+			out_rgba[1] = g;
+			out_rgba[2] = b;
+			out_rgba[3] = a;
+		}
+		return true;
+	}
+	blog(LOG_INFO, "Android interop: no exact 10-10-10-2 fixed-point recordable EGLConfig");
+	return false;
+}
+
+/* 10-bit 4:2:0 two-plane YUV window config for GL_EXT_YUV_target. Prefer a
+ * recordable config; otherwise use the first matching YUV config. */
+static bool choose_encoder_yuv10_egl_config(EGLDisplay display, EGLConfig *out_config, EGLint *out_config_id,
+					    EGLint *out_visual_id)
+{
+	EGLint total = 0;
+	if (!eglGetConfigs(display, NULL, 0, &total) || total <= 0)
+		return false;
+	EGLConfig *configs = bzalloc((size_t)total * sizeof(*configs));
+	if (!configs)
+		return false;
+	EGLint count = 0;
+	if (!eglGetConfigs(display, configs, total, &count)) {
+		bfree(configs);
+		return false;
+	}
+	EGLConfig first = NULL;
+	EGLint first_id = 0, first_visual = 0;
+	for (EGLint i = 0; i < count; i++) {
+		EGLint surface_type = 0, renderable = 0, buffer_type = 0, planes = 0, subsample = 0;
+		EGLint plane_bpp = 0, recordable = EGL_FALSE;
+		if (!eglGetConfigAttrib(display, configs[i], EGL_SURFACE_TYPE, &surface_type) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_RENDERABLE_TYPE, &renderable) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_COLOR_BUFFER_TYPE, &buffer_type) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_YUV_NUMBER_OF_PLANES_EXT, &planes) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_YUV_SUBSAMPLE_EXT, &subsample) ||
+		    !eglGetConfigAttrib(display, configs[i], EGL_YUV_PLANE_BPP_EXT, &plane_bpp))
+			continue;
+		if ((surface_type & EGL_WINDOW_BIT) == 0)
+			continue;
+		if ((renderable & EGL_OPENGL_ES3_BIT) == 0)
+			continue;
+		if (buffer_type != EGL_YUV_BUFFER_EXT)
+			continue;
+		if (plane_bpp != EGL_YUV_PLANE_BPP_10_EXT)
+			continue;
+		if (subsample != EGL_YUV_SUBSAMPLE_4_2_0_EXT)
+			continue;
+		if (planes != 2)
+			continue;
+		EGLint config_id = 0, visual_id = 0;
+		eglGetConfigAttrib(display, configs[i], EGL_CONFIG_ID, &config_id);
+		eglGetConfigAttrib(display, configs[i], EGL_NATIVE_VISUAL_ID, &visual_id);
+		eglGetConfigAttrib(display, configs[i], EGL_RECORDABLE_ANDROID, &recordable);
+		if (recordable == EGL_TRUE) {
+			*out_config = configs[i];
+			if (out_config_id)
+				*out_config_id = config_id;
+			if (out_visual_id)
+				*out_visual_id = visual_id;
+			bfree(configs);
+			return true;
+		}
+		if (!first) {
+			first = configs[i];
+			first_id = config_id;
+			first_visual = visual_id;
+		}
+	}
+	bfree(configs);
+	if (first) {
+		*out_config = first;
+		if (out_config_id)
+			*out_config_id = first_id;
+		if (out_visual_id)
+			*out_visual_id = first_visual;
+		return true;
+	}
+	return false;
+}
 
 static bool restore_egl(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
@@ -220,14 +558,42 @@ static bool restore_egl(EGLDisplay display, EGLSurface draw, EGLSurface read, EG
 	return false;
 }
 
-gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t *device, void *window)
+gs_android_encoder_surface_t *device_android_encoder_surface_create_ex(
+	gs_device_t *device, void *window, const struct gs_android_encoder_surface_config *config)
 {
+	struct gs_android_encoder_surface_config cfg = {
+		.is_10bit = false,
+		.mode = GS_ANDROID_ENCODER_SURFACE_AUTO,
+		.transfer = GS_ANDROID_ENCODER_TRANSFER_SRGB,
+		.matrix = GS_ANDROID_ENCODER_MATRIX_709,
+		.full_range = false,
+	};
+	if (config)
+		cfg = *config;
+	if (cfg.is_10bit) {
+		char val[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.obs.mc.disable_10bit_surface", val) > 0 &&
+		    strcmp(val, "1") == 0) {
+			blog(LOG_WARNING,
+			     "Android interop: 10-bit encoder surface disabled by debug.obs.mc.disable_10bit_surface");
+			return NULL;
+		}
+	}
+	if (!window)
+		return NULL;
+
 	struct encoder_surface *s = bzalloc(sizeof(*s));
 	s->device = device;
 	s->graphics = gs_get_context();
 	s->display = eglGetCurrentDisplay();
 	s->window = window;
 	ANativeWindow_acquire(s->window);
+	s->is_10bit = cfg.is_10bit;
+	s->transfer = cfg.transfer;
+	s->matrix = cfg.matrix;
+	s->full_range = cfg.full_range;
+	s->sdr_white_nits = 300.f;
+	s->hdr_nominal_peak_level = 1000.f;
 	EGLContext original = eglGetCurrentContext();
 	EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
 	const char *extensions = eglQueryString(s->display, EGL_EXTENSIONS);
@@ -236,32 +602,67 @@ gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t 
 	s->presentation_time = (PFNEGLPRESENTATIONTIMEANDROIDPROC)eglGetProcAddress("eglPresentationTimeANDROID");
 	if (!s->presentation_time)
 		goto fail;
-	const EGLint config_attributes[] = {EGL_SURFACE_TYPE,
-					    EGL_WINDOW_BIT,
-					    EGL_RENDERABLE_TYPE,
-					    EGL_OPENGL_ES3_BIT,
-					    EGL_RED_SIZE,
-					    8,
-					    EGL_GREEN_SIZE,
-					    8,
-					    EGL_BLUE_SIZE,
-					    8,
-					    EGL_ALPHA_SIZE,
-					    8,
-					    EGL_RECORDABLE_ANDROID,
-					    EGL_TRUE,
-					    EGL_NONE};
-	EGLint count = 0;
-	EGLConfig config;
-	if (!eglChooseConfig(s->display, config_attributes, &config, 1, &count) || !count)
+	EGLConfig egl_config = NULL;
+	EGLint config_rgba[4] = {0, 0, 0, 0};
+	EGLint yuv_config_id = 0, yuv_visual_id = 0;
+	if (s->is_10bit) {
+		const bool try_rgb = cfg.mode != GS_ANDROID_ENCODER_SURFACE_YUV10;
+		const bool try_yuv = cfg.mode != GS_ANDROID_ENCODER_SURFACE_RGB10;
+		bool have_rgb = false;
+		if (try_rgb)
+			have_rgb = choose_encoder_egl_config(s->display, true, &egl_config, config_rgba);
+		if (have_rgb) {
+			const int32_t result = ANativeWindow_setBuffersGeometry(
+				s->window, 0, 0, AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
+			if (result != 0) {
+				blog(LOG_ERROR,
+				     "Android interop: ANativeWindow_setBuffersGeometry(10-bit) rejected (%d)",
+				     (int)result);
+				goto fail;
+			}
+			const int32_t window_format = ANativeWindow_getFormat(s->window);
+			if (window_format != 0 &&
+			    window_format != AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM) {
+				blog(LOG_ERROR,
+				     "Android interop: window format 0x%x is not R10G10B10A2_UNORM (0x%x); RGB10 surface unsupported",
+				     (unsigned int)window_format,
+				     (unsigned int)AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
+				goto fail;
+			}
+			s->is_yuv_surface = false;
+		} else if (try_yuv && gl_android_has_gl_extension("GL_EXT_YUV_target") &&
+			   choose_encoder_yuv10_egl_config(s->display, &egl_config, &yuv_config_id,
+							   &yuv_visual_id)) {
+			/* 10-bit YUV 4:2:0 2-plane surface. Leave the ANativeWindow
+			 * buffer format to the EGL YUV config. */
+			s->is_yuv_surface = true;
+		} else {
+			goto fail;
+		}
+	} else if (!choose_encoder_egl_config(s->display, false, &egl_config, config_rgba)) {
 		goto fail;
+	}
 	const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-	s->context = eglCreateContext(s->display, config, original, context_attributes);
+	s->context = eglCreateContext(s->display, egl_config, original, context_attributes);
 	if (s->context == EGL_NO_CONTEXT)
 		goto fail;
-	s->surface = eglCreateWindowSurface(s->display, config, s->window, NULL);
+	s->surface = eglCreateWindowSurface(s->display, egl_config, s->window, NULL);
 	if (s->surface == EGL_NO_SURFACE)
 		goto fail;
+	/* Re-check the window format after the EGLSurface exists: some drivers
+	 * only resolve/override the ANativeWindow format during surface creation.
+	 * An unknown format (0) is not acceptable here; the caller retries with a
+	 * fresh window in YUV10 mode when RGB10 cannot be confirmed. */
+	if (s->is_10bit && !s->is_yuv_surface) {
+		const int32_t actual_format = ANativeWindow_getFormat(s->window);
+		if (actual_format != AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM) {
+			blog(LOG_ERROR,
+			     "Android interop: RGB10 encoder surface window format 0x%x is not R10G10B10A2_UNORM (0x%x) after EGLSurface creation; RGB10 surface unsupported",
+			     (unsigned int)actual_format,
+			     (unsigned int)AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM);
+			goto fail;
+		}
+	}
 	if (!eglMakeCurrent(s->display, s->surface, s->surface, s->context))
 		goto fail;
 	/* 这块面是 MediaCodec 的输入队列，不是屏幕：必须立即返回。
@@ -273,21 +674,72 @@ gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t 
 		blog(LOG_WARNING, "Android interop: eglSwapInterval(0) 失败（0x%x），编码帧率会被 vsync 量化",
 		     eglGetError());
 	s->srgb_write_control = gl_android_has_gl_extension("GL_EXT_sRGB_write_control");
-	s->program = create_program(encoder_fragment);
+	s->program = create_program(s->is_yuv_surface ? encoder_fragment_yuv : encoder_fragment);
 	if (s->program) {
 		glGenVertexArrays(1, &s->vao);
+		glGenSamplers(1, &s->sampler);
+		glSamplerParameteri(s->sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glSamplerParameteri(s->sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glSamplerParameteri(s->sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glSamplerParameteri(s->sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		s->transform = glGetUniformLocation(s->program, "transform");
 		s->image = glGetUniformLocation(s->program, "image");
+		s->dst_size_loc = glGetUniformLocation(s->program, "dst_size");
+		s->transfer_mode_loc = glGetUniformLocation(s->program, "transfer_mode");
+		s->sdr_white_nits_loc = glGetUniformLocation(s->program, "sdr_white_nits");
+		s->hdr_lw_loc = glGetUniformLocation(s->program, "hdr_lw");
+		if (s->is_yuv_surface) {
+			s->yuv_matrix_loc = glGetUniformLocation(s->program, "yuv_matrix");
+			s->yuv_full_range_loc = glGetUniformLocation(s->program, "yuv_full_range");
+		}
 	}
-	bool ok = s->program && s->vao;
+	bool ok = s->program && s->vao && s->sampler;
 	if (!restore_egl(s->display, draw, read, original))
 		ok = false;
-	if (ok)
+	if (ok) {
+		if (s->is_yuv_surface)
+			blog(LOG_INFO,
+			     "Android interop: encoder surface 10-bit YUV transfer=%d matrix=%d full_range=%d cfg=0x%x nid=0x%x",
+			     (int)s->transfer, (int)s->matrix, s->full_range ? 1 : 0,
+			     (unsigned int)yuv_config_id, (unsigned int)yuv_visual_id);
+		else if (s->is_10bit)
+			blog(LOG_INFO,
+			     "Android interop: encoder surface 10-bit RGB transfer=%d R=%d G=%d B=%d A=%d",
+			     (int)s->transfer, (int)config_rgba[0], (int)config_rgba[1],
+			     (int)config_rgba[2], (int)config_rgba[3]);
+		else
+			blog(LOG_INFO, "Android interop: encoder surface 8-bit transfer=%d",
+			     (int)s->transfer);
 		return s;
+	}
 fail:
 	blog(LOG_ERROR, "Android interop: could not create recordable EGL Surface (0x%x)", eglGetError());
 	device_android_encoder_surface_destroy(s);
 	return NULL;
+}
+
+gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t *device, void *window)
+{
+	const struct gs_android_encoder_surface_config config = {
+		.is_10bit = false,
+		.mode = GS_ANDROID_ENCODER_SURFACE_AUTO,
+		.transfer = GS_ANDROID_ENCODER_TRANSFER_SRGB,
+		.matrix = GS_ANDROID_ENCODER_MATRIX_709,
+		.full_range = false,
+	};
+	return device_android_encoder_surface_create_ex(device, window, &config);
+}
+
+void device_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *surface, float sdr_white_nits,
+						   float hdr_nominal_peak_level)
+{
+	struct encoder_surface *s = surface;
+	if (!s)
+		return;
+	if (sdr_white_nits > 0.f)
+		s->sdr_white_nits = sdr_white_nits;
+	if (hdr_nominal_peak_level > 0.f)
+		s->hdr_nominal_peak_level = hdr_nominal_peak_level;
 }
 
 static _Thread_local void **tls_produced_fence = NULL;
@@ -375,14 +827,25 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_SCISSOR_TEST);
 	glDisable(GL_CULL_FACE);
-	if (s->srgb_write_control)
+	if (s->srgb_write_control && !s->is_yuv_surface)
 		glDisable(GL_FRAMEBUFFER_SRGB_EXT);
 	glUseProgram(s->program);
 	glBindVertexArray(s->vao);
 	glActiveTexture(GL_TEXTURE0);
-	glBindSampler(0, 0);
+	glBindSampler(0, s->sampler);
 	glBindTexture(GL_TEXTURE_2D, source);
 	glUniform1i(s->image, 0);
+	if (s->dst_size_loc >= 0)
+		glUniform2i(s->dst_size_loc, (GLint)width, (GLint)height);
+	glUniform1i(s->transfer_mode_loc, (GLint)s->transfer);
+	glUniform1f(s->sdr_white_nits_loc, s->sdr_white_nits);
+	glUniform1f(s->hdr_lw_loc, s->hdr_nominal_peak_level);
+	if (s->is_yuv_surface) {
+		if (s->yuv_matrix_loc >= 0)
+			glUniform1i(s->yuv_matrix_loc, (GLint)s->matrix);
+		if (s->yuv_full_range_loc >= 0)
+			glUniform1i(s->yuv_full_range_loc, s->full_range ? 1 : 0);
+	}
 	glUniformMatrix4fv(s->transform, 1, GL_FALSE, identity);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 	ok = glGetError() == GL_NO_ERROR && ok;
@@ -461,6 +924,8 @@ void device_android_encoder_surface_destroy(gs_android_encoder_surface_t *surfac
 			glDeleteProgram(s->program);
 		if (s->vao)
 			glDeleteVertexArrays(1, &s->vao);
+		if (s->sampler)
+			glDeleteSamplers(1, &s->sampler);
 		glFlush();
 		restore_egl(s->display, draw, read, original);
 	}

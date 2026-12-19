@@ -9,6 +9,7 @@ import android.os.Build;
 import android.util.Log;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 
 /** Strict candidates first, with controlled relaxed hardware fallback for vendor capability quirks. */
@@ -22,6 +23,25 @@ public final class ObsCodecCapabilities {
     private static final int PROBE_REJECTED = 0;
     private static final int PROBE_ACCEPTED = 1;
     private static final int PROBE_TRANSIENT = 2;
+    /* Input query modes. ANY is used for encoder availability / settings UI /
+     * size-rate / CQ checks (Main10 may be Surface or P010 ByteBuffer).
+     * SURFACE requires COLOR_FormatSurface for the direct Surface path.
+     * BYTEBUFFER keeps the existing P010 ByteBuffer matching. */
+    private static final int INPUT_ANY = 0;
+    private static final int INPUT_SURFACE = 1;
+    private static final int INPUT_BYTEBUFFER = 2;
+
+    private static final class RankedCandidate {
+        final String name;
+        final String entry;
+        final int priority;
+
+        RankedCandidate(String name, String entry, int priority) {
+            this.name = name;
+            this.entry = entry;
+            this.priority = priority;
+        }
+    }
 
     static final int REJECT_HW_FOUND = 1 << 0;
     static final int REJECT_PROFILE_OR_CF = 1 << 1;
@@ -79,22 +99,40 @@ public final class ObsCodecCapabilities {
     }
 
     private static boolean supportsEncoderProfile(MediaCodecInfo.CodecCapabilities caps, int profile, boolean p010,
-            boolean allowByteBuffer) {
+            int inputMode) {
         if (caps.getVideoCapabilities() == null || caps.getEncoderCapabilities() == null)
             return false;
+        boolean surface = hasColorFormat(caps, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         if (!p010) {
-            boolean surface = hasColorFormat(caps, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            boolean rawYuv = allowByteBuffer && (
+            boolean rawYuv = inputMode != INPUT_SURFACE && (
                 hasColorFormat(caps, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
                 || hasColorFormat(caps, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
                 || hasColorFormat(caps, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible));
             if (!surface && !rawYuv) return false;
+        } else if (inputMode == INPUT_SURFACE) {
+            // The direct Surface path needs an input Surface; P010 ByteBuffer alone is not enough here.
+            if (!surface) return false;
         }
-        // Some codecs support P010 at configure time without listing it here.
+        // ANY accepts either Surface or P010 ByteBuffer; BYTEBUFFER keeps the
+        // existing P010 ByteBuffer matching. Some codecs support P010 at
+        // configure time without listing it here, so both stay lenient.
         if (profile == 0) return true;
         for (MediaCodecInfo.CodecProfileLevel p : caps.profileLevels)
             if (p.profile == profile) return true;
         return false;
+    }
+
+    private static int hdrEditingPriority(MediaCodecInfo.CodecCapabilities caps, boolean p010, int profile) {
+        if (!p010 || Build.VERSION.SDK_INT < 33) return 0;
+        int score = 0;
+        if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing)) score += 1;
+        // HLG is requested as HEVC Main10 (PQ requests Main10 HDR10). Prefer
+        // components that advertise HLG editing when available on API 35+.
+        if (profile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                && Build.VERSION.SDK_INT >= 35
+                && caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HlgEditing))
+            score += 2;
+        return score;
     }
 
     public static synchronized boolean hasHardwareEncoder(String mime, int mode) {
@@ -111,7 +149,7 @@ public final class ObsCodecCapabilities {
                 if (!mime.equalsIgnoreCase(type)) continue;
                 try {
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
-                    if (supportsEncoderProfile(caps, profile, p010, !p010)
+                    if (supportsEncoderProfile(caps, profile, p010, INPUT_ANY)
                             && (mode < 0 || caps.getEncoderCapabilities().isBitrateModeSupported(mode))) return true;
                 } catch (IllegalArgumentException | SecurityException e) {
                     Log.w(TAG, "Ignoring codec " + info.getName(), e);
@@ -155,7 +193,7 @@ public final class ObsCodecCapabilities {
                 if (!mime.equalsIgnoreCase(type)) continue;
                 try {
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
-                    if (!supportsEncoderProfile(caps, profile, p010, !p010)) continue;
+                    if (!supportsEncoderProfile(caps, profile, p010, INPUT_ANY)) continue;
                     MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
                     if (video != null && (video.areSizeAndRateSupported(width, height, fps)
                             || video.areSizeAndRateSupported(height, width, fps)))
@@ -195,7 +233,11 @@ public final class ObsCodecCapabilities {
         ArrayList<String> strictEntries = new ArrayList<>();
         ArrayList<String> relaxedEntries = new ArrayList<>();
         ArrayList<String> relaxedModeEntries = new ArrayList<>();
+        ArrayList<RankedCandidate> strictCandidates = new ArrayList<>();
+        ArrayList<RankedCandidate> relaxedCandidates = new ArrayList<>();
+        ArrayList<RankedCandidate> relaxedModeCandidates = new ArrayList<>();
         ArrayList<String> diagEntries = new ArrayList<>();
+        final int inputMode = allowByteBuffer ? INPUT_BYTEBUFFER : INPUT_SURFACE;
         int rejectFlags = 0;
         for (MediaCodecInfo info : codecs) {
             try {
@@ -206,7 +248,8 @@ public final class ObsCodecCapabilities {
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
                     MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
                     MediaCodecInfo.EncoderCapabilities enc = caps.getEncoderCapabilities();
-                    boolean profileOk = supportsEncoderProfile(caps, profile, p010, allowByteBuffer);
+                    boolean profileOk = supportsEncoderProfile(caps, profile, p010, inputMode);
+                    int priority = profileOk ? hdrEditingPriority(caps, p010, profile) : 0;
                     if (video == null || enc == null) {
                         rejectFlags |= REJECT_PROFILE_OR_CF;
                         diagEntries.add(info.getName() + "[tier=rejected missing-caps]");
@@ -271,18 +314,17 @@ public final class ObsCodecCapabilities {
                     String tier;
                     if (strict) {
                         tier = "strict";
-                        strictNames.add(info.getName());
-                        strictEntries.add("strict|" + info.getName() + "|");
+                        strictCandidates.add(new RankedCandidate(info.getName(), "strict|" + info.getName() + "|", priority));
                     } else if (profileOk && boundsOk && modeOk) {
                         // Basic HW capability matches (codec, profile, color format, bounds, rate mode),
                         // only strict XML alignment/rate/bitrate/format declaration differed: allow configure() probe.
                         tier = "relaxed";
-                        relaxedEntries.add("relaxed|" + info.getName() + "|" + mismatchCsv);
+                        relaxedCandidates.add(new RankedCandidate(null, "relaxed|" + info.getName() + "|" + mismatchCsv, priority));
                     } else if (profileOk && boundsOk && mode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ) {
                         // Vendor XML omitted CBR/VBR support: allow lowest-priority configure() probe
                         // when Automatic quality is selected so real driver acceptance decides.
                         tier = "relaxed_mode";
-                        relaxedModeEntries.add("relaxed_mode|" + info.getName() + "|" + mismatchCsv);
+                        relaxedModeCandidates.add(new RankedCandidate(null, "relaxed_mode|" + info.getName() + "|" + mismatchCsv, priority));
                     } else {
                         tier = "rejected";
                     }
@@ -302,6 +344,19 @@ public final class ObsCodecCapabilities {
                 diagEntries.add(info.getName() + "[tier=error err=" + e.getClass().getSimpleName() + "]");
             }
         }
+        java.util.Comparator<RankedCandidate> ranking =
+            (a, b) -> Integer.compare(b.priority, a.priority);
+        Collections.sort(strictCandidates, ranking);
+        Collections.sort(relaxedCandidates, ranking);
+        Collections.sort(relaxedModeCandidates, ranking);
+        for (RankedCandidate c : strictCandidates) {
+            strictNames.add(c.name);
+            strictEntries.add(c.entry);
+        }
+        for (RankedCandidate c : relaxedCandidates)
+            relaxedEntries.add(c.entry);
+        for (RankedCandidate c : relaxedModeCandidates)
+            relaxedModeEntries.add(c.entry);
         ArrayList<String> allEntries = new ArrayList<>(strictEntries.size() + relaxedEntries.size() + relaxedModeEntries.size());
         allEntries.addAll(strictEntries);
         allEntries.addAll(relaxedEntries);
@@ -463,31 +518,37 @@ public final class ObsCodecCapabilities {
                     continue;
                 try {
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
-                    if (!supportsEncoderProfile(caps, profile, p010, !p010))
+                    if (!supportsEncoderProfile(caps, profile, p010, INPUT_ANY))
                         continue;
                     if (requireCbr && !caps.getEncoderCapabilities().isBitrateModeSupported(
                             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))
                         continue;
-                    int[] formats;
-                    if (p010) {
-                        formats = new int[] { COLOR_FORMAT_YUV_P010 };
-                    } else {
-                        int[] candidateFormats = new int[] {
+                    int[] candidateFormats = p010
+                        ? new int[] {
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                            COLOR_FORMAT_YUV_P010
+                        }
+                        : new int[] {
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
                         };
-                        ArrayList<Integer> supportedFormats = new ArrayList<>(3);
-                        for (int cf : candidateFormats) {
-                            if (hasColorFormat(caps, cf))
-                                supportedFormats.add(cf);
-                        }
-                        if (supportedFormats.isEmpty())
-                            continue;
-                        formats = new int[supportedFormats.size()];
-                        for (int i = 0; i < supportedFormats.size(); ++i)
-                            formats[i] = supportedFormats.get(i);
+                    ArrayList<Integer> supportedFormats = new ArrayList<>(candidateFormats.length + 1);
+                    for (int cf : candidateFormats) {
+                        if (hasColorFormat(caps, cf))
+                            supportedFormats.add(cf);
                     }
+                    // Some hardware encoders accept a P010 configure without
+                    // advertising the format. Try declared formats (Surface
+                    // first) and then fall back to a real P010 probe; 8-bit
+                    // probing keeps its existing declared-format behavior.
+                    if (p010 && !supportedFormats.contains(Integer.valueOf(COLOR_FORMAT_YUV_P010)))
+                        supportedFormats.add(COLOR_FORMAT_YUV_P010);
+                    if (supportedFormats.isEmpty())
+                        continue;
+                    int[] formats = new int[supportedFormats.size()];
+                    for (int i = 0; i < supportedFormats.size(); ++i)
+                        formats[i] = supportedFormats.get(i);
                     for (int cf : formats) {
                         int res = probeCodecFullRangeFormat(info.getName(), mime, caps, profile, p010, cf,
                             colorStandard, colorTransfer, requireCbr);
@@ -558,7 +619,7 @@ public final class ObsCodecCapabilities {
                     if (!t.equalsIgnoreCase(mime))
                         continue;
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
-                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, !p010))
+                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, INPUT_ANY))
                         continue;
                     int maxInst = caps.getMaxSupportedInstances();
                     if (maxInst > 0 && (minInst == 0 || maxInst < minInst))
@@ -586,7 +647,7 @@ public final class ObsCodecCapabilities {
                     if (!t.equalsIgnoreCase(mime))
                         continue;
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
-                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, !p010))
+                    if (caps == null || !supportsEncoderProfile(caps, profile, p010, INPUT_ANY))
                         continue;
                     MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
                     if (video == null)

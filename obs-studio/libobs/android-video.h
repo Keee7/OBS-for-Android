@@ -101,6 +101,14 @@ static inline bool android_rgb_mix(const struct obs_core_video_mix *mix)
 	return mix->encoder_only_mix && mix->using_rgb_tex && mix->render_space == GS_CS_SRGB;
 }
 
+/* Any RGB-rendered mix (including 10-bit P010 RGBA16F) uses a dynamic pool.
+ * Only SDR encoder-only RGB mixes qualify for the canvas ring optimizations
+ * above (android_rgb_mix). */
+static inline bool android_dynamic_rgb_pool(const struct obs_core_video_mix *mix)
+{
+	return mix->using_rgb_tex;
+}
+
 /* Called with the graphics context and gpu_encoder_mutex held. Never grow
  * a pool that has already been torn down by stop_gpu_encode(). */
 static inline void android_grow_rgb_pool(struct obs_core_video_mix *mix)
@@ -109,8 +117,10 @@ static inline void android_grow_rgb_pool(struct obs_core_video_mix *mix)
 		return;
 
 	const struct video_output_info *info = video_output_get_info(mix->video);
+	const enum gs_color_format format =
+		mix->render_texture ? gs_texture_get_color_format(mix->render_texture) : GS_BGRA;
 	struct obs_tex_frame frame = {.handle = (uint32_t)-1};
-	frame.tex = gs_texture_create(info->width, info->height, GS_BGRA, 1, NULL, GS_RENDER_TARGET);
+	frame.tex = gs_texture_create(info->width, info->height, format, 1, NULL, GS_RENDER_TARGET);
 	if (!frame.tex) {
 		/* Keep the existing slots and use the normal duplicate-frame path. */
 		mix->android_rgb_slots = 0;

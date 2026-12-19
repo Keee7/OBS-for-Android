@@ -149,7 +149,18 @@ static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
 
 	video->using_nv12_tex = info->format == VIDEO_FORMAT_NV12 ? gs_nv12_available() : false;
 	video->using_p010_tex = info->format == VIDEO_FORMAT_P010 ? gs_p010_available() : false;
+#ifdef __ANDROID__
+	/* Android P010 mixes encode from the RGBA16F RGB texture path
+	 * (MediaCodec Surface). Raw consumers (x265 / ByteBuffer fallback) keep
+	 * using convert_textures through gpu_conversion. */
+	const bool android_p010_rgb = info->format == VIDEO_FORMAT_P010;
+	if (android_p010_rgb)
+		video->using_p010_tex = false;
+	video->using_rgb_tex = info->format == VIDEO_FORMAT_RGBA ||
+			       (info->format == VIDEO_FORMAT_P010 && !video->using_p010_tex);
+#else
 	video->using_rgb_tex = info->format == VIDEO_FORMAT_RGBA;
+#endif
 
 	if (!video->conversion_needed) {
 		if (video->using_rgb_tex)
@@ -167,6 +178,11 @@ static bool obs_init_gpu_conversion(struct obs_core_video_mix *video)
 	else
 		blog(LOG_INFO, "NV12 texture support not available");
 
+#ifdef __ANDROID__
+	if (android_p010_rgb)
+		blog(LOG_INFO, "P010 texture support enabled (Android RGBA16F texture path)");
+	else
+#endif
 	if (video->using_p010_tex)
 		blog(LOG_INFO, "P010 texture support enabled");
 	else

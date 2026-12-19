@@ -280,8 +280,6 @@ static bool hasCandidateForMode(const char *mime, uint32_t width, uint32_t heigh
 		return !strictOnly && hasHardwareEncoder(mime, mode, profile, p010);
 	const uint32_t queryBitrate = (mode == 0) ? 0u : bitrateBps;
 	for (const bool allowByteBuffer : {false, true}) {
-		if (allowByteBuffer && p010)
-			continue;
 		for (uint32_t idx = 0; idx < 32; ++idx) {
 			CodecCandidateEntry entry;
 			int rejectFlags = 0;
@@ -303,24 +301,26 @@ static bool probeCqForPass(const char *mime, uint32_t width, uint32_t height, ui
 	fixedOut = false;
 	if (!width || !height || !fps_num || !fps_den)
 		return false;
-	for (uint32_t idx = 0; idx < 32; ++idx) {
-		CodecCandidateEntry entry;
-		int rejectFlags = 0;
-		QByteArray diagnostics;
-		if (!findCodecCandidate(mime, width, height, fps_num, fps_den, idx, 0, 0, profile, p010, false, entry,
-					rejectFlags, diagnostics))
-			break;
-		if (strictOnly ? (entry.tier != "strict") : (entry.tier == "relaxed_mode"))
-			continue;
-		int cMin = -1, cMax = -1, qMin = -1, qMax = -1;
-		if (!queryCodecControls(entry.name.constData(), mime, 0, cMin, cMax, qMin, qMax))
-			continue;
-		if (qMin >= 0 && qMax > qMin) {
-			adjustableOut = true;
-			return true;
+	for (const bool allowByteBuffer : {false, true}) {
+		for (uint32_t idx = 0; idx < 32; ++idx) {
+			CodecCandidateEntry entry;
+			int rejectFlags = 0;
+			QByteArray diagnostics;
+			if (!findCodecCandidate(mime, width, height, fps_num, fps_den, idx, 0, 0, profile, p010,
+						allowByteBuffer, entry, rejectFlags, diagnostics))
+				break;
+			if (strictOnly ? (entry.tier != "strict") : (entry.tier == "relaxed_mode"))
+				continue;
+			int cMin = -1, cMax = -1, qMin = -1, qMax = -1;
+			if (!queryCodecControls(entry.name.constData(), mime, 0, cMin, cMax, qMin, qMax))
+				continue;
+			if (qMin >= 0 && qMax > qMin) {
+				adjustableOut = true;
+				return true;
+			}
+			if (qMin >= 0 && qMax == qMin)
+				fixedOut = true;
 		}
-		if (qMin >= 0 && qMax == qMin)
-			fixedOut = true;
 	}
 	return fixedOut;
 }
