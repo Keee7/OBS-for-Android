@@ -2,6 +2,7 @@
 #ifdef __ANDROID__
 #include "OBSAndroidDisplay.hpp"
 #include <QJniObject>
+#include <utility/OBSAndroidInput.hpp>
 #include <utility/android-window-fit.hpp>
 #endif
 
@@ -610,7 +611,9 @@ void OBSProjector::SwitchAndroidMultiviewSceneAt(const QPoint &pos)
 bool OBSProjector::event(QEvent *event)
 {
 	const QEvent::Type evType = event->type();
-	if (evType == QEvent::TouchCancel || evType == QEvent::WindowDeactivate || evType == QEvent::UngrabMouse ||
+	const bool interruptDeactivate =
+		evType == QEvent::WindowDeactivate && obsAndroidShouldCancelOnWindowDeactivate();
+	if (evType == QEvent::TouchCancel || interruptDeactivate || evType == QEvent::UngrabMouse ||
 	    evType == QEvent::Hide) {
 		ClearAndroidTouchState();
 	}

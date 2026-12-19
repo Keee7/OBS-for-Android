@@ -18,6 +18,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QWindow>
+#include <memory>
 
 void OBSBasic::ConnectAndroidScreenSignals(QScreen *scr)
 {
@@ -133,14 +134,33 @@ void OBSBasic::InitAndroidResponsiveLayout()
 		if (!QGuiApplication::inputMethod()->isVisible())
 			androidLayoutResizeTimer->start();
 	});
-	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-		if (state == Qt::ApplicationInactive || state == Qt::ApplicationSuspended) {
-			SaveAndroidSessionState();
-			return;
-		}
-		if (state == Qt::ApplicationActive && isVisible())
-			ScheduleAndroidWindowRefresh();
-	});
+	auto *sessionSaveTimer = new QTimer(this);
+	sessionSaveTimer->setSingleShot(true);
+	sessionSaveTimer->setInterval(2000);
+	connect(sessionSaveTimer, &QTimer::timeout, this, [this] { SaveAndroidSessionState(); });
+	auto wasSuspended = std::make_shared<bool>(false);
+	connect(qApp, &QGuiApplication::applicationStateChanged, this,
+		[this, sessionSaveTimer, wasSuspended](Qt::ApplicationState state) {
+			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
+				*wasSuspended = true;
+				sessionSaveTimer->stop();
+				SaveAndroidSessionState();
+				return;
+			}
+			if (state == Qt::ApplicationInactive) {
+				// Debounce save so brief focus switches with floating windows do not
+				// stall the GUI thread with synchronous JSON/INI disk writes.
+				if (!sessionSaveTimer->isActive())
+					sessionSaveTimer->start();
+				return;
+			}
+			if (state == Qt::ApplicationActive) {
+				sessionSaveTimer->stop();
+				if (*wasSuspended && isVisible())
+					ScheduleAndroidWindowRefresh();
+				*wasSuspended = false;
+			}
+		});
 	ensurePolished();
 	UpdateAndroidSafeAreaMargins();
 }

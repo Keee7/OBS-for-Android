@@ -744,10 +744,22 @@ public:
 				reset();
 			return false;
 		}
-		if (type == QEvent::WindowDeactivate || type == QEvent::Hide) {
+		if (type == QEvent::Hide) {
 			QWidget *trackedWin = activeWindow();
 			if (trackedWin && receiver == trackedWin)
 				reset();
+			return false;
+		}
+		if (type == QEvent::WindowDeactivate) {
+			// On Android, Qt's topmost non-modal floating window (e.g. Stats / Multiview)
+			// can bounce QEvent::WindowDeactivate to OBSBasic mid-touch while the finger is
+			// still physically on OBSBasic. Only cancel the in-flight scroll-guard press
+			// when the app actually leaves foreground or a modal/popup interrupts input.
+			if (obsAndroidShouldCancelOnWindowDeactivate()) {
+				QWidget *trackedWin = activeWindow();
+				if (trackedWin && receiver == trackedWin)
+					reset();
+			}
 			return false;
 		}
 		if (type != QEvent::MouseButtonPress && type != QEvent::MouseButtonDblClick &&
@@ -1181,6 +1193,13 @@ protected:
 			}
 			break;
 		case QEvent::WindowDeactivate:
+			if (!obsAndroidShouldCancelOnWindowDeactivate())
+				break;
+			timer.stop();
+			armed = false;
+			comboPress = nullptr;
+			target.clear();
+			break;
 		case QEvent::TouchCancel:
 		case QEvent::UngrabMouse:
 			timer.stop();
@@ -1445,4 +1464,10 @@ void AndroidAfterAppNotify(QEvent *e)
 {
 	if (auto *guard = AndroidTouchScrollGuard::current(); guard && !QCoreApplication::closingDown())
 		guard->afterNotify(e);
+}
+
+bool obsAndroidShouldCancelOnWindowDeactivate()
+{
+	return QGuiApplication::applicationState() != Qt::ApplicationActive ||
+	       QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr;
 }

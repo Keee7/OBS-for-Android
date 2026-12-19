@@ -3,6 +3,7 @@
 #include <utility/display-helpers.hpp>
 #include <widgets/OBSBasic.hpp>
 #ifdef __ANDROID__
+#include <utility/OBSAndroidInput.hpp>
 #include <QGestureEvent>
 #include <QPinchGesture>
 #include <algorithm>
@@ -667,7 +668,9 @@ void OBSBasicPreview::FinishAndroidPointerEdit()
 bool OBSBasicPreview::event(QEvent *event)
 {
 	const QEvent::Type type = event->type();
-	if (type == QEvent::TouchCancel || type == QEvent::WindowDeactivate || type == QEvent::UngrabMouse ||
+	const bool interruptDeactivate =
+		type == QEvent::WindowDeactivate && obsAndroidShouldCancelOnWindowDeactivate();
+	if (type == QEvent::TouchCancel || interruptDeactivate || type == QEvent::UngrabMouse ||
 	    type == QEvent::Hide) {
 		pinchActive = false;
 		FinishAndroidPointerEdit();

@@ -7,6 +7,9 @@
 #include <QStyleOptionSlider>
 #include <algorithm>
 #include <cmath>
+#ifdef __ANDROID__
+#include <utility/OBSAndroidInput.hpp>
+#endif
 
 #include "moc_AbsoluteSlider.cpp"
 
@@ -89,8 +92,12 @@ bool AbsoluteSlider::eventFilter(QObject *obj, QEvent *event)
 			return true;
 		}
 	} else if (dragging &&
-		   (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
-		    event->type() == QEvent::Hide)) {
+		   (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide ||
+		    (event->type() == QEvent::WindowDeactivate
+#ifdef __ANDROID__
+		     && obsAndroidShouldCancelOnWindowDeactivate()
+#endif
+		     ))) {
 		dragging = false;
 		if (isSliderDown()) {
 			setSliderDown(false);
