@@ -1,5 +1,6 @@
 #include "obs-ffmpeg-video-encoders.h"
 #include <stdio.h>
+#include <util/dstr.h>
 
 struct x265_encoder {
 	struct ffmpeg_video_encoder ffve;
@@ -61,12 +62,35 @@ static void *x265_create(obs_data_t *settings, obs_encoder_t *encoder)
 	int bitrate = (int)bitrate_value;
 	enc->ffve.context->thread_count = (int)threads_value;
 	int pool_threads = (int)pool_value;
-	char params[128] = {0};
+	char params[512] = {0};
+	int params_len = 0;
 	if (pool_threads > 0)
-		snprintf(params, sizeof(params), "pools=%d%s", pool_threads,
-			 astrcmpi(rc, "CBR") == 0 ? ":strict-cbr=1:hrd=1" : "");
+		params_len = snprintf(params, sizeof(params), "pools=%d%s", pool_threads,
+				      astrcmpi(rc, "CBR") == 0 ? ":strict-cbr=1:hrd=1" : "");
 	else if (astrcmpi(rc, "CBR") == 0)
-		snprintf(params, sizeof(params), "strict-cbr=1:hrd=1");
+		params_len = snprintf(params, sizeof(params), "strict-cbr=1:hrd=1");
+	if (params_len < 0 || params_len >= (int)sizeof(params)) {
+		obs_encoder_set_last_error(encoder, "Failed to configure x265 preset or options.");
+		goto fail;
+	}
+	if (voi->colorspace == VIDEO_CS_2100_PQ) {
+		/* Match the project's HDR10 metadata: Display P3 D65 primaries,
+		 * 0..configured peak mastering luminance and MaxCLL/MaxFALL equal
+		 * to the configured peak (android-mediacodec, ffmpeg-mux and
+		 * mp4-mux). SDR and HLG keep no PQ static metadata. */
+		float peak = obs_get_video_hdr_nominal_peak_level();
+		uint32_t nits = peak > 0.f && peak <= 10000.f ? (uint32_t)peak : 1000u;
+		uint32_t max_lum = nits * 10000u;
+		int written = snprintf(params + params_len, sizeof(params) - (size_t)params_len,
+				       "%smaster-display=G(13250,34500)B(7500,3000)R(34000,16000)"
+				       "WP(15635,16450)L(%u,0):max-cll=%u,%u",
+				       params_len ? ":" : "", max_lum, nits, nits);
+		if (written < 0 || written >= (int)(sizeof(params) - (size_t)params_len)) {
+			obs_encoder_set_last_error(encoder, "Failed to configure x265 HDR metadata.");
+			goto fail;
+		}
+		params_len += written;
+	}
 	if ((*params && av_opt_set(enc->ffve.context->priv_data, "x265-params", params, 0) < 0) ||
 	    av_opt_set(enc->ffve.context->priv_data, "preset", preset, 0) < 0) {
 		obs_encoder_set_last_error(encoder, "Failed to configure x265 preset or options.");
@@ -85,7 +109,21 @@ static void *x265_create(obs_data_t *settings, obs_encoder_t *encoder)
 	struct obs_options options = obs_parse_options(obs_data_get_string(settings, "ffmpeg_opts"));
 	bool valid_options = true;
 	for (size_t i = 0; i < options.count; i++) {
-		if (av_opt_set(enc->ffve.context->priv_data, options.options[i].name, options.options[i].value, 0) < 0) {
+		int ret;
+		if (strcmp(options.options[i].name, "x265-params") == 0 && *params) {
+			/* Keep OBS pools/rate-control/PQ metadata and let explicit
+			 * user x265-params override individual keys afterwards. */
+			struct dstr merged = {0};
+			dstr_copy(&merged, params);
+			dstr_cat_ch(&merged, ':');
+			dstr_cat(&merged, options.options[i].value);
+			ret = av_opt_set(enc->ffve.context->priv_data, "x265-params", merged.array, 0);
+			dstr_free(&merged);
+		} else {
+			ret = av_opt_set(enc->ffve.context->priv_data, options.options[i].name,
+					 options.options[i].value, 0);
+		}
+		if (ret < 0) {
 			blog(LOG_ERROR, "Unknown or invalid x265 FFmpeg option: %s", options.options[i].name);
 			valid_options = false;
 			break;
