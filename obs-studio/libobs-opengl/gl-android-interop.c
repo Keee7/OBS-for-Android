@@ -917,6 +917,7 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	save_state(&state);
 	t->ext_stats.state_saves++;
 	drain_gl_errors();
+	device_android_gpu_stage_begin(t->output->device, GS_ANDROID_GPU_STAGE_OES);
 	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
 	glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);
 	glDisable(GL_BLEND);
@@ -958,6 +959,7 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 			}
 		}
 	}
+	device_android_gpu_stage_end(t->output->device, GS_ANDROID_GPU_STAGE_OES);
 	if (release_fence_fd) {
 		if (ok) {
 			*release_fence_fd = create_release_fence(t);

@@ -337,6 +337,25 @@ EXPORT gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android
  * previous image is released here, one frame after its last use. */
 EXPORT bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer);
 EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *texture);
+
+/* Result of the most recent gs_present() until the next one. */
+enum gs_android_present_status {
+	GS_ANDROID_PRESENT_NONE = 0,
+	GS_ANDROID_PRESENT_SUCCESS = 1,
+	GS_ANDROID_PRESENT_FAILED = 2,
+	GS_ANDROID_PRESENT_NOT_READY = 3,
+};
+EXPORT enum gs_android_present_status gs_android_last_present_status(void);
+EXPORT void gs_android_gpu_timer_frame_begin(void);
+EXPORT void gs_android_gpu_timer_frame_end(void);
+enum gs_android_gpu_stage {
+	GS_ANDROID_GPU_STAGE_NONE,
+	GS_ANDROID_GPU_STAGE_CANVAS,
+	GS_ANDROID_GPU_STAGE_OES,
+	GS_ANDROID_GPU_STAGE_UPLOAD,
+};
+EXPORT void gs_android_gpu_stage_begin(enum gs_android_gpu_stage stage);
+EXPORT void gs_android_gpu_stage_end(enum gs_android_gpu_stage stage);
 #endif
 typedef struct graphics_subsystem graphics_t;
 

@@ -42,6 +42,10 @@
 #include <obsversion.h>
 #include <caption/caption.h>
 
+#ifdef __ANDROID__
+#include "android-display-stats.h"
+#endif
+
 /* Custom helpers for the UUID hash table */
 #define HASH_FIND_UUID(head, uuid, out) HASH_FIND(hh_uuid, head, uuid, UUID_STR_LENGTH, out)
 #define HASH_ADD_UUID(head, uuid_field, add) HASH_ADD(hh_uuid, head, uuid_field[0], UUID_STR_LENGTH, add)
@@ -305,17 +309,7 @@ struct obs_display {
 	/* Protected by draw_info_mutex: */
 	bool android_bg_paused;
 	/* Owned exclusively by the graphics render thread: */
-	struct {
-		uint64_t window_start_ns;
-		uint64_t last_present_ns;
-		uint64_t presented;
-		uint64_t bg_paused_skipped;
-		uint64_t not_ready_skipped;
-		uint64_t interval_sum_us;
-		uint32_t interval_min_us;
-		uint32_t interval_max_us;
-		uint32_t interval_count;
-	} android_stats;
+	struct android_display_stats android_stats;
 #endif
 
 	struct obs_display *next;

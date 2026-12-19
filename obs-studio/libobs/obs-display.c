@@ -89,10 +89,6 @@ obs_display_t *obs_display_create(const struct gs_init_data *graphics_data, uint
 	return display;
 }
 
-#ifdef __ANDROID__
-static void android_display_stats_flush(struct obs_display *display, uint64_t now_ns, const char *reason);
-#endif
-
 void obs_display_free(obs_display_t *display)
 {
 #ifdef __ANDROID__
@@ -244,59 +240,6 @@ static inline void render_display_end()
 	gs_end_scene();
 }
 
-#ifdef __ANDROID__
-#define ANDROID_DISPLAY_STATS_WINDOW_NS UINT64_C(5000000000)
-
-static void android_display_stats_flush(struct obs_display *display, uint64_t now_ns, const char *reason)
-{
-	if (!display->android_stats.window_start_ns)
-		return;
-	const uint64_t total_events = display->android_stats.presented + display->android_stats.bg_paused_skipped +
-				      display->android_stats.not_ready_skipped;
-	if (!total_events)
-		return;
-	const uint64_t elapsed_ms =
-		(now_ns > display->android_stats.window_start_ns)
-			? (now_ns - display->android_stats.window_start_ns) / UINT64_C(1000000)
-			: 0;
-	const uint32_t avg_us =
-		display->android_stats.interval_count
-			? (uint32_t)(display->android_stats.interval_sum_us / display->android_stats.interval_count)
-			: 0;
-	const uint32_t min_us = display->android_stats.interval_count ? display->android_stats.interval_min_us : 0;
-	const uint32_t max_us = display->android_stats.interval_count ? display->android_stats.interval_max_us : 0;
-	blog(LOG_INFO,
-	     "Android display stats (%p, %ux%u, %s, win=%llums): "
-	     "presented=%llu bg_skip=%llu not_ready=%llu "
-	     "interval_us[min=%u avg=%u max=%u]",
-	     (void *)display, display->cx, display->cy, reason, (unsigned long long)elapsed_ms,
-	     (unsigned long long)display->android_stats.presented,
-	     (unsigned long long)display->android_stats.bg_paused_skipped,
-	     (unsigned long long)display->android_stats.not_ready_skipped, min_us, avg_us, max_us);
-
-	display->android_stats.window_start_ns = now_ns;
-	display->android_stats.presented = 0;
-	display->android_stats.bg_paused_skipped = 0;
-	display->android_stats.not_ready_skipped = 0;
-	display->android_stats.interval_sum_us = 0;
-	display->android_stats.interval_min_us = 0;
-	display->android_stats.interval_max_us = 0;
-	display->android_stats.interval_count = 0;
-}
-
-static inline void android_display_stats_maybe_flush(struct obs_display *display, uint64_t now_ns)
-{
-	if (!display->android_stats.window_start_ns) {
-		display->android_stats.window_start_ns = now_ns;
-		return;
-	}
-	if (now_ns > display->android_stats.window_start_ns &&
-	    (now_ns - display->android_stats.window_start_ns) >= ANDROID_DISPLAY_STATS_WINDOW_NS) {
-		android_display_stats_flush(display, now_ns, "window");
-	}
-}
-#endif
-
 void render_display(struct obs_display *display)
 {
 	uint32_t cx, cy;
@@ -307,6 +250,11 @@ void render_display(struct obs_display *display)
 
 	/* -------------------------------------------- */
 
+#ifdef __ANDROID__
+	android_display_stats_refresh_gate(display);
+	const bool android_stats_enabled = display->android_stats.enabled;
+#endif
+
 	pthread_mutex_lock(&display->draw_info_mutex);
 
 	cx = display->next_cx;
@@ -315,9 +263,8 @@ void render_display(struct obs_display *display)
 #ifdef __ANDROID__
 	if (display->android_bg_paused) {
 		pthread_mutex_unlock(&display->draw_info_mutex);
-		display->android_stats.bg_paused_skipped++;
-		display->android_stats.last_present_ns = 0;
-		android_display_stats_maybe_flush(display, os_gettime_ns());
+		if (android_stats_enabled)
+			android_display_stats_note_bg_skip(display, os_gettime_ns());
 		return;
 	}
 #endif
@@ -332,6 +279,10 @@ void render_display(struct obs_display *display)
 
 	if (began) {
 		GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_DISPLAY, "obs_display");
+#ifdef __ANDROID__
+		gs_android_gpu_timer_frame_begin();
+		uint64_t draw_start_ns = android_stats_enabled ? os_gettime_ns() : 0;
+#endif
 
 		pthread_mutex_lock(&display->draw_callbacks_mutex);
 
@@ -343,31 +294,37 @@ void render_display(struct obs_display *display)
 		}
 
 		pthread_mutex_unlock(&display->draw_callbacks_mutex);
+#ifdef __ANDROID__
+		if (android_stats_enabled) {
+			const uint64_t draw_end_ns = os_gettime_ns();
+			if (draw_end_ns > draw_start_ns)
+				android_display_stats_add_draw_ns(display, draw_end_ns - draw_start_ns);
+		}
+#endif
 
 		render_display_end();
+#ifdef __ANDROID__
+		gs_android_gpu_timer_frame_end();
+#endif
 
 		GS_DEBUG_MARKER_END();
 
+#ifdef __ANDROID__
+		uint64_t swap_start_ns = android_stats_enabled ? os_gettime_ns() : 0;
+#endif
 		gs_present();
 #ifdef __ANDROID__
-		const uint64_t present_ns = os_gettime_ns();
-		if (display->android_stats.last_present_ns && present_ns > display->android_stats.last_present_ns) {
-			const uint64_t diff_us = (present_ns - display->android_stats.last_present_ns) / 1000ULL;
-			const uint32_t clamped_us = diff_us > UINT32_MAX ? UINT32_MAX : (uint32_t)diff_us;
-			if (!display->android_stats.interval_count ||
-			    clamped_us < display->android_stats.interval_min_us)
-				display->android_stats.interval_min_us = clamped_us;
-			if (clamped_us > display->android_stats.interval_max_us)
-				display->android_stats.interval_max_us = clamped_us;
-			display->android_stats.interval_sum_us += clamped_us;
-			display->android_stats.interval_count++;
+		if (android_stats_enabled) {
+			const uint64_t present_ns = os_gettime_ns();
+			const uint64_t wait_ns = present_ns > swap_start_ns ? present_ns - swap_start_ns : 0;
+			android_display_stats_note_swap(display, (int)gs_android_last_present_status(), wait_ns,
+							present_ns);
 		}
-		display->android_stats.last_present_ns = present_ns;
-		display->android_stats.presented++;
-		android_display_stats_maybe_flush(display, present_ns);
+#endif
 	} else {
-		display->android_stats.not_ready_skipped++;
-		android_display_stats_maybe_flush(display, os_gettime_ns());
+#ifdef __ANDROID__
+		if (android_stats_enabled)
+			android_display_stats_note_not_ready(display, os_gettime_ns());
 #endif
 	}
 }

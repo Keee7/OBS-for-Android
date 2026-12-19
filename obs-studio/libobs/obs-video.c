@@ -179,6 +179,11 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 
 	profile_start(render_main_texture_name);
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_MAIN_TEXTURE, render_main_texture_name);
+#ifdef __ANDROID__
+	const bool main_mix = video == obs->video.mixes.array[0];
+	if (main_mix)
+		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_CANVAS);
+#endif
 
 	struct vec4 clear_color;
 	vec4_set(&clear_color, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -225,6 +230,10 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 
 	GS_DEBUG_MARKER_END();
+#ifdef __ANDROID__
+	if (main_mix)
+		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_CANVAS);
+#endif
 	profile_end(render_main_texture_name);
 }
 

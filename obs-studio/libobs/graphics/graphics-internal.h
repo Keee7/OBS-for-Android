@@ -45,6 +45,11 @@ struct gs_exports {
 									      const float *, int, int *);
 	bool (*device_android_external_texture_set_buffer)(gs_android_external_texture_t *, void *);
 	void (*device_android_external_texture_destroy)(gs_android_external_texture_t *);
+	int (*device_android_last_present_status)(gs_device_t *device);
+	void (*device_android_gpu_timer_begin)(gs_device_t *device);
+	void (*device_android_gpu_timer_end)(gs_device_t *device);
+	void (*device_android_gpu_stage_begin)(gs_device_t *device, enum gs_android_gpu_stage stage);
+	void (*device_android_gpu_stage_end)(gs_device_t *device, enum gs_android_gpu_stage stage);
 #endif
 	const char *(*device_get_name)(void);
 	const char *(*gpu_get_driver_version)(void);

@@ -2289,6 +2289,9 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 
 static void upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_source_frame *frame)
 {
+#ifdef __ANDROID__
+	gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
+#endif
 	switch (get_convert_type(frame->format, frame->full_range, frame->trc)) {
 	case CONVERT_422_PACK:
 	case CONVERT_800:
@@ -2320,6 +2323,9 @@ static void upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_
 		assert(false && "No conversion requested");
 		break;
 	}
+#ifdef __ANDROID__
+	gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+#endif
 }
 
 static const char *select_conversion_technique(enum video_format format, bool full_range, uint8_t trc)
@@ -2592,7 +2598,13 @@ bool update_async_textures(struct obs_source *source, const struct obs_source_fr
 
 	type = get_convert_type(frame->format, frame->full_range, frame->trc);
 	if (type == CONVERT_NONE) {
+#ifdef __ANDROID__
+		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
+#endif
 		gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);
+#ifdef __ANDROID__
+		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+#endif
 		return true;
 	}
 

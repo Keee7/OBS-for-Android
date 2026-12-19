@@ -2235,6 +2235,51 @@ void gs_present(void)
 	graphics->exports.device_present(graphics->device);
 }
 
+#ifdef __ANDROID__
+enum gs_android_present_status gs_android_last_present_status(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_last_present_status"))
+		return GS_ANDROID_PRESENT_NONE;
+
+	return (enum gs_android_present_status)graphics->exports.device_android_last_present_status(
+		graphics->device);
+}
+
+void gs_android_gpu_timer_frame_begin(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_gpu_timer_frame_begin"))
+		return;
+
+	graphics->exports.device_android_gpu_timer_begin(graphics->device);
+}
+
+void gs_android_gpu_timer_frame_end(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_gpu_timer_frame_end"))
+		return;
+
+	graphics->exports.device_android_gpu_timer_end(graphics->device);
+}
+
+void gs_android_gpu_stage_begin(enum gs_android_gpu_stage stage)
+{
+	if (gs_valid("gs_android_gpu_stage_begin"))
+		thread_graphics->exports.device_android_gpu_stage_begin(thread_graphics->device, stage);
+}
+
+void gs_android_gpu_stage_end(enum gs_android_gpu_stage stage)
+{
+	if (gs_valid("gs_android_gpu_stage_end"))
+		thread_graphics->exports.device_android_gpu_stage_end(thread_graphics->device, stage);
+}
+#endif
+
 void gs_flush(void)
 {
 	graphics_t *graphics = thread_graphics;

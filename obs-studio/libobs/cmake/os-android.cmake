@@ -14,6 +14,8 @@
 target_sources(
   libobs
   PRIVATE
+    android-display-stats.c
+    android-display-stats.h
     obs-android.c
     obs-nix-platform.c
     audio-monitoring/aaudio/aaudio-enum-devices.c

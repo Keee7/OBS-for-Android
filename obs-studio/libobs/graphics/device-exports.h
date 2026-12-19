@@ -54,6 +54,11 @@ EXPORT gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_and
 									  const float *, int, int *);
 EXPORT bool device_android_external_texture_set_buffer(gs_android_external_texture_t *, void *ahardware_buffer);
 EXPORT void device_android_external_texture_destroy(gs_android_external_texture_t *);
+EXPORT int device_android_last_present_status(gs_device_t *device);
+EXPORT void device_android_gpu_timer_begin(gs_device_t *device);
+EXPORT void device_android_gpu_timer_end(gs_device_t *device);
+EXPORT void device_android_gpu_stage_begin(gs_device_t *device, enum gs_android_gpu_stage stage);
+EXPORT void device_android_gpu_stage_end(gs_device_t *device, enum gs_android_gpu_stage stage);
 #endif
 EXPORT gs_swapchain_t *device_swapchain_create(gs_device_t *device, const struct gs_init_data *data);
 EXPORT void device_resize(gs_device_t *device, uint32_t x, uint32_t y);

@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/system_properties.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -20,6 +21,7 @@
 
 #include "gl-subsystem.h"
 #include "android-egl-retry.h"
+#include "android-gpu-timer.h"
 #include <util/platform.h>
 
 #include <glad/glad.h>
@@ -43,6 +45,8 @@ struct gl_windowinfo {
 	EGLSurface surface;
 	ANativeWindow *window;
 	struct android_egl_retry retry;
+	struct android_gpu_timer gpu_timer;
+	int applied_swap_interval;
 };
 
 struct gl_platform {
@@ -51,7 +55,28 @@ struct gl_platform {
 	EGLContext context;
 	EGLSurface pbuffer;
 	bool has_gl_colorspace;
+	int last_present_status;
+	enum gs_android_gpu_stage timing_stage;
+	struct android_gpu_timer stage_timer;
 };
+
+static const char *const gpu_stage_names[] = {
+	[GS_ANDROID_GPU_STAGE_CANVAS] = "canvas",
+	[GS_ANDROID_GPU_STAGE_OES] = "oes",
+	[GS_ANDROID_GPU_STAGE_UPLOAD] = "upload",
+};
+
+static enum gs_android_gpu_stage requested_gpu_stage(void)
+{
+	char value[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.gles.gpu_stage", value) <= 0)
+		return GS_ANDROID_GPU_STAGE_NONE;
+	for (size_t i = 1; i < sizeof(gpu_stage_names) / sizeof(gpu_stage_names[0]); i++) {
+		if (strcmp(value, gpu_stage_names[i]) == 0)
+			return (enum gs_android_gpu_stage)i;
+	}
+	return GS_ANDROID_GPU_STAGE_NONE;
+}
 
 static const char *egl_error_str(void)
 {
@@ -87,6 +112,39 @@ static const char *egl_error_str(void)
 	default:
 		return "EGL_UNKNOWN_ERROR";
 	}
+}
+
+/* 默认使用 eglSwapInterval(0)（非阻塞呈现，降低延迟）；可通过
+ * debug.obs.display.swap_interval=1 显式恢复 VSync 阻塞（=0 仍为 0）。
+ * eglSwapInterval 作用于当前绑定的 draw surface，因此在 eglMakeCurrent 成功
+ * 之后按 swapchain 调用一次即可，无逐帧开销。 */
+static int android_desired_swap_interval(void)
+{
+	char value[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.display.swap_interval", value) <= 0 || value[0] == '\0')
+		return 0;
+	if (strcmp(value, "1") == 0)
+		return 1;
+	if (strcmp(value, "0") == 0)
+		return 0;
+	return 0;
+}
+
+static void android_apply_swap_interval_if_needed(struct gl_platform *plat, struct gs_swap_chain *swap)
+{
+	if (!plat || !swap || !swap->wi || swap->wi->surface == EGL_NO_SURFACE)
+		return;
+	if (swap->wi->applied_swap_interval != -1)
+		return;
+	const int desired = android_desired_swap_interval();
+	if (desired < 0) {
+		swap->wi->applied_swap_interval = -2; /* sentinel: checked, keep EGL default */
+		return;
+	}
+	const EGLBoolean ok = eglSwapInterval(plat->display, desired);
+	swap->wi->applied_swap_interval = desired;
+	blog(LOG_INFO, "Android EGL swapInterval=%d (surface=%p, ok=%d, err=%s)", desired,
+	     (void *)swap->wi->surface, (int)ok, ok ? "EGL_SUCCESS" : egl_error_str());
 }
 
 /* RGBA8 + depth24 + stencil8，和 OBS 桌面端 gs_init_data 的默认请求一致
@@ -190,6 +248,7 @@ static bool gl_init_platform_egl(struct gl_platform *plat)
 struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adapter)
 {
 	struct gl_platform *plat = bzalloc(sizeof(struct gl_platform));
+	plat->timing_stage = requested_gpu_stage();
 
 	UNUSED_PARAMETER(adapter);
 
@@ -293,6 +352,7 @@ bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 		blog(LOG_ERROR, "eglCreateWindowSurface failed: %s", egl_error_str());
 		return false;
 	}
+	swap->wi->applied_swap_interval = -1;
 
 	/* 问的是**面**而不是 config：请求到了 sRGB config 也不保证驱动真把窗口面建成 sRGB，
 	 * 这一行才是"预览该不该变亮"的判据。措辞里**不再重复出现 0x3089 这个字面量**：
@@ -317,6 +377,11 @@ void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
 		eglDestroySurface(plat->display, swap->wi->surface);
 		swap->wi->surface = EGL_NO_SURFACE;
+		swap->wi->applied_swap_interval = -1;
+	}
+	if (swap->wi->gpu_timer.generated) {
+		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
+		android_gpu_timer_destroy(&swap->wi->gpu_timer);
 	}
 }
 
@@ -371,6 +436,7 @@ static void invalidate_swap_surface(gs_device_t *device, const char *caller)
 			blog(LOG_ERROR, "fallback eglMakeCurrent(pbuffer) failed: %s", egl_error_str());
 		eglDestroySurface(plat->display, swap->wi->surface);
 		swap->wi->surface = EGL_NO_SURFACE;
+		swap->wi->applied_swap_interval = -1;
 	}
 }
 
@@ -386,6 +452,8 @@ void device_enter_context(gs_device_t *device)
 		} else {
 			blog(LOG_ERROR, "device_enter_context failed: %s", egl_error_str());
 		}
+	} else if (using_swap) {
+		android_apply_swap_interval_if_needed(plat, device->cur_swap);
 	}
 }
 
@@ -422,8 +490,10 @@ static bool retry_window_surface(void *opaque)
 		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
 		eglDestroySurface(plat->display, swap->wi->surface);
 		swap->wi->surface = EGL_NO_SURFACE;
+		swap->wi->applied_swap_interval = -1;
 		return false;
 	}
+	android_apply_swap_interval_if_needed(plat, swap);
 	blog(LOG_INFO, "Android EGL 窗口面已恢复");
 	return true;
 }
@@ -443,14 +513,18 @@ void device_present(gs_device_t *device)
 	struct gl_platform *plat = device->plat;
 
 	if (!device_is_present_ready(device)) {
+		plat->last_present_status = GS_ANDROID_PRESENT_NOT_READY;
 		blog(LOG_ERROR, "device_present: no usable swapchain surface");
 		return;
 	}
 
 	if (eglSwapBuffers(plat->display, device->cur_swap->wi->surface)) {
+		plat->last_present_status = GS_ANDROID_PRESENT_SUCCESS;
 		android_egl_retry_succeeded(&device->cur_swap->wi->retry);
 		return;
 	}
+
+	plat->last_present_status = GS_ANDROID_PRESENT_FAILED;
 
 	/* 交换失败 = 这块面已经不能用了（Android 上最典型的是 SurfaceView 的 buffer queue
 	 * 被 abandon ⇒ EGL_BAD_SURFACE）。**关键是要把面就地作废**：
@@ -489,4 +563,42 @@ bool device_is_monitor_hdr(gs_device_t *device, void *monitor)
 bool device_shared_texture_available(void)
 {
 	return false;
+}
+
+int device_android_last_present_status(gs_device_t *device)
+{
+	if (!device || !device->plat)
+		return GS_ANDROID_PRESENT_NONE;
+	return device->plat->last_present_status;
+}
+
+void device_android_gpu_timer_begin(gs_device_t *device)
+{
+	struct gs_swap_chain *swap = device ? device->cur_swap : NULL;
+	/* GL_TIME_ELAPSED queries cannot nest. Each stage diagnostic excludes display queries. */
+	if (!swap || !swap->wi || device->plat->timing_stage != GS_ANDROID_GPU_STAGE_NONE)
+		return;
+	android_gpu_timer_frame_begin(&swap->wi->gpu_timer, (void *)swap, swap->info.cx, swap->info.cy);
+}
+
+void device_android_gpu_timer_end(gs_device_t *device)
+{
+	struct gs_swap_chain *swap = device ? device->cur_swap : NULL;
+	if (!swap || !swap->wi)
+		return;
+	android_gpu_timer_frame_end(&swap->wi->gpu_timer);
+}
+
+void device_android_gpu_stage_begin(gs_device_t *device, enum gs_android_gpu_stage stage)
+{
+	struct gl_platform *plat = device->plat;
+	if (stage != GS_ANDROID_GPU_STAGE_NONE && plat->timing_stage == stage)
+		android_gpu_timer_stage_begin(&plat->stage_timer, gpu_stage_names[stage]);
+}
+
+void device_android_gpu_stage_end(gs_device_t *device, enum gs_android_gpu_stage stage)
+{
+	struct gl_platform *plat = device->plat;
+	if (stage != GS_ANDROID_GPU_STAGE_NONE && plat->timing_stage == stage)
+		android_gpu_timer_frame_end(&plat->stage_timer);
 }
