@@ -26,12 +26,8 @@
 #include <media-playback/media-playback.h>
 
 #ifdef __ANDROID__
-#include <unistd.h>
 #include <graphics/graphics.h>
-#include <media/NdkImage.h>
-#include <media/NdkImageReader.h>
-#include <media/NdkMediaError.h>
-#include "android-surface-health.h"
+#include "android-gpu-surface.h"
 #endif
 
 #define FF_LOG_S(source, level, format, ...) \
@@ -76,20 +72,11 @@ struct ffmpeg_source {
 	obs_hotkey_id stop_hotkey;
 #ifdef __ANDROID__
 	bool hw_decode_surface;
+	struct android_gpu_surface gpu;
 	pthread_mutex_t gpu_mx;
-	AImageReader *gpu_reader;
-	ANativeWindow *gpu_window;
-	gs_android_external_texture_t *gpu_external;
-	gs_texture_t *gpu_image;
-	uint32_t gpu_width;
-	uint32_t gpu_height;
-	uint32_t gpu_tex_width;
-	uint32_t gpu_tex_height;
-	struct android_surface_health gpu_health;
 	volatile long gpu_active;
 	volatile long gpu_surface_disabled;
 	volatile long gpu_fallback_pending;
-	bool gpu_cleared;
 	volatile bool gpu_reopening;
 	volatile long cpu_width;
 	volatile long cpu_height;
@@ -97,23 +84,11 @@ struct ffmpeg_source {
 	struct {
 		uint64_t last_log_ns;
 		uint64_t last_logged_total;
-		uint64_t gpu_submits;
-		uint64_t acq_ok;
-		uint64_t acq_no_buf;
-		uint64_t acq_err;
-		uint64_t import_ok;
-		uint64_t import_fail;
-		uint64_t tex_recreates;
-		uint64_t render_ok;
-		uint64_t render_fail;
 		uint64_t draw_gpu;
 		uint64_t draw_held;
 		uint64_t draw_async;
 		uint64_t draw_skipped_cleared;
 		uint64_t draw_skipped_null;
-		int32_t last_buf_w;
-		int32_t last_buf_h;
-		AImageCropRect last_crop;
 		uint32_t last_draw_w;
 		uint32_t last_draw_h;
 		int last_draw_state;
@@ -388,8 +363,8 @@ static inline void clear_video_output(struct ffmpeg_source *s)
 	set_cpu_video_size(s, NULL);
 #ifdef __ANDROID__
 	pthread_mutex_lock(&s->gpu_mx);
-	s->gpu_cleared = true;
-	android_surface_health_reset(&s->gpu_health);
+	s->gpu.cleared = true;
+	android_surface_health_reset(&s->gpu.health);
 	pthread_mutex_unlock(&s->gpu_mx);
 #endif
 	obs_source_output_video(s->source, NULL);
@@ -429,6 +404,7 @@ static void android_diag_reset_locked(struct ffmpeg_source *s)
 {
 	memset(&s->diag, 0, sizeof(s->diag));
 	os_atomic_set_long(&s->diag_cpu_frames, 0);
+	android_gpu_surface_reset_counts_locked(&s->gpu);
 }
 
 static void android_diag_maybe_log(struct ffmpeg_source *s, uint64_t now_ns, int draw_state, uint32_t draw_w,
@@ -465,10 +441,10 @@ static void android_diag_maybe_log(struct ffmpeg_source *s, uint64_t now_ns, int
 
 	pthread_mutex_lock(&s->gpu_mx);
 	const long cpu_frames = os_atomic_load_long(&s->diag_cpu_frames);
-	const uint64_t total = s->diag.gpu_submits + (uint64_t)(cpu_frames > 0 ? cpu_frames : 0) + s->diag.acq_ok +
-			       s->diag.acq_err + s->diag.import_fail + s->diag.render_fail + s->diag.draw_gpu +
-			       s->diag.draw_held + s->diag.draw_async + s->diag.draw_skipped_cleared +
-			       s->diag.draw_skipped_null;
+	const uint64_t total = s->gpu.counts.submits + (uint64_t)(cpu_frames > 0 ? cpu_frames : 0) +
+			       s->gpu.counts.acq_ok + s->gpu.counts.acq_err + s->gpu.counts.import_fail +
+			       s->gpu.counts.render_fail + s->diag.draw_gpu + s->diag.draw_held +
+			       s->diag.draw_async + s->diag.draw_skipped_cleared + s->diag.draw_skipped_null;
 	const bool state_changed = (draw_state != s->diag.last_draw_state);
 	const bool size_changed = (draw_w > 0 && draw_h > 0) &&
 				  (draw_w != s->diag.last_draw_w || draw_h != s->diag.last_draw_h);
@@ -494,24 +470,24 @@ static void android_diag_maybe_log(struct ffmpeg_source *s, uint64_t now_ns, int
 		s->diag.last_log_ns = now_ns;
 		s->diag.last_logged_total = total;
 
-		snap.gpu_submits = s->diag.gpu_submits;
+		snap.gpu_submits = s->gpu.counts.submits;
 		snap.cpu_frames = cpu_frames;
-		snap.acq_ok = s->diag.acq_ok;
-		snap.acq_no_buf = s->diag.acq_no_buf;
-		snap.acq_err = s->diag.acq_err;
-		snap.import_ok = s->diag.import_ok;
-		snap.import_fail = s->diag.import_fail;
-		snap.tex_recreates = s->diag.tex_recreates;
-		snap.render_ok = s->diag.render_ok;
-		snap.render_fail = s->diag.render_fail;
+		snap.acq_ok = s->gpu.counts.acq_ok;
+		snap.acq_no_buf = s->gpu.counts.acq_no_buf;
+		snap.acq_err = s->gpu.counts.acq_err;
+		snap.import_ok = s->gpu.counts.import_ok;
+		snap.import_fail = s->gpu.counts.import_fail;
+		snap.tex_recreates = s->gpu.counts.tex_recreates;
+		snap.render_ok = s->gpu.counts.render_ok;
+		snap.render_fail = s->gpu.counts.render_fail;
 		snap.draw_gpu = s->diag.draw_gpu;
 		snap.draw_held = s->diag.draw_held;
 		snap.draw_async = s->diag.draw_async;
 		snap.draw_skipped_cleared = s->diag.draw_skipped_cleared;
 		snap.draw_skipped_null = s->diag.draw_skipped_null;
-		snap.buf_w = s->diag.last_buf_w;
-		snap.buf_h = s->diag.last_buf_h;
-		snap.crop = s->diag.last_crop;
+		snap.buf_w = s->gpu.counts.last_buf_w;
+		snap.buf_h = s->gpu.counts.last_buf_h;
+		snap.crop = s->gpu.counts.last_crop;
 		snap.media_state = s->state;
 		snap.req_mode = !s->is_hw_decoding
 					? "software"
@@ -520,8 +496,8 @@ static void android_diag_maybe_log(struct ffmpeg_source *s, uint64_t now_ns, int
 						   : "hw-buffer");
 		if (os_atomic_load_long(&s->gpu_active)) {
 			snap.path = "surface";
-			snap.decode_w = s->gpu_width;
-			snap.decode_h = s->gpu_height;
+			snap.decode_w = s->gpu.width;
+			snap.decode_h = s->gpu.height;
 		} else {
 			snap.path = "async";
 			snap.decode_w = (uint32_t)os_atomic_load_long(&s->cpu_width);
@@ -552,28 +528,8 @@ static void android_diag_maybe_log(struct ffmpeg_source *s, uint64_t now_ns, int
 static void destroy_android_gpu_surface(struct ffmpeg_source *s)
 {
 	os_atomic_set_long(&s->gpu_active, 0);
-	obs_enter_graphics();
+	android_gpu_surface_destroy(&s->gpu, &s->gpu_mx);
 	pthread_mutex_lock(&s->gpu_mx);
-	gs_android_external_texture_t *ext = s->gpu_external;
-	s->gpu_external = NULL;
-	s->gpu_image = NULL;
-	s->gpu_tex_width = 0;
-	s->gpu_tex_height = 0;
-	pthread_mutex_unlock(&s->gpu_mx);
-	if (ext)
-		gs_android_external_texture_destroy(ext);
-	obs_leave_graphics();
-
-	pthread_mutex_lock(&s->gpu_mx);
-	if (s->gpu_reader) {
-		AImageReader_delete(s->gpu_reader);
-		s->gpu_reader = NULL;
-	}
-	s->gpu_window = NULL;
-	s->gpu_width = 0;
-	s->gpu_height = 0;
-	s->gpu_cleared = false;
-	android_surface_health_reset(&s->gpu_health);
 	android_diag_reset_locked(s);
 	pthread_mutex_unlock(&s->gpu_mx);
 }
@@ -581,28 +537,20 @@ static void destroy_android_gpu_surface(struct ffmpeg_source *s)
 static void *acquire_android_native_window(void *opaque, int width, int height)
 {
 	struct ffmpeg_source *s = opaque;
-	int w = width > 0 ? width : 1920;
-	int h = height > 0 ? height : 1080;
+	const int w = width > 0 ? width : 1920;
+	const int h = height > 0 ? height : 1080;
+	int status = 0;
 
 	pthread_mutex_lock(&s->gpu_mx);
-	if (!s->gpu_reader) {
-		media_status_t st = AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE,
-							      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &s->gpu_reader);
-		if (st != AMEDIA_OK || !s->gpu_reader) {
-			FF_BLOG(LOG_WARNING, "AImageReader_newWithUsage(%dx%d) failed (%d)", w, h, (int)st);
-			s->gpu_reader = NULL;
-			s->gpu_window = NULL;
-		} else if (AImageReader_getWindow(s->gpu_reader, &s->gpu_window) != AMEDIA_OK || !s->gpu_window) {
-			FF_BLOG(LOG_WARNING, "AImageReader_getWindow failed");
-			AImageReader_delete(s->gpu_reader);
-			s->gpu_reader = NULL;
-			s->gpu_window = NULL;
-		} else {
-			android_surface_health_reset(&s->gpu_health);
-		}
-	}
-	ANativeWindow *win = s->gpu_window;
+	const enum android_gpu_window_result res =
+		android_gpu_surface_acquire_window_locked(&s->gpu, width, height, &status);
+	ANativeWindow *win = (res == ANDROID_GPU_WINDOW_OK) ? s->gpu.window : NULL;
 	pthread_mutex_unlock(&s->gpu_mx);
+
+	if (res == ANDROID_GPU_WINDOW_READER_FAILED)
+		FF_BLOG(LOG_WARNING, "AImageReader_newWithUsage(%dx%d) failed (%d)", w, h, status);
+	else if (res == ANDROID_GPU_WINDOW_GET_WINDOW_FAILED)
+		FF_BLOG(LOG_WARNING, "AImageReader_getWindow failed");
 	return win;
 }
 
@@ -610,12 +558,7 @@ static void release_android_native_window(void *opaque)
 {
 	struct ffmpeg_source *s = opaque;
 	pthread_mutex_lock(&s->gpu_mx);
-	if (s->gpu_reader) {
-		AImageReader_delete(s->gpu_reader);
-		s->gpu_reader = NULL;
-	}
-	s->gpu_window = NULL;
-	android_surface_health_reset(&s->gpu_health);
+	android_gpu_surface_release_window_locked(&s->gpu);
 	pthread_mutex_unlock(&s->gpu_mx);
 }
 
@@ -640,11 +583,7 @@ static void on_android_gpu_frame(void *opaque, uint32_t width, uint32_t height, 
 	}
 
 	pthread_mutex_lock(&s->gpu_mx);
-	s->gpu_width = width;
-	s->gpu_height = height;
-	s->gpu_cleared = false;
-	s->diag.gpu_submits++;
-	android_surface_health_on_submit(&s->gpu_health, os_gettime_ns());
+	android_gpu_surface_note_frame_locked(&s->gpu, width, height, os_gettime_ns());
 	pthread_mutex_unlock(&s->gpu_mx);
 
 	os_atomic_set_long(&s->gpu_active, 1);
@@ -653,90 +592,21 @@ static void on_android_gpu_frame(void *opaque, uint32_t width, uint32_t height, 
 		FF_BLOG(LOG_INFO, "Reconnected.");
 }
 
-static bool android_gpu_surface_supported(void)
+static void emit_staged_gpu_frame(void *opaque, const struct obs_source_frame *frame)
 {
-	static pthread_mutex_t probe_mx = PTHREAD_MUTEX_INITIALIZER;
-	static bool probed = false;
-	static bool supported = false;
-
-	pthread_mutex_lock(&probe_mx);
-	if (!probed) {
-		struct obs_video_info ovi;
-		if (obs_get_video_info(&ovi)) {
-			probed = true;
-			obs_enter_graphics();
-			gs_android_external_texture_t *probe = gs_android_external_texture_create(4, 4);
-			if (probe) {
-				gs_android_external_texture_destroy(probe);
-				supported = true;
-			}
-			obs_leave_graphics();
-			if (!supported)
-				blog(LOG_WARNING,
-				     "Android GPU Surface interop unsupported; using non-Surface decoding");
-		}
-	}
-	const bool ok = supported;
-	pthread_mutex_unlock(&probe_mx);
-	return ok;
-}
-
-static void check_async_filter_cb(obs_source_t *parent, obs_source_t *filter, void *param)
-{
-	UNUSED_PARAMETER(parent);
-	bool *found = param;
-	if (*found || !obs_source_enabled(filter))
-		return;
-	const uint32_t flags = obs_source_get_output_flags(filter);
-	if ((flags & OBS_SOURCE_ASYNC) != 0 && (flags & OBS_SOURCE_VIDEO) != 0)
-		*found = true;
+	struct ffmpeg_source *s = opaque;
+	set_cpu_video_size(s, frame);
+	obs_source_output_video(s->source, frame);
 }
 
 static bool stage_gpu_image_to_async_frame(struct ffmpeg_source *s)
 {
-	bool staged = false;
-	uint32_t w = 0, h = 0;
-	gs_stagesurf_t *stage = NULL;
-
-	obs_enter_graphics();
-	pthread_mutex_lock(&s->gpu_mx);
-	if (s->gpu_image && !s->gpu_cleared && s->gpu_tex_width > 0 && s->gpu_tex_height > 0) {
-		w = s->gpu_tex_width;
-		h = s->gpu_tex_height;
-		stage = gs_stagesurface_create(w, h, GS_RGBA);
-		if (stage)
-			gs_stage_texture(stage, s->gpu_image);
-	}
-	pthread_mutex_unlock(&s->gpu_mx);
-
-	if (stage) {
-		uint8_t *mapped = NULL;
-		uint32_t linesize = 0;
-		if (gs_stagesurface_map(stage, &mapped, &linesize) && mapped && linesize > 0) {
-			struct obs_source_frame frame = {0};
-			frame.format = VIDEO_FORMAT_RGBA;
-			frame.width = w;
-			frame.height = h;
-			frame.data[0] = mapped;
-			frame.linesize[0] = linesize;
-			frame.full_range = true;
-			frame.timestamp = os_gettime_ns();
-			set_cpu_video_size(s, &frame);
-			obs_source_output_video(s->source, &frame);
-			gs_stagesurface_unmap(stage);
-			staged = true;
-		}
-		gs_stagesurface_destroy(stage);
-	}
-	obs_leave_graphics();
-	return staged;
+	return android_gpu_surface_stage_and_emit(&s->gpu, &s->gpu_mx, s, emit_staged_gpu_frame);
 }
 
 static bool has_active_async_video_filter(obs_source_t *source)
 {
-	bool found = false;
-	obs_source_enum_filters(source, check_async_filter_cb, &found);
-	return found;
+	return android_gpu_surface_source_has_async_filter(source);
 }
 #endif
 
@@ -818,7 +688,7 @@ static void ffmpeg_source_open_internal(struct ffmpeg_source *s, bool allow_gpu_
 					     !s->is_stinger && !s->is_track_matte && !s->is_linear_alpha &&
 					     s->range == VIDEO_RANGE_DEFAULT &&
 					     !has_active_async_video_filter(s->source) &&
-					     android_gpu_surface_supported();
+					     android_gpu_surface_host_supported();
 		pthread_mutex_lock(&s->gpu_mx);
 		android_diag_reset_locked(s);
 		pthread_mutex_unlock(&s->gpu_mx);
@@ -876,7 +746,7 @@ static void ffmpeg_source_start_internal(struct ffmpeg_source *s, bool clear_out
 #ifdef __ANDROID__
 	if (clear_output && !os_atomic_load_long(&s->gpu_active)) {
 		pthread_mutex_lock(&s->gpu_mx);
-		s->gpu_cleared = true;
+		s->gpu.cleared = true;
 		pthread_mutex_unlock(&s->gpu_mx);
 	}
 #endif
@@ -938,7 +808,7 @@ static void reopen_without_android_gpu_surface(struct ffmpeg_source *s, const ch
 		/* Staged into async CPU output for active async filters on an ended local file. */
 	} else if (preserve_frame) {
 		pthread_mutex_lock(&s->gpu_mx);
-		keep_gpu_tex = !s->gpu_cleared && s->gpu_image && s->gpu_tex_width > 0 && s->gpu_tex_height > 0;
+		keep_gpu_tex = !s->gpu.cleared && s->gpu.image && s->gpu.tex_width > 0 && s->gpu.tex_height > 0;
 		pthread_mutex_unlock(&s->gpu_mx);
 	}
 
@@ -950,8 +820,8 @@ static void reopen_without_android_gpu_surface(struct ffmpeg_source *s, const ch
 	if (keep_gpu_tex) {
 		release_android_native_window(s);
 		pthread_mutex_lock(&s->gpu_mx);
-		s->gpu_width = 0;
-		s->gpu_height = 0;
+		s->gpu.width = 0;
+		s->gpu.height = 0;
 		pthread_mutex_unlock(&s->gpu_mx);
 	} else {
 		destroy_android_gpu_surface(s);
@@ -1008,29 +878,16 @@ static void ffmpeg_source_tick(void *data, float seconds)
 		} else if (os_atomic_load_long(&s->gpu_active)) {
 			const uint64_t now_ns = os_gettime_ns();
 			bool drain_failed = false;
+			int acq_status = 0;
 			pthread_mutex_lock(&s->gpu_mx);
-			if (s->gpu_reader && !s->gpu_cleared &&
-			    android_surface_health_should_drain_hidden(&s->gpu_health, now_ns)) {
-				AImage *img = NULL;
-				int acq_fence = -1;
-				const media_status_t acq =
-					AImageReader_acquireLatestImageAsync(s->gpu_reader, &img, &acq_fence);
-				if (acq == AMEDIA_OK && img) {
-					AImage_deleteAsync(img, acq_fence);
-					android_surface_health_on_acquire(&s->gpu_health, now_ns, false);
-				} else {
-					if (acq_fence >= 0)
-						close(acq_fence);
-					if (acq != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
-						FF_BLOG(LOG_WARNING,
-							"AImageReader_acquireLatestImageAsync (hidden drain) failed (%d)",
-							(int)acq);
-						drain_failed = true;
-					}
-				}
-			}
+			if (android_gpu_surface_drain_hidden_locked(&s->gpu, now_ns, &acq_status) ==
+			    ANDROID_GPU_DRAIN_ERROR)
+				drain_failed = true;
 			pthread_mutex_unlock(&s->gpu_mx);
 			if (drain_failed) {
+				FF_BLOG(LOG_WARNING,
+					"AImageReader_acquireLatestImageAsync (hidden drain) failed (%d)",
+					acq_status);
 				os_atomic_set_long(&s->gpu_surface_disabled, 1);
 				os_atomic_set_long(&s->gpu_active, 0);
 				os_atomic_set_long(&s->gpu_fallback_pending, 1);
@@ -1306,6 +1163,7 @@ static void *ffmpeg_source_create(obs_data_t *settings, obs_source_t *source)
 	s->source = source;
 
 #ifdef __ANDROID__
+	android_gpu_surface_init(&s->gpu);
 	if (pthread_mutex_init(&s->gpu_mx, NULL)) {
 		FF_BLOG(LOG_ERROR, "Failed to initialize GPU surface mutex");
 		bfree(s);
@@ -1515,17 +1373,17 @@ static uint32_t get_android_source_dim(struct ffmpeg_source *s, bool height)
 		if (cpu_dim)
 			return cpu_dim;
 		pthread_mutex_lock(&s->gpu_mx);
-		const uint32_t held_dim = (!s->gpu_cleared && s->gpu_image)
-						  ? (height ? s->gpu_tex_height : s->gpu_tex_width)
+		const uint32_t held_dim = (!s->gpu.cleared && s->gpu.image)
+						  ? (height ? s->gpu.tex_height : s->gpu.tex_width)
 						  : 0;
 		pthread_mutex_unlock(&s->gpu_mx);
 		return held_dim;
 	}
 
 	pthread_mutex_lock(&s->gpu_mx);
-	uint32_t d = s->gpu_cleared ? 0
-				    : (height ? (s->gpu_tex_height ? s->gpu_tex_height : s->gpu_height)
-					      : (s->gpu_tex_width ? s->gpu_tex_width : s->gpu_width));
+	uint32_t d = s->gpu.cleared ? 0
+				    : (height ? (s->gpu.tex_height ? s->gpu.tex_height : s->gpu.height)
+					      : (s->gpu.tex_width ? s->gpu.tex_width : s->gpu.width));
 	pthread_mutex_unlock(&s->gpu_mx);
 	return d;
 }
@@ -1550,12 +1408,12 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 		const uint32_t cpu_h = (uint32_t)os_atomic_load_long(&s->cpu_height);
 		if (cpu_w) {
 			pthread_mutex_lock(&s->gpu_mx);
-			gs_android_external_texture_t *stale_ext = (!s->gpu_reader) ? s->gpu_external : NULL;
+			gs_android_external_texture_t *stale_ext = (!s->gpu.reader) ? s->gpu.external : NULL;
 			if (stale_ext) {
-				s->gpu_external = NULL;
-				s->gpu_image = NULL;
-				s->gpu_tex_width = 0;
-				s->gpu_tex_height = 0;
+				s->gpu.external = NULL;
+				s->gpu.image = NULL;
+				s->gpu.tex_width = 0;
+				s->gpu.tex_height = 0;
 			}
 			s->diag.draw_async++;
 			pthread_mutex_unlock(&s->gpu_mx);
@@ -1563,20 +1421,16 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 				gs_android_external_texture_destroy(stale_ext);
 		} else {
 			pthread_mutex_lock(&s->gpu_mx);
-			gs_texture_t *held = (!s->gpu_cleared && s->gpu_image) ? s->gpu_image : NULL;
-			const uint32_t held_w = s->gpu_tex_width;
-			const uint32_t held_h = s->gpu_tex_height;
+			gs_texture_t *held = (!s->gpu.cleared && s->gpu.image) ? s->gpu.image : NULL;
+			const uint32_t held_w = s->gpu.tex_width;
+			const uint32_t held_h = s->gpu.tex_height;
 			if (held && held_w && held_h)
 				s->diag.draw_held++;
 			else
 				s->diag.draw_async++;
 			pthread_mutex_unlock(&s->gpu_mx);
 			if (held && held_w && held_h) {
-				const bool prev_linear = gs_set_linear_srgb(false);
-				gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-				while (gs_effect_loop(draw, "Draw"))
-					obs_source_draw(held, 0, 0, held_w, held_h, false);
-				gs_set_linear_srgb(prev_linear);
+				android_gpu_surface_draw_texture(held, held_w, held_h);
 				android_diag_maybe_log(s, now_ns, ANDROID_DRAW_HELD, held_w, held_h, NULL);
 				return;
 			}
@@ -1587,182 +1441,42 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 	}
 
 	pthread_mutex_lock(&s->gpu_mx);
-	if (s->gpu_cleared) {
-		s->gpu_image = NULL;
+	if (s->gpu.cleared) {
+		s->gpu.image = NULL;
 		s->diag.draw_skipped_cleared++;
 		pthread_mutex_unlock(&s->gpu_mx);
 		android_diag_maybe_log(s, now_ns, ANDROID_DRAW_CLEARED, 0, 0, NULL);
 		return;
 	}
 
-	AImageReader *reader = s->gpu_reader;
-	AImage *new_img = NULL;
-	int acquire_fence_fd = -1;
-	bool gpu_failed = false;
-	const char *fail_reason = NULL;
-	if (reader) {
-		const media_status_t acq = AImageReader_acquireLatestImageAsync(reader, &new_img, &acquire_fence_fd);
-		if (acq != AMEDIA_OK || !new_img) {
-			if (acquire_fence_fd >= 0) {
-				close(acquire_fence_fd);
-				acquire_fence_fd = -1;
-			}
-			new_img = NULL;
-			if (acq == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
-				s->diag.acq_no_buf++;
-				const bool playing = s->state == OBS_MEDIA_STATE_PLAYING;
-				if (android_surface_health_on_no_buffer(&s->gpu_health, now_ns, playing)) {
-					FF_BLOG(LOG_WARNING,
-						"Android GPU Surface stalled (%u consecutive misses, submitted=%" PRIu64
-						", acquired=%" PRIu64 ", rendered=%s)",
-						s->gpu_health.stall_misses, s->gpu_health.submitted_seq,
-						s->gpu_health.acquired_seq,
-						s->gpu_health.has_acquired_frame ? "yes" : "no");
-					gpu_failed = true;
-					fail_reason = "surface-stall";
-				}
-			} else {
-				s->diag.acq_err++;
-				FF_BLOG(LOG_WARNING, "AImageReader_acquireLatestImageAsync failed (%d)", (int)acq);
-				gpu_failed = true;
-				fail_reason = "acquire-error";
-			}
-		} else {
-			s->diag.acq_ok++;
-		}
-	}
-
-	if (new_img) {
-		AHardwareBuffer *hb = NULL;
-		int32_t iw = 0, ih = 0;
-		AImageCropRect crop = {0};
-		bool ok = AImage_getHardwareBuffer(new_img, &hb) == AMEDIA_OK && hb != NULL &&
-			  AImage_getWidth(new_img, &iw) == AMEDIA_OK && AImage_getHeight(new_img, &ih) == AMEDIA_OK &&
-			  iw > 0 && ih > 0;
-		if (ok) {
-			if (AImage_getCropRect(new_img, &crop) != AMEDIA_OK || crop.right <= crop.left ||
-			    crop.bottom <= crop.top || crop.left < 0 || crop.top < 0 || crop.right > iw ||
-			    crop.bottom > ih) {
-				crop.left = 0;
-				crop.top = 0;
-				crop.right = s->gpu_width > 0 && (int32_t)s->gpu_width <= iw ? (int32_t)s->gpu_width
-											     : iw;
-				crop.bottom = s->gpu_height > 0 && (int32_t)s->gpu_height <= ih
-						      ? (int32_t)s->gpu_height
-						      : ih;
-			}
-			s->diag.last_buf_w = iw;
-			s->diag.last_buf_h = ih;
-			s->diag.last_crop = crop;
-			const uint32_t vis_w = (uint32_t)(crop.right - crop.left);
-			const uint32_t vis_h = (uint32_t)(crop.bottom - crop.top);
-			if (s->gpu_external && (s->gpu_tex_width != vis_w || s->gpu_tex_height != vis_h)) {
-				gs_android_external_texture_t *replacement =
-					gs_android_external_texture_create(vis_w, vis_h);
-				if (replacement) {
-					gs_android_external_texture_destroy(s->gpu_external);
-					s->gpu_external = replacement;
-					s->gpu_image = NULL;
-					s->gpu_tex_width = vis_w;
-					s->gpu_tex_height = vis_h;
-					s->diag.tex_recreates++;
-				} else {
-					FF_BLOG(LOG_WARNING,
-						"Android GPU external texture resize create(%ux%u) failed", vis_w,
-						vis_h);
-					gpu_failed = true;
-					fail_reason = "tex-resize-fail";
-				}
-			}
-			if (!gpu_failed && !s->gpu_external) {
-				s->gpu_external = gs_android_external_texture_create(vis_w, vis_h);
-				s->gpu_tex_width = s->gpu_external ? vis_w : 0;
-				s->gpu_tex_height = s->gpu_external ? vis_h : 0;
-				if (s->gpu_external) {
-					s->diag.tex_recreates++;
-				} else {
-					FF_BLOG(LOG_WARNING, "Android GPU external texture create(%ux%u) failed", vis_w,
-						vis_h);
-					gpu_failed = true;
-					fail_reason = "tex-create-fail";
-				}
-			}
-			if (!gpu_failed && s->gpu_external &&
-			    gs_android_external_texture_set_buffer(s->gpu_external, hb)) {
-				s->diag.import_ok++;
-				const float u0 = (float)crop.left / (float)iw;
-				const float du = (float)vis_w / (float)iw;
-				const float v0 = (float)crop.top / (float)ih;
-				const float dv = (float)vis_h / (float)ih;
-				float matrix[16] = {
-					du, 0.0f, 0.0f, 0.0f,
-					0.0f, -dv, 0.0f, 0.0f,
-					0.0f, 0.0f, 1.0f, 0.0f,
-					u0, v0 + dv, 0.0f, 1.0f,
-				};
-				const int in_fence = acquire_fence_fd;
-				acquire_fence_fd = -1;
-				int release_fence_fd = -1;
-				gs_texture_t *rendered = gs_android_external_texture_render_fenced(
-					s->gpu_external, matrix, in_fence, &release_fence_fd);
-				if (rendered) {
-					s->gpu_image = rendered;
-					s->diag.render_ok++;
-					android_surface_health_on_acquire(&s->gpu_health, now_ns, true);
-				} else {
-					s->diag.render_fail++;
-					FF_BLOG(LOG_WARNING,
-						"Android GPU OES->2D render failed (buf=%dx%d vis=%ux%u had_fence=%s)",
-						iw, ih, vis_w, vis_h, in_fence >= 0 ? "yes" : "no");
-					gpu_failed = true;
-					fail_reason = "tex-render-fail";
-				}
-				AImage_deleteAsync(new_img, release_fence_fd);
-				new_img = NULL;
-			} else if (!gpu_failed) {
-				s->diag.import_fail++;
-				FF_BLOG(LOG_WARNING,
-					"Android GPU buffer import failed (buf=%dx%d vis=%ux%u crop=%d,%d,%d,%d)", iw,
-					ih, vis_w, vis_h, crop.left, crop.top, crop.right, crop.bottom);
-				gpu_failed = true;
-				fail_reason = "import-fail";
-			}
-		} else {
-			s->diag.import_fail++;
-			FF_BLOG(LOG_WARNING, "Android GPU AImage metadata/buffer query failed (iw=%d ih=%d hb=%p)", iw,
-				ih, (void *)hb);
-			gpu_failed = true;
-			fail_reason = "aimage-query-fail";
-		}
-		if (new_img) {
-			AImage_deleteAsync(new_img, acquire_fence_fd);
-			acquire_fence_fd = -1;
-		}
-	}
-
+	const bool playing = s->state == OBS_MEDIA_STATE_PLAYING;
+	struct android_gpu_render_result rr;
+	android_gpu_surface_render_latest_locked(&s->gpu, now_ns, playing, &rr);
+	bool gpu_failed = rr.failed;
+	const char *fail_reason = rr.fail_reason;
 	if (gpu_failed) {
 		os_atomic_set_long(&s->gpu_surface_disabled, 1);
 		os_atomic_set_long(&s->gpu_active, 0);
 		os_atomic_set_long(&s->gpu_fallback_pending, 1);
 	}
 
-	gs_texture_t *tex = s->gpu_image;
-	uint32_t draw_w = s->gpu_tex_width;
-	uint32_t draw_h = s->gpu_tex_height;
-	const bool can_draw = (tex && draw_w && draw_h);
+	gs_texture_t *tex = rr.texture;
+	uint32_t draw_w = rr.draw_w;
+	uint32_t draw_h = rr.draw_h;
+	const bool can_draw = rr.drawable;
 	if (can_draw)
 		s->diag.draw_gpu++;
 	else
 		s->diag.draw_skipped_null++;
 	pthread_mutex_unlock(&s->gpu_mx);
 
-	if (can_draw) {
-		const bool prev_linear = gs_set_linear_srgb(false);
-		gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-		while (gs_effect_loop(draw, "Draw"))
-			obs_source_draw(tex, 0, 0, draw_w, draw_h, false);
-		gs_set_linear_srgb(prev_linear);
-	}
+	char event_msg[256];
+	if (rr.log_event != ANDROID_GPU_EVENT_NONE &&
+	    android_gpu_surface_describe_render_event(&rr, event_msg, sizeof(event_msg)) > 0)
+		FF_BLOG(LOG_WARNING, "%s", event_msg);
+
+	if (can_draw)
+		android_gpu_surface_draw_texture(tex, draw_w, draw_h);
 	android_diag_maybe_log(s, now_ns, can_draw ? ANDROID_DRAW_GPU : ANDROID_DRAW_NULL, draw_w, draw_h, fail_reason);
 }
 #endif

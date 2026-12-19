@@ -99,8 +99,10 @@ if(OS_ANDROID)
   target_sources(
     obs-ffmpeg
     PRIVATE
+      android-gpu-surface.c
+      android-gpu-surface.h
       android-srt-lifecycle.c
-      android-surface-health.h
+      ../android-common/android-surface-health.h
       ../obs-outputs/mp4-mux.c
       ../obs-outputs/rtmp-av1.c
       $<$<BOOL:${ENABLE_HEVC}>:../obs-outputs/rtmp-hevc.c>
