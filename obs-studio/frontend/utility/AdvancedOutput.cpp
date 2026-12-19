@@ -815,6 +815,10 @@ bool AdvancedOutput::StartStreaming(obs_service_t *service)
 	obs_data_set_bool(settings, "low_latency_mode_enabled", enableLowLatencyMode);
 #endif
 	obs_data_set_bool(settings, "dyn_bitrate", enableDynBitrate);
+#ifdef __ANDROID__
+	obs_data_set_bool(settings, "hdr_color_info_compat",
+			  config_get_bool(main->Config(), "Output", "HdrRtmpColorInfoCompat"));
+#endif
 
 	auto streamOutput = StreamingOutput(); // shadowing is sort of bad, but also convenient
 

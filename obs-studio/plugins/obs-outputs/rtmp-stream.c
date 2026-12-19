@@ -852,6 +852,28 @@ static bool send_video_metadata(struct rtmp_stream *stream, size_t idx)
 	if (handle_socket_read(stream))
 		return false;
 
+#ifdef __ANDROID__
+	/* Opt-in compatibility for receivers that cannot parse the Enhanced
+	 * RTMP colorInfo packet: only skip it for single-track HEVC PQ streams
+	 * whose in-band VUI/HDR10 SEI metadata stays in the bitstream. SDR, HLG
+	 * and multitrack streams are untouched. */
+	if (stream->hdr_color_info_compat && colorspace == VIDEO_CS_2100_PQ &&
+	    stream->video_codec[idx] == CODEC_HEVC) {
+		bool multitrack = false;
+		for (size_t i = 1; i < MAX_OUTPUT_VIDEO_ENCODERS; ++i) {
+			if (obs_output_get_video_encoder2(stream->output, i)) {
+				multitrack = true;
+				break;
+			}
+		}
+		if (!multitrack) {
+			info("HDR colorInfo compatibility mode: omitting HEVC PQ metadata packet; "
+			     "HDR VUI/SEI remains in the bitstream");
+			return true;
+		}
+	}
+#endif
+
 	// Y2023 spec
 	if (stream->video_codec[idx] != CODEC_H264) {
 		uint8_t *data;
@@ -1371,6 +1393,11 @@ static bool init_connect(struct rtmp_stream *stream)
 	drop_b = (int64_t)obs_data_get_int(settings, OPT_DROP_THRESHOLD);
 	drop_p = (int64_t)obs_data_get_int(settings, OPT_PFRAME_DROP_THRESHOLD);
 	stream->max_shutdown_time_sec = (int)obs_data_get_int(settings, OPT_MAX_SHUTDOWN_TIME_SEC);
+#ifdef __ANDROID__
+	stream->hdr_color_info_compat = obs_data_get_bool(settings, OPT_HDR_COLOR_INFO_COMPAT);
+	if (stream->hdr_color_info_compat)
+		info("HDR colorInfo compatibility mode enabled");
+#endif
 
 	long long overall_audio_bitrate = 0;
 	long long overall_video_bitrate = 0;

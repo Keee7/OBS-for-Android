@@ -229,3 +229,7 @@ Fresh builds via `deps-android/build.sh` already include all required packages. 
   Select the prefix with `-NativeDeps <isolated-prefix>/arm64-v8a` or set `OBS_ANDROID_NATIVE_DEPS`. The command-line argument takes precedence. Without either override, Windows tries `android-deps-ffmpeg8/arm64-v8a` first. If that prefix lacks multilib x265, the script checks only `android-deps-<checkout>-multilib/arm64-v8a` under `ToolsRoot`. The checkout name comes from the repository directory with any leading `OBS_for_Android-` removed. For example, `OBS_for_Android-review` uses `android-deps-review-multilib/arm64-v8a`. Use a fresh build directory when switching prefixes to avoid reusing cached FFmpeg paths.
 
 </details>
+
+### HDR RTMP `colorInfo` Compatibility (Android)
+
+Android sends `colorInfo` by default. If a receiver cannot parse this packet, set `HdrRtmpColorInfoCompat=true` under `[Output]` in the active profile’s `basic.ini`. This skips the packet for single-track HEVC PQ output only. Verify that the encoder supplies the required color information and HDR10 metadata in the bitstream before enabling this option. SDR, HLG, multitrack streams and desktop builds retain their normal behavior.

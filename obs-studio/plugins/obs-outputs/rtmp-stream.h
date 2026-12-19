@@ -32,6 +32,10 @@
 #define OPT_NEWSOCKETLOOP_ENABLED "new_socket_loop_enabled"
 #define OPT_LOWLATENCY_ENABLED "low_latency_mode_enabled"
 #define OPT_METADATA_MULTITRACK "metadata_multitrack"
+/* Android-only opt-in compatibility: omit the Enhanced RTMP colorInfo packet
+ * for single-track HEVC PQ streams whose bitstream already carries VUI and
+ * HDR10 SEI metadata. Standard streams keep colorInfo enabled. */
+#define OPT_HDR_COLOR_INFO_COMPAT "hdr_color_info_compat"
 
 //#define TEST_FRAMEDROPS
 //#define TEST_FRAMEDROPS_WITH_BITRATE_SHORTCUTS
@@ -127,6 +131,9 @@ struct rtmp_stream {
 	bool new_socket_loop;
 	bool low_latency_mode;
 	bool disable_send_window_optimization;
+#ifdef __ANDROID__
+	bool hdr_color_info_compat;
+#endif
 	bool socket_thread_active;
 	pthread_t socket_thread;
 	uint8_t *write_buf;

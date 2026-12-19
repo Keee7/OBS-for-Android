@@ -229,3 +229,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
   用 `-NativeDeps <isolated-prefix>/arm64-v8a` 或环境变量 `OBS_ANDROID_NATIVE_DEPS` 选择依赖目录，命令行参数优先。若两者均未设置，Windows 脚本先检查 `android-deps-ffmpeg8/arm64-v8a`。如果默认目录缺少多位深 x265，脚本只会尝试 `ToolsRoot` 下当前工作区对应的 `android-deps-<工作区名>-multilib/arm64-v8a`。工作区名取仓库目录名，并去掉开头的 `OBS_for_Android-`。例如，`OBS_for_Android-review` 对应 `android-deps-review-multilib/arm64-v8a`。切换依赖目录时，建议使用新的构建目录，避免复用旧的 FFmpeg 缓存路径。
 
 </details>
+
+### HDR RTMP `colorInfo` 兼容选项（Android）
+
+Android 默认发送 `colorInfo`。如果接收端无法解析该包，可在当前配置的 `basic.ini` 的 `[Output]` 段设置 `HdrRtmpColorInfoCompat=true`。此选项只对单轨 HEVC PQ 输出省略该包。启用前请确认编码器在码流中提供所需的色彩信息和 HDR10 元数据。SDR、HLG、多轨流和桌面平台保持原有行为。

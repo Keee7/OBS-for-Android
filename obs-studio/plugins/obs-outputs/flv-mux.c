@@ -37,6 +37,7 @@
 enum video_frametype_t {
 	FT_KEY = 1 << VIDEO_FRAMETYPE_OFFSET,
 	FT_INTER = 2 << VIDEO_FRAMETYPE_OFFSET,
+	FT_INFO = 5 << VIDEO_FRAMETYPE_OFFSET,
 };
 
 // Y2023 spec
@@ -614,9 +615,14 @@ void flv_packet_metadata(enum video_id_t codec_id, uint8_t **output, size_t *siz
 	s_wtimestamp(&s, 0);
 	s_wb24(&s, 0); // always 0
 
-	// packet ext header
-	// these are the 5 extra bytes mentioned above
-	s_w8(&s, FRAME_HEADER_EX | (is_multitrack ? PACKETTYPE_MULTITRACK : PACKETTYPE_METADATA));
+	uint8_t header = FRAME_HEADER_EX | (is_multitrack ? PACKETTYPE_MULTITRACK : PACKETTYPE_METADATA);
+#ifdef __ANDROID__
+	/* Enhanced RTMP ignores FrameType for metadata. Mark it as video info
+	 * for FLV readers that otherwise pass colorInfo to the video decoder. */
+	if (!is_multitrack)
+		header |= FT_INFO;
+#endif
+	s_w8(&s, header);
 
 	/*
 	 * We only add explicitly emit trackIds iff idx > 0.
