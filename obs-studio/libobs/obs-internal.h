@@ -387,6 +387,9 @@ struct obs_core_video_mix {
 	bool android_canvas_mutex_init;
 	struct obs_core_video_mix *android_borrowed_mix;
 	int android_borrowed_slot;
+	/* Graphics-thread-only: the single mix allowed to claim this mix's
+	 * prepared canvas ring slot for the current frame. */
+	struct obs_core_video_mix *android_canvas_frame_borrower;
 	size_t android_rgb_slots;
 	uint64_t android_div_frame_seq;
 	uint64_t android_cur_frame_seq;

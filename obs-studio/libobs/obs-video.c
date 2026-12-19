@@ -626,6 +626,7 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 #ifdef __ANDROID__
 	video->android_borrowed_mix = NULL;
 	video->android_borrowed_slot = -1;
+	video->android_canvas_frame_borrower = NULL;
 	size_t reuse_idx;
 	if (gpu_active && !raw_active && android_can_borrow_canvas(video) &&
 	    can_reuse_mix_texture(video, &reuse_idx)) {

@@ -247,12 +247,17 @@ static inline void android_release_frame_fences(struct obs_tex_frame *frame)
 /* Called on the graphics thread with obs->video.mixes_mutex and graphics context held,
  * right before render_main_texture(mix). Always restores the dedicated base render
  * texture first so every early-exit path is guaranteed never to overwrite an in-use
- * ring slot, then selects a writable canvas ring slot only when exactly one eligible
- * same-size single-encoder SDR RGB mix will borrow this canvas. */
+ * ring slot, then selects a writable canvas ring slot when a unique eligible same-size
+ * SDR RGB encoder-only mix will borrow this canvas. A single-encoder candidate keeps
+ * priority even if multi-encoder candidates also exist; with no single-encoder
+ * candidate, a single multi-encoder candidate is accepted. The chosen borrower is
+ * recorded for this frame (and cleared on every prepare) so mixes sharing the same
+ * view and size but differing in scale type or range cannot steal each other's claim. */
 static inline void android_prepare_canvas_ring_slot(struct obs_core_video_mix *mix)
 {
 	gs_texture_t *const prev_tex = mix->render_texture;
 	mix->android_cur_canvas_slot = -1;
+	mix->android_canvas_frame_borrower = NULL;
 	if (mix->android_base_render_texture)
 		mix->render_texture = mix->android_base_render_texture;
 
@@ -267,7 +272,10 @@ static inline void android_prepare_canvas_ring_slot(struct obs_core_video_mix *m
 	if (!callbacks_idle)
 		return;
 
-	size_t eligible_borrowers = 0;
+	size_t single_borrowers = 0;
+	size_t multi_borrowers = 0;
+	struct obs_core_video_mix *single_borrower = NULL;
+	struct obs_core_video_mix *multi_borrower = NULL;
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *other = obs->video.mixes.array[i];
 		if (!other || other == mix || !other->view)
@@ -283,10 +291,20 @@ static inline void android_prepare_canvas_ring_slot(struct obs_core_video_mix *m
 		pthread_mutex_lock(&other->gpu_encoder_mutex);
 		const size_t enc_num = other->gpu_encoders.num;
 		pthread_mutex_unlock(&other->gpu_encoder_mutex);
-		if (enc_num == 1)
-			eligible_borrowers++;
+		if (enc_num == 1) {
+			single_borrowers++;
+			single_borrower = other;
+		} else if (enc_num > 1) {
+			multi_borrowers++;
+			multi_borrower = other;
+		}
 	}
-	if (eligible_borrowers != 1)
+	struct obs_core_video_mix *borrower = NULL;
+	if (single_borrowers == 1)
+		borrower = single_borrower;
+	else if (!single_borrowers && multi_borrowers == 1)
+		borrower = multi_borrower;
+	if (!borrower)
 		return;
 
 	const enum gs_color_format fmt = gs_texture_get_color_format(mix->android_base_render_texture);
@@ -341,6 +359,7 @@ static inline void android_prepare_canvas_ring_slot(struct obs_core_video_mix *m
 		mix->android_canvas_ring_cursor = ((size_t)chosen + 1) % mix->android_canvas_ring_count;
 		mix->render_texture = mix->android_canvas_ring[chosen].tex;
 		mix->android_cur_canvas_slot = chosen;
+		mix->android_canvas_frame_borrower = borrower;
 	} else {
 		/* All zero-copy ring slots are in use by the encoder. Fall back to the
 		 * dedicated base render texture (never handed to the async encoder),
@@ -357,13 +376,24 @@ static inline void android_prepare_canvas_ring_slot(struct obs_core_video_mix *m
 }
 
 /* Called on the graphics thread inside queue_frame() with mix->gpu_encoder_mutex held.
- * Claims the borrowed canvas ring slot for zero-copy async encoding. */
+ * Claims the borrowed canvas ring slot for zero-copy async encoding.
+ *
+ * The queued obs_tex_frame owns the borrow: it records the owner, slot and generation,
+ * and the encoder worker calls android_release_canvas_ref() only after processing all
+ * encoders and letting tf.count reach zero. Until then the slot stays in_encoder_use,
+ * so the producer cannot overwrite it. With one encoder the lockless consumer fence is
+ * transferred to the ring slot on release and waited by the producer. With multiple
+ * independent encoders each submission uses the existing legacy path, re-entering the
+ * main graphics context and queueing glWaitSync(consumed) while holding the graphics
+ * lock; subsequent producer commands in that same context therefore stay ordered
+ * behind every consumer fence before the slot is reused. */
 static inline bool android_claim_canvas_slot(struct obs_core_video_mix *mix, struct obs_tex_frame *frame)
 {
 	struct obs_core_video_mix *owner = mix->android_borrowed_mix;
 	const int slot = mix->android_borrowed_slot;
-	if (!owner || slot < 0 || !owner->android_canvas_mutex_init || mix->gpu_encoders.num != 1 ||
-	    !android_rgb_mix(mix) || mix->rgb_encode_texture != owner->render_texture)
+	if (!owner || slot < 0 || !owner->android_canvas_mutex_init || !mix->gpu_encoders.num ||
+	    !android_rgb_mix(mix) || owner->android_canvas_frame_borrower != mix ||
+	    mix->rgb_encode_texture != owner->render_texture)
 		return false;
 
 	bool claimed = false;
@@ -373,6 +403,7 @@ static inline bool android_claim_canvas_slot(struct obs_core_video_mix *mix, str
 	    !owner->android_canvas_ring[slot].in_encoder_use) {
 		owner->android_canvas_ring[slot].in_encoder_use = true;
 		owner->android_cur_canvas_slot = -1;
+		owner->android_canvas_frame_borrower = NULL;
 		frame->android_canvas_mix = owner;
 		frame->android_canvas_tex = owner->android_canvas_ring[slot].tex;
 		frame->android_canvas_slot = slot;
