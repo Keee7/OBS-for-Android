@@ -19,11 +19,13 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <sys/system_properties.h>
 #include "avc-utils.h"
 #include "hevc-utils.h"
 #include "av1-utils.h"
 #include "encoder-health.h"
 #include "shed-policy.h"
+#include "drop-trace.h"
 #include "color-policy.h"
 
 OBS_DECLARE_MODULE()
@@ -161,6 +163,9 @@ struct encoder {
 	 * transition log line, instead of leaving "did we drop quality?"
 	 * answerable solely from the 5-second progress line. */
 	bool shedding;
+	/* NULL unless debug.obs.mediacodec.drop_trace=1 was read at session
+	 * creation; keeps the default path free of extra allocations/logs. */
+	struct mc_drop_trace *drop_trace;
 };
 
 #define PROGRESS_FORMAT(event) "[android-mediacodec] session=%llu event=" event " codec=%s component=%s submitted=%llu output=%llu delivered=%llu bytes=%llu keyframes=%llu queue=%zu queue_bytes=%zu peak_queue_bytes=%zu swap_avg_us=%llu swap_max_us=%llu dropped_load=%llu elapsed_ms=%llu failed=%d"
@@ -186,6 +191,88 @@ static void progress(struct encoder *e, bool final)
 	     e->peak_queue_bytes, (unsigned long long)swap_avg_us, (unsigned long long)swap_max_us,
 	     (unsigned long long)e->dropped_load, (unsigned long long)elapsed_ms, e->failed);
 	pthread_mutex_unlock(&e->mutex);
+}
+/* Event-side wall clock for aligning a drop line with logcat epoch and
+ * test-harness RPC markers. Only called when a traced drop is emitted. */
+static int64_t mc_realtime_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+/* Capture the shared per-drop snapshot and advance the trace counters.
+ * Must be called with e->mutex held and e->drop_trace non-NULL. */
+static void drop_trace_capture(struct encoder *e, struct mc_drop_snapshot *s,
+			       enum mc_drop_reason reason, int64_t pts, int64_t ns,
+			       uint64_t sample_ns)
+{
+	s->reason = reason;
+	s->limit_reached = false;
+	s->degraded = e->degraded;
+	s->queued = e->queued;
+	s->queue_bytes = e->queue_bytes;
+	s->swap_samples = e->swap_samples;
+	s->pts = pts;
+	s->pts_ns = ns;
+	s->dropped_load = e->dropped_load;
+	s->pending = e->flow.submitted > e->flow.output ? e->flow.submitted - e->flow.output : 0;
+	s->soft_limit = mc_shed_soft_limit(e->degraded);
+	s->submitted = e->flow.submitted;
+	s->output = e->flow.output;
+	s->swap_avg_us = e->swap_samples ? e->swap_us_sum / e->swap_samples : 0;
+	s->swap_max_us = e->swap_max_us;
+	s->t_sample_ns = sample_ns;
+	s->submit_us = 0;
+	s->busy_ms = 0;
+	s->emit = mc_drop_trace_record(e->drop_trace, reason, &s->limit_reached);
+	s->trace_seq = e->drop_trace->emitted;
+	s->traced = e->drop_trace->emitted;
+	s->suppressed = e->drop_trace->suppressed;
+}
+static void drop_trace_limit_log(const struct encoder *e, const struct mc_drop_snapshot *s)
+{
+	mc_log(LOG_WARNING,
+	       "[android-mediacodec] session=%llu event=drop-trace-limit limit=%u traced=%u suppressed=%u dropped_load=%llu",
+	       (unsigned long long)e->session_id, (unsigned)MC_DROP_TRACE_LIMIT, (unsigned)s->traced,
+	       (unsigned)s->suppressed, (unsigned long long)s->dropped_load);
+}
+/* Shared logger for both drop paths; must be called with e->mutex unlocked. */
+static void drop_trace_log(const struct encoder *e, const struct mc_drop_snapshot *s)
+{
+	if (!s->emit && !s->limit_reached)
+		return;
+	const int64_t epoch_ms = mc_realtime_ms();
+	if (s->emit) {
+		char detail[64] = "";
+		if (s->reason == MC_DROP_REASON_SUBMIT_BUSY)
+			snprintf(detail, sizeof(detail), " submit_us=%llu busy_ms=%llu",
+				 (unsigned long long)s->submit_us, (unsigned long long)s->busy_ms);
+		mc_log(LOG_WARNING,
+		       "[android-mediacodec] session=%llu event=drop reason=%s pts=%lld pts_ns=%lld dropped_load=%llu pending=%llu soft_limit=%llu degraded=%d queued=%zu queue_bytes=%zu submitted=%llu output=%llu swap_samples=%u swap_avg_us=%llu swap_max_us=%llu t_sample_ns=%llu t_epoch_ms=%lld trace_seq=%u%s",
+		       (unsigned long long)e->session_id, mc_drop_reason_name(s->reason),
+		       (long long)s->pts, (long long)s->pts_ns, (unsigned long long)s->dropped_load,
+		       (unsigned long long)s->pending, (unsigned long long)s->soft_limit, s->degraded,
+		       s->queued, s->queue_bytes, (unsigned long long)s->submitted,
+		       (unsigned long long)s->output, (unsigned)s->swap_samples,
+		       (unsigned long long)s->swap_avg_us, (unsigned long long)s->swap_max_us,
+		       (unsigned long long)s->t_sample_ns, (long long)epoch_ms, (unsigned)s->trace_seq,
+		       detail);
+	}
+	if (s->limit_reached)
+		drop_trace_limit_log(e, s);
+}
+static void drop_trace_summary(const struct encoder *e)
+{
+	if (!e->drop_trace)
+		return;
+	const struct mc_drop_trace *t = e->drop_trace;
+	mc_log(LOG_INFO,
+	       "[android-mediacodec] session=%llu event=drop-trace-summary codec=%s component=%s fps_num=%d budget_us=%llu dropped_load=%llu gate=%u busy=%u traced=%u suppressed=%u limit=%u",
+	       (unsigned long long)e->session_id, e->format->codec, e->component ? e->component : "none",
+	       e->fps_num, (unsigned long long)e->submit_budget_us,
+	       (unsigned long long)e->dropped_load, (unsigned)t->gate, (unsigned)t->busy,
+	       (unsigned)t->emitted, (unsigned)t->suppressed, (unsigned)MC_DROP_TRACE_LIMIT);
 }
 static void fail(struct encoder *e, const char *message)
 {
@@ -678,6 +765,8 @@ static void destroy(void *data)
 	}
 	bfree(e->current);
 	progress(e, true);
+	drop_trace_summary(e);
+	bfree(e->drop_trace);
 	bfree(e->component);
 	bfree(e->extra);
 	bfree(e->pending_config);
@@ -1166,6 +1255,13 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	e->submit_budget_us = (uint64_t)e->fps_den * 2000000ULL / (uint64_t)query_num;
 	if (e->submit_budget_us < 4000)
 		e->submit_budget_us = 4000;
+	/* Read the debug trace property once per session; default is off with no
+	 * allocation, per-frame property reads, or extra routine logs. Read after
+	 * fps/budget are set so the session summary always has valid values. */
+	char drop_trace_value[PROP_VALUE_MAX] = {0};
+	if (__system_property_get(MC_DROP_TRACE_PROPERTY, drop_trace_value) > 0 &&
+	    strcmp(drop_trace_value, "1") == 0)
+		e->drop_trace = bzalloc(sizeof(*e->drop_trace));
 	/* Hard abort depth: 5 seconds of unconsumed frames. Capped at
 	 * MAX_QUEUED because the output packet queue cannot absorb more -- a
 	 * deeper input backlog could only ever overflow the output queue,
@@ -1386,6 +1482,7 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	 * keeps the connection alive and lets the encoder catch up. The hard
 	 * limit below stays as a last resort only. */
 	const uint64_t gate_now = os_gettime_ns();
+	struct mc_drop_snapshot drop = {0};
 	pthread_mutex_lock(&e->mutex);
 	/* While shedding we do not submit, so `degraded` can never decay through
 	 * the normal "submit was fast" path; the retry window is the only exit. */
@@ -1400,6 +1497,9 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	if (shed) {
 		e->dropped_load++;
 		e->keyframe_realign_needed = true;
+		if (e->drop_trace)
+			drop_trace_capture(e, &drop, mc_drop_gate_reason(pending_now, soft_limit), pts, ns,
+					   gate_now);
 	}
 	const bool shed_changed = e->shedding != shed;
 	e->shedding = shed;
@@ -1414,6 +1514,8 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 			(unsigned long long)e->session_id, shed ? "shedding" : "recovered",
 			e->format->codec, (unsigned long long)pending_now, shed_degraded,
 			(unsigned long long)shed_dropped);
+	if (drop.emit || drop.limit_reached)
+		drop_trace_log(e, &drop);
 	if (shed) {
 		/* Keep draining while shedding: the codec is still producing packets
 		 * for frames submitted before the backlog appeared. Skipping
@@ -1506,7 +1608,14 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 		}
 		pthread_mutex_lock(&e->mutex);
 		e->dropped_load++;
+		if (e->drop_trace) {
+			drop_trace_capture(e, &drop, MC_DROP_REASON_SUBMIT_BUSY, pts, ns, now);
+			drop.submit_us = submit_us;
+			drop.busy_ms = (now - e->input_busy_since_ns) / 1000000ULL;
+		}
 		pthread_mutex_unlock(&e->mutex);
+		if (drop.emit || drop.limit_reached)
+			drop_trace_log(e, &drop);
 		bool result = take_packet(e, packet, received, false);
 		progress(e, false);
 		return result;
