@@ -755,8 +755,7 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 	dstr_cat(&glsp->gl_string, "\tivec2 size = textureSize(s, lod);\n");
 	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xy, ivec2(0))) || any(greaterThanEqual(p_lod.xy, size)))\n");
 	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
-	dstr_cat(&glsp->gl_string, "\tvec2 p = (vec2(p_lod.xy) + 0.5) / vec2(size);\n");
-	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
+	dstr_cat(&glsp->gl_string, "\treturn texelFetch(s, p_lod.xy, lod);\n");
 	dstr_cat(&glsp->gl_string, "}\n\n");
 	dstr_cat(&glsp->gl_string, "vec4 obs_load_3d(sampler3D s, ivec4 p_lod)\n");
 	dstr_cat(&glsp->gl_string, "{\n");
@@ -764,8 +763,7 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 	dstr_cat(&glsp->gl_string, "\tivec3 size = textureSize(s, lod);\n");
 	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xyz, ivec3(0))) || any(greaterThanEqual(p_lod.xyz, size)))\n");
 	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
-	dstr_cat(&glsp->gl_string, "\tvec3 p = (vec3(p_lod.xyz) + 0.5) / vec3(size);\n");
-	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
+	dstr_cat(&glsp->gl_string, "\treturn texelFetch(s, p_lod.xyz, lod);\n");
 	dstr_cat(&glsp->gl_string, "}\n\n");
 #else
 	dstr_copy(&glsp->gl_string, "#version 330\n\n");
