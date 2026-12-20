@@ -215,9 +215,25 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 			const auto appState = QGuiApplication::applicationState();
 			const bool bgPaused =
 				(appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden);
+			if (!bgPaused && !ui->preview->GetDisplay() && ui->preview->isVisible())
+				ui->preview->CreateDisplay();
 			obs_display_set_android_background_paused(ui->preview->GetDisplay(), bgPaused);
+			if (!bgPaused && androidRequestFloatingZOrderSync)
+				androidRequestFloatingZOrderSync();
 		}
 	};
+	androidRequestFloatingZOrderSync = obsAndroidCreateFloatingZOrderSync(this, [this]() {
+		auto retryLater = [self = QPointer<OBSBasic>(this)]() {
+			if (self && self->androidRequestFloatingZOrderSync)
+				self->androidRequestFloatingZOrderSync();
+		};
+		for (OBSProjector *p : projectors) {
+			if (p && p->isVisible() && p->GetMonitor() == -1)
+				obsAndroidEnsureFloatingAboveMain(this, p, retryLater);
+		}
+		if (stats && stats->isVisible())
+			obsAndroidEnsureFloatingAboveMain(this, stats, retryLater);
+	});
 	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, syncPreviewVisibility);
 
 	// Output signals can arrive before libobs clears output->active. Reconcile
@@ -2213,25 +2229,8 @@ bool OBSBasic::nativeEvent(const QByteArray &, void *message, qintptr *)
 void OBSBasic::changeEvent(QEvent *event)
 {
 #ifdef __ANDROID__
-	if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
-		/* On Android, QAndroidPlatformScreen::raise() unconditionally calls
-		 * topVisibleWindowChanged() -> handleFocusWindowChanged(top), which
-		 * steals focus back from OBSBasic mid-touch if called while the
-		 * floating window is already stacked above OBSBasic. Only re-raise a
-		 * floating window when OBSBasic actually moved above it in QtRootLayout
-		 * and no pointer is currently pressed. */
-		QTimer::singleShot(0, this, [this]() {
-			if (!isActiveWindow() || QApplication::activeModalWidget() ||
-			    QApplication::activePopupWidget() || QApplication::mouseButtons() != Qt::NoButton)
-				return;
-			for (OBSProjector *p : projectors) {
-				if (p && p->isVisible() && p->GetMonitor() == -1 &&
-				    obsAndroidIsWindowStackedAbove(this, p))
-					p->raise();
-			}
-			if (stats && stats->isVisible() && obsAndroidIsWindowStackedAbove(this, stats))
-				stats->raise();
-		});
+	if (event->type() == QEvent::ActivationChange && isActiveWindow() && androidRequestFloatingZOrderSync) {
+		androidRequestFloatingZOrderSync();
 	}
 #endif
 	if (event->type() == QEvent::WindowStateChange) {

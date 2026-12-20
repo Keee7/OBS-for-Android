@@ -284,6 +284,7 @@ private:
 #ifdef __ANDROID__
 	QTimer *androidKeepAliveWatchdog = nullptr;
 	bool androidProjectionEvents = false;
+	std::function<void()> androidRequestFloatingZOrderSync;
 	void SyncAndroidKeepAlive(bool reapplyScreenFlag = false);
 #endif
 

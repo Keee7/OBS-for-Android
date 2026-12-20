@@ -192,10 +192,15 @@ void OBSQTDisplay::CreateDisplay()
 
 	QWindow *window = windowHandle();
 #ifdef __ANDROID__
-	if (destroying) {
+	if (destroying || androidDeferDisplayCreate) {
 		return;
 	}
-	if (androidExternalDisplayId < 0 && (!window || !window->isExposed())) {
+	// On Android, OBS renders into ObsDisplayHost's own SurfaceView/TextureView
+	// Surface rather than Qt's QWindow backing surface. After screen-off/resume
+	// or upgrade cold start, Qt 6.12 can leave a child native QWindow's
+	// isExposed() false even after SurfaceView.surfaceCreated() has delivered a
+	// valid ANativeWindow. Gate on widget visibility + live Surface instead.
+	if (androidExternalDisplayId < 0 && (!window || !isVisible())) {
 		return;
 	}
 #else

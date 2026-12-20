@@ -58,7 +58,9 @@ private:
 
 void obsAndroidAttachRawTouchTracker(const QWidget *w);
 QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event);
-bool obsAndroidIsWindowStackedAbove(const QWidget *a, const QWidget *b);
+void obsAndroidEnsureFloatingAboveMain(QWidget *mainWindow, QWidget *floatingWindow,
+				       std::function<void()> onDeferred = {});
+std::function<void()> obsAndroidCreateFloatingZOrderSync(QObject *owner, std::function<void()> reconcile);
 QList<int> obsAndroidSupportedRefreshRates();
 void obsAndroidSetPreferredRefreshRate(int targetHz);
 void obsAndroidDisplayLog(const char *fmt, ...);

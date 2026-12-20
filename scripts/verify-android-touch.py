@@ -75,12 +75,15 @@ def check_source_contracts(errors: list[str]) -> None:
         if required not in stats_cpp:
             fail(errors, f"OBSBasicStats.cpp missing floating-window drag interrupt cleanup: {required}")
 
-    # 3c. OBSBasic::changeEvent must not steal focus via raise() while floating windows are already above OBSBasic.
+    # 3c. OBSBasic must not steal focus via raise() while floating windows are already above OBSBasic,
+    # and must check View stacking order asynchronously on the Android UI thread.
     basic_cpp = read_text("widgets/OBSBasic.cpp")
-    if "obsAndroidIsWindowStackedAbove(this, stats)" not in basic_cpp:
-        fail(errors, "OBSBasic.cpp must guard floating-window raise() with obsAndroidIsWindowStackedAbove()")
+    if "obsAndroidEnsureFloatingAboveMain(this, stats" not in basic_cpp:
+        fail(errors, "OBSBasic.cpp must guard floating-window raise() with obsAndroidEnsureFloatingAboveMain()")
     if "isViewStackedAbove(final View viewA, final View viewB)" not in display_host_java:
         fail(errors, "ObsDisplayHost.java missing isViewStackedAbove() stacking check")
+    if "checkViewStackedAboveAsync(final View viewA, final View viewB, final long requestId)" not in display_host_java:
+        fail(errors, "ObsDisplayHost.java missing checkViewStackedAboveAsync() UI-thread stacking check")
 
     # 4. OBSBasicPreview must finalize group resize deferral and deduplicate undo via CommitTransformUndo.
     preview_cpp = read_text("widgets/OBSBasicPreview.cpp")

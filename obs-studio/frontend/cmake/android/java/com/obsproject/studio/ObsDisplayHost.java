@@ -108,6 +108,15 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         return idxA >= 0 && idxB >= 0 && idxA > idxB;
     }
 
+    /** Checks view stacking order on the Android UI thread and posts the result asynchronously. */
+    public static void checkViewStackedAboveAsync(final View viewA, final View viewB, final long requestId) {
+        if (viewA == null || viewB == null || viewA == viewB) {
+            nativeViewOrderResult(requestId, false);
+            return;
+        }
+        ui.post(() -> nativeViewOrderResult(requestId, isViewStackedAbove(viewA, viewB)));
+    }
+
     private static boolean refreshDisplayStatsEnabled() {
         final long now = System.nanoTime();
         if (now < displayStatsNextCheckNs)
@@ -703,6 +712,7 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
 
     private static native void nativeSurfaceChanged(long id, Surface surface, int generation);
     private static native String nativeGetSystemProperty(String key);
+    private static native void nativeViewOrderResult(long requestId, boolean above);
 
     public ObsDisplayHost(ViewGroup parent, long id, int role) {
         this.parent = parent;
@@ -896,6 +906,7 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         surfaceView = sv;
         view = sv;
         addHostView(sv);
+        attachSurfaceViewSurface(sv.getHolder());
         attachDiagnosticsOnUi();
     }
 

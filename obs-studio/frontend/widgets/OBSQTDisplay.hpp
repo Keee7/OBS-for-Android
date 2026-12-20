@@ -59,6 +59,7 @@ public:
 #ifdef __ANDROID__
 	void SetAndroidExternalDisplay(int displayId, QSize fallbackSize, std::function<void()> onDismissed);
 	bool IsAndroidExternalDisplay() const { return androidExternalDisplayId >= 0; }
+	void SetAndroidDeferDisplayCreate(bool defer) { androidDeferDisplayCreate = defer; }
 #endif
 
 private:
@@ -71,6 +72,7 @@ private:
 	QList<QPointer<QWidget>> androidWatchedAncestors;
 	bool androidSyncingGeometry = false;
 	bool androidPausedByWindowHide = false;
+	bool androidDeferDisplayCreate = false;
 	int androidExternalDisplayId = -1;
 	QSize androidExternalFallbackSize;
 	std::function<void()> androidExternalDismissed;
