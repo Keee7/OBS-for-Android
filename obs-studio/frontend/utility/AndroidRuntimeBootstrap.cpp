@@ -372,6 +372,27 @@ bool EnsureAndroidPluginBinaries()
 			return false;
 	}
 
+	// Best-effort cleanup of stale bundled-plugin revisions and interrupted
+	// staging directories from earlier app versions while holding .extract-lock.
+	{
+		static const QRegularExpression staleBundleName(QStringLiteral(R"(^(?:[0-9a-f]{64}|\.staging-.+)$)"));
+		const QFileInfoList entries =
+			QDir(bundles).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
+		int removed = 0;
+		for (const QFileInfo &info : entries) {
+			const QString name = info.fileName();
+			if (name == digest || info.isSymLink() || !staleBundleName.match(name).hasMatch())
+				continue;
+			if (QDir(info.absoluteFilePath()).removeRecursively()) {
+				++removed;
+			} else {
+				BOOT_LOGW("Failed to remove stale bundled-plugins dir: %s", qPrintable(name));
+			}
+		}
+		if (removed > 0)
+			BOOT_LOGI("Pruned %d stale bundled-plugins dir(s)", removed);
+	}
+
 	// Earlier test builds wrote bundled modules into the user plugin directory.
 	// Migrate only entries explicitly listed as managed by those builds.
 	const QString userPlugins = QString::fromUtf8(root) + "/lib/";
