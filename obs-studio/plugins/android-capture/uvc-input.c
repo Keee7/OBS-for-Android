@@ -55,6 +55,7 @@
 
 #include <obs-module.h>
 #include <graphics/graphics.h>
+#include <android/hardware_buffer.h>
 #include "../android-common/android-locale.h"
 #include "../android-common/android-mjpeg-decode.h"
 #include "../android-common/android-usb-wait.h"
@@ -363,6 +364,7 @@ struct uvc_stream {
 	uint8_t *fallback_frame_buf;          /* 兜底堆缓冲（非直传格式/跨距不对齐时使用） */
 	size_t fallback_frame_cap;            /* fallback_frame_buf 的实际堆容量 */
 	struct obs_source_frame *pooled_frame; /* 从 libobs async_cache 借出的共享引用计数帧 */
+	bool pooled_ahb_locked;                /* pooled_frame->android_ahb 当前是否处于 CPU lock 状态 */
 	uint8_t *rgba_buf; /* Used for RGB-ordered pixels only. */
 	size_t frame_cap;
 	size_t frame_len;
@@ -2470,6 +2472,11 @@ static bool uvc_mode_pooled_video_format(const struct uvc_mode *m, enum video_fo
 	}
 }
 
+static bool uvc_mode_supports_ahb_packed422(enum uvc_mode_kind kind)
+{
+	return kind == MODE_YUYV || kind == MODE_UYVY || kind == MODE_YVYU || kind == MODE_HDYC;
+}
+
 static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st)
 {
 	if (!s || !s->source || !m || !st)
@@ -2485,9 +2492,70 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		return false;
 	}
 	struct obs_source_frame *f = obs_source_acquire_async_frame(s->source, fmt, m->w, m->h);
-	if (!f || !f->data[0] || f->linesize[0] != stride) {
-		if (f)
+	if (!f) {
+		st->frame_buf = st->fallback_frame_buf;
+		st->frame_cap = st->fallback_frame_cap;
+		return false;
+	}
+
+	/* Zero-copy AHardwareBuffer path for packed 4:2:2 (YUYV/UYVY/YVYU/HDYC):
+	 * USB payloads assemble directly into CPU-locked R8G8B8A8_UNORM AHB, then
+	 * bind to GL_TEXTURE_2D via cached EGLImage with zero PBO/glTexSubImage2D. */
+	if (uvc_mode_supports_ahb_packed422(m->kind)) {
+		const uint32_t half_w = (uint32_t)((m->w + 1U) / 2U);
+		if (f->android_ahb) {
+			void *vaddr = NULL;
+			const int fence = f->android_ahb_fence_fd;
+			f->android_ahb_fence_fd = -1;
+			if (AHardwareBuffer_lock((AHardwareBuffer *)f->android_ahb,
+						 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, NULL, &vaddr) == 0 &&
+			    vaddr) {
+				f->data[0] = (uint8_t *)vaddr;
+				f->linesize[0] = half_w * 4U;
+				st->pooled_frame = f;
+				st->frame_buf = (uint8_t *)vaddr;
+				st->frame_cap = raw_frame_bytes(m);
+				st->pooled_ahb_locked = true;
+				return true;
+			}
 			obs_source_discard_async_frame(s->source, f);
+			st->frame_buf = st->fallback_frame_buf;
+			st->frame_cap = st->fallback_frame_cap;
+			return false;
+		}
+		AHardwareBuffer_Desc desc = {
+			.width = half_w,
+			.height = (uint32_t)m->h,
+			.layers = 1,
+			.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+			.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+				 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+		};
+		AHardwareBuffer *ahb = NULL;
+		if (AHardwareBuffer_allocate(&desc, &ahb) == 0 && ahb) {
+			AHardwareBuffer_Desc actual = {0};
+			AHardwareBuffer_describe(ahb, &actual);
+			void *vaddr = NULL;
+			if (actual.stride == half_w &&
+			    AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 &&
+			    vaddr) {
+				bfree(f->data[0]);
+				f->android_ahb = ahb;
+				f->android_ahb_fence_fd = -1;
+				f->data[0] = (uint8_t *)vaddr;
+				f->linesize[0] = actual.stride * 4U;
+				st->pooled_frame = f;
+				st->frame_buf = (uint8_t *)vaddr;
+				st->frame_cap = raw_frame_bytes(m);
+				st->pooled_ahb_locked = true;
+				return true;
+			}
+			AHardwareBuffer_release(ahb);
+		}
+	}
+
+	if (!f->data[0] || f->linesize[0] != stride) {
+		obs_source_discard_async_frame(s->source, f);
 		st->frame_buf = st->fallback_frame_buf;
 		st->frame_cap = st->fallback_frame_cap;
 		return false;
@@ -2502,6 +2570,7 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 	st->pooled_frame = f;
 	st->frame_buf = f->data[0];
 	st->frame_cap = raw_frame_bytes(m);
+	st->pooled_ahb_locked = false;
 	return true;
 }
 
@@ -2510,6 +2579,11 @@ static void uvc_release_pooled_frame(struct uvc_source *s, struct uvc_stream *st
 	if (!st)
 		return;
 	if (st->pooled_frame) {
+		if (st->pooled_frame->android_ahb && st->pooled_ahb_locked) {
+			AHardwareBuffer_unlock((AHardwareBuffer *)st->pooled_frame->android_ahb, NULL);
+			st->pooled_frame->data[0] = NULL;
+			st->pooled_ahb_locked = false;
+		}
 		obs_source_discard_async_frame(s ? s->source : NULL, st->pooled_frame);
 		st->pooled_frame = NULL;
 	}
@@ -2636,6 +2710,11 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 	    st->pooled_frame->width == m->w && st->pooled_frame->height == m->h) {
 		struct obs_source_frame *f = st->pooled_frame;
 		st->pooled_frame = NULL;
+		if (f->android_ahb && st->pooled_ahb_locked) {
+			AHardwareBuffer_unlock((AHardwareBuffer *)f->android_ahb, NULL);
+			f->data[0] = NULL;
+			st->pooled_ahb_locked = false;
+		}
 		f->timestamp = ts;
 		f->full_range = (range == VIDEO_RANGE_FULL);
 		f->max_luminance = 0;
@@ -5271,8 +5350,9 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	}
 	const bool pooled_ok = uvc_acquire_pooled_frame(s, mode, &st);
 	if (pooled_ok) {
-		blog(LOG_INFO, "uvc: event=frame_pool enabled=1 format=%s width=%u height=%u stride=%u",
-		     mode_kind_name(mode->kind), (unsigned)mode->w, (unsigned)mode->h,
+		blog(LOG_INFO, "uvc: event=frame_pool enabled=1 ahb=%d format=%s width=%u height=%u stride=%u",
+		     (st.pooled_frame && st.pooled_frame->android_ahb) ? 1 : 0, mode_kind_name(mode->kind),
+		     (unsigned)mode->w, (unsigned)mode->h,
 		     st.pooled_frame ? (unsigned)st.pooled_frame->linesize[0] : 0U);
 	}
 	uvc_raw_payload_init(&raw, st.frame_buf, st.frame_total);

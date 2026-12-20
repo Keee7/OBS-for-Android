@@ -60,7 +60,7 @@ if(OS_ANDROID)
 
   target_include_directories(android-capture PRIVATE "${ANDROID_USB_INCLUDE_DIR}")
   # 链接 TurboJPEG、libusb、AAudio 与 NDK mediandk（H.264/HEVC 硬解）
-  target_link_libraries(android-capture PRIVATE "${ANDROID_TURBOJPEG_LIBRARY}" "${ANDROID_LIBUSB_LIBRARY}" aaudio mediandk)
+  target_link_libraries(android-capture PRIVATE "${ANDROID_TURBOJPEG_LIBRARY}" "${ANDROID_LIBUSB_LIBRARY}" android aaudio mediandk)
 endif()
 
 set_target_properties_obs(android-capture PROPERTIES FOLDER plugins/android-capture PREFIX "")
