@@ -549,8 +549,15 @@ static bool choose_encoder_egl_config(EGLDisplay display, bool is_10bit, EGLConf
 	return false;
 }
 
-/* 10-bit 4:2:0 two-plane YUV window config for GL_EXT_YUV_target. Prefer a
- * recordable config; otherwise use the first matching YUV config. */
+/* Standard Android P010 visual ID (AHARDWAREBUFFER_FORMAT_YCbCr_P010 = 0x36).
+ * Vendor-private 10-bit YUV EGL configs (e.g. Mali/XRING nid=0x104) can fail
+ * inside MediaCodec ("Pixel format 0x104 not supported") or corrupt PQ/HLG output. */
+#define OBS_AHB_FORMAT_YCbCr_P010 0x36
+
+/* 10-bit 4:2:0 two-plane YUV window config for GL_EXT_YUV_target. Require the
+ * standard Android P010 visual ID (0x36) so MediaCodec Surface input matches
+ * P010 layout; prefer a recordable config, otherwise use the first matching
+ * standard P010 YUV config. */
 static bool choose_encoder_yuv10_egl_config(EGLDisplay display, EGLConfig *out_config, EGLint *out_config_id,
 					    EGLint *out_visual_id)
 {
@@ -567,6 +574,7 @@ static bool choose_encoder_yuv10_egl_config(EGLDisplay display, EGLConfig *out_c
 	}
 	EGLConfig first = NULL;
 	EGLint first_id = 0, first_visual = 0;
+	EGLint skipped_nonstandard_visual = 0;
 	for (EGLint i = 0; i < count; i++) {
 		EGLint surface_type = 0, renderable = 0, buffer_type = 0, planes = 0, subsample = 0;
 		EGLint plane_bpp = 0, recordable = EGL_FALSE;
@@ -592,6 +600,10 @@ static bool choose_encoder_yuv10_egl_config(EGLDisplay display, EGLConfig *out_c
 		EGLint config_id = 0, visual_id = 0;
 		eglGetConfigAttrib(display, configs[i], EGL_CONFIG_ID, &config_id);
 		eglGetConfigAttrib(display, configs[i], EGL_NATIVE_VISUAL_ID, &visual_id);
+		if (visual_id != OBS_AHB_FORMAT_YCbCr_P010) {
+			skipped_nonstandard_visual = visual_id;
+			continue;
+		}
 		eglGetConfigAttrib(display, configs[i], EGL_RECORDABLE_ANDROID, &recordable);
 		if (recordable == EGL_TRUE) {
 			*out_config = configs[i];
@@ -616,6 +628,12 @@ static bool choose_encoder_yuv10_egl_config(EGLDisplay display, EGLConfig *out_c
 		if (out_visual_id)
 			*out_visual_id = first_visual;
 		return true;
+	}
+	if (skipped_nonstandard_visual) {
+		blog(LOG_INFO,
+		     "Android interop: no standard P010 (0x%x) 10-bit YUV EGLConfig (skipped non-standard nid=0x%x); "
+		     "falling back to ByteBuffer P010",
+		     OBS_AHB_FORMAT_YCbCr_P010, skipped_nonstandard_visual);
 	}
 	return false;
 }
