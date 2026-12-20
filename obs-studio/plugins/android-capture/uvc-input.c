@@ -361,6 +361,7 @@ struct uvc_stream {
 
 	uint8_t *frame_buf; /* 当前帧的纯载荷重组（只含数据、绝不含 payload 头；可指向 pooled_frame 或 fallback_frame_buf） */
 	uint8_t *fallback_frame_buf;          /* 兜底堆缓冲（非直传格式/跨距不对齐时使用） */
+	size_t fallback_frame_cap;            /* fallback_frame_buf 的实际堆容量 */
 	struct obs_source_frame *pooled_frame; /* 从 libobs async_cache 借出的共享引用计数帧 */
 	uint8_t *rgba_buf; /* Used for RGB-ordered pixels only. */
 	size_t frame_cap;
@@ -2480,6 +2481,7 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 	bool two_plane = false;
 	if (!uvc_mode_pooled_video_format(m, &fmt, &stride, &two_plane)) {
 		st->frame_buf = st->fallback_frame_buf;
+		st->frame_cap = st->fallback_frame_cap;
 		return false;
 	}
 	struct obs_source_frame *f = obs_source_acquire_async_frame(s->source, fmt, m->w, m->h);
@@ -2487,16 +2489,19 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		if (f)
 			obs_source_discard_async_frame(s->source, f);
 		st->frame_buf = st->fallback_frame_buf;
+		st->frame_cap = st->fallback_frame_cap;
 		return false;
 	}
 	if (two_plane &&
 	    (!f->data[1] || f->linesize[1] != stride || f->data[1] != f->data[0] + (size_t)stride * (size_t)m->h)) {
 		obs_source_discard_async_frame(s->source, f);
 		st->frame_buf = st->fallback_frame_buf;
+		st->frame_cap = st->fallback_frame_cap;
 		return false;
 	}
 	st->pooled_frame = f;
 	st->frame_buf = f->data[0];
+	st->frame_cap = raw_frame_bytes(m);
 	return true;
 }
 
@@ -2509,6 +2514,7 @@ static void uvc_release_pooled_frame(struct uvc_source *s, struct uvc_stream *st
 		st->pooled_frame = NULL;
 	}
 	st->frame_buf = st->fallback_frame_buf;
+	st->frame_cap = st->fallback_frame_cap;
 }
 
 static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st, uint32_t len,
@@ -4265,10 +4271,14 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 			uvc_acquire_pooled_frame(s, mode, st);
 			if (ctx->raw_asm)
 				ctx->raw_asm->frame = st->frame_buf;
-			if (ctx->bulk_asm)
+			if (ctx->bulk_asm) {
 				ctx->bulk_asm->frame_buf = st->frame_buf;
-			if (ctx->iso_asm)
+				ctx->bulk_asm->frame_cap = st->frame_cap;
+			}
+			if (ctx->iso_asm) {
 				ctx->iso_asm->frame_buf = st->frame_buf;
+				ctx->iso_asm->frame_cap = st->frame_cap;
+			}
 		}
 		s->cur_w = mode->w;
 		s->cur_h = mode->h;
@@ -5214,9 +5224,10 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	}
 	raw_packets = use_raw_packets(&d, s);
 	bulk_payload_mode = use_bulk_payload_assembler(&d, s);
+	st.fallback_frame_cap = frame_cap;
 	st.frame_cap = frame_cap;
 	st.frame_total = raw_frame_bytes(mode); /* MJPEG = 0 */
-	st.fallback_frame_buf = bmalloc(st.frame_cap);
+	st.fallback_frame_buf = bmalloc(st.fallback_frame_cap);
 	st.frame_buf = st.fallback_frame_buf;
 	if (mode->kind == MODE_RGB24)
 		st.rgba_buf = bmalloc((size_t)mode->w * mode->h * 4);
@@ -5970,14 +5981,15 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 			fctx.mode = mode;
 			uvc_release_pooled_frame(s, &st);
 			st.frame_total = raw_frame_bytes(mode);
-			if (st.frame_total > st.frame_cap) {
+			if (st.frame_total > st.fallback_frame_cap) {
 				bfree(st.fallback_frame_buf);
-				st.frame_cap = st.frame_total;
-				st.fallback_frame_buf = bmalloc(st.frame_cap);
+				st.fallback_frame_cap = st.frame_total;
+				st.fallback_frame_buf = bmalloc(st.fallback_frame_cap);
 			}
 			st.frame_buf = st.fallback_frame_buf;
+			st.frame_cap = st.fallback_frame_cap;
 			if (!st.fallback_frame_buf) {
-				blog(LOG_ERROR, "uvc: 切 YUYV 重配帧缓冲失败（%zu 字节）", st.frame_cap);
+				blog(LOG_ERROR, "uvc: 切 YUYV 重配帧缓冲失败（%zu 字节）", st.fallback_frame_cap);
 				abort_stream = true;
 				break;
 			}
