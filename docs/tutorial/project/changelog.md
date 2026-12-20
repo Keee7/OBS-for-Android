@@ -2,7 +2,16 @@
 
 以下记录整理自本仓库主要发布节点与工程提交历史（完整提交记录见 [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) 与 [Releases](https://github.com/Keee7/OBS-for-Android/releases)）。
 
-## v0.3.1（当前版本）
+## v0.4.0（当前版本）
+
+* **GPU 零拷贝渲染与高帧率编码管线重构**：新增无锁 EGLSync fence 交接、OES→2D 融合渲染、零拷贝 RGB 画布环与空闲帧跳过、同编码器 mix 画布共享、后台预览暂停、高帧率预览节拍调度与过期重复帧丢弃，并优化多视图（Multiview）主画布复用与面板缓存，显著降低高负载渲染错帧与 CPU 占用。
+* **10-bit / HDR 编解码全链路完善**：MediaCodec 硬件编码新增 HDR/SDR Surface 直出 HEVC Main10，补齐 `x265` 8-bit/10-bit 入口校验与 HDR10 PQ 静态元数据，保持 RTMP/FLV `colorInfo` 读取兼容；媒体源与播放列表源新增 10-bit / HDR（Limited Range）MediaCodec Surface 零拷贝硬解（Full Range 等不兼容流自动回退 ByteBuffer），并修复 `GS_CS_SRGB_16F` 异步视频帧缓冲 sRGB 转换与 HLG 封装元数据。
+* **多轨视频推流（Multitrack Video）与动态码率**：MediaCodec 编码器全面支持多轨视频编码与动态码率（DBR），通过 Vulkan 补齐 GPU `vendor_id`/`device_id` 上报，新增可选的桌面硬件兼容模式；简单输出新增录制码控模式协商与当前模式回显，自动配置向导改为探测真实 MediaCodec 能力并安全回退，过载丢帧后自动将关键帧重新对齐至公共时间线。
+* **媒体播放列表与 UVC Surface 硬解**：抽离共享 MediaCodec Surface 解码辅助模块，为媒体播放列表源复用 Surface 零拷贝硬解，并为 UVC 外接采集卡新增 H.264 / HEVC Surface 硬解支持（当前标记为实验性）。
+* **触控交互、浮窗与 UI 响应优化**：新增预览区双指缩放/平移、可重排列表拖拽保选与触控滚动、文本框中文上下文菜单，修复滚动条长按误触、`TouchCancel` 误点击、`AbsoluteSlider` 拖拽中断与浮窗 Z 序焦点抢占；重构设置页延迟加载与对话框实例复用，大幅缩短打开与重开耗时，优化弹窗自适应贴合与主题保存性能。
+* **AAudio 音频与生命周期加固**：简化 AAudio 属性页并加固设备路由、旧版设备身份迁移与瞬态重路由快速恢复；修复 Camera2 快速切场景会话泄漏、启动时自动清理历史版本残留的 `bundled-plugins` 目录（避免升级累计占用存储），同步完善 21 种语言本地化与构建目录隔离检查。
+
+## v0.3.1
 
 * **通知栏快捷操作与全局悬浮快捷控制**：新增前台服务通知栏快捷操作按钮与 `SYSTEM_ALERT_WINDOW` 悬浮球/展开胶囊（支持直播、录制、暂停/继续、保存回放、快速进入设置与主界面），录屏时默认保留悬浮窗（自动降透明贴边，可在设置中勾选“录屏时自动隐藏悬浮窗”）；加固后台保活看门狗与后台无模态弹窗告警。
 * **屏幕采集原生 `AImageReader` GPU 重构与内录加固**：屏幕采集重构为原生读取 `AHardwareBuffer` 并在持续失败时自动回退 CPU，简化属性页并明确投影 Surface 释放责任；修复采集面变更/旋转时中断系统内录的问题、卸载前排空系统内录回调，并修复授权失败或代理页面异常关闭时卡住重试的状态机漏洞。
