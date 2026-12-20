@@ -113,7 +113,7 @@ void OBSBasic::InitAndroidResponsiveLayout()
 			update();
 	});
 	ConnectAndroidScreenSignals(screen());
-	androidMainDocks = {ui->sourcesDock, ui->scenesDock, ui->mixerDock, ui->transitionsDock, controlsDock};
+	androidMainDocks = {ui->scenesDock, ui->sourcesDock, ui->mixerDock, ui->transitionsDock, controlsDock};
 	for (QDockWidget *dock : androidMainDocks) {
 		dock->setMinimumSize(0, 0);
 		if (dock->isFloating())
