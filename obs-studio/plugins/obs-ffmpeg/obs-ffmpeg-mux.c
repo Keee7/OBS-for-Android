@@ -393,8 +393,7 @@ static void fill_inproc_video_params(struct ffmpeg_muxer *stream, struct android
 	const enum AVColorRange range = (info->range == VIDEO_RANGE_FULL) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
 	const enum AVChromaLocation chroma_location =
 		determine_chroma_location(obs_to_ffmpeg_video_format(info->format), spc);
-	const int max_luminance = (trc == AVCOL_TRC_SMPTE2084) ? (int)obs_get_video_hdr_nominal_peak_level()
-							       : ((trc == AVCOL_TRC_ARIB_STD_B67) ? 1000 : 0);
+	const int max_luminance = (trc == AVCOL_TRC_SMPTE2084) ? (int)obs_get_video_hdr_nominal_peak_level() : 0;
 
 	vp->codec = obs_encoder_get_codec(vencoder);
 	vp->bitrate = bitrate;
