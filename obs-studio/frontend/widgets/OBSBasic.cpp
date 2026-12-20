@@ -1511,6 +1511,9 @@ void OBSBasic::OBSInit()
 	disableSaving--;
 
 	auto addDisplay = [this](OBSQTDisplay *window) {
+#ifdef __ANDROID__
+		obs_display_set_android_main_preview(window->GetDisplay());
+#endif
 		obs_display_add_draw_callback(window->GetDisplay(), OBSBasic::RenderMain, this);
 
 		struct obs_video_info ovi;

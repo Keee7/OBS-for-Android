@@ -262,9 +262,19 @@ void render_display(struct obs_display *display)
 	update_color_space = display->update_color_space;
 #ifdef __ANDROID__
 	if (display->android_bg_paused) {
+		display->android_pacing = (struct android_preview_pacing){0};
 		pthread_mutex_unlock(&display->draw_info_mutex);
 		if (android_stats_enabled)
 			android_display_stats_note_bg_skip(display, os_gettime_ns());
+		return;
+	}
+	const uint64_t interval = obs->video.video_frame_interval_ns;
+	const bool preview = display->android_main_preview && obs->video.android_surface_active;
+	if (display->android_main_preview &&
+	    android_preview_skip(&display->android_pacing, preview, interval, obs->video.video_time,
+				 obs->video.lagged_frames) &&
+	    !update_color_space && cx == display->cx && cy == display->cy) {
+		pthread_mutex_unlock(&display->draw_info_mutex);
 		return;
 	}
 #endif
@@ -310,15 +320,18 @@ void render_display(struct obs_display *display)
 		GS_DEBUG_MARKER_END();
 
 #ifdef __ANDROID__
-		uint64_t swap_start_ns = android_stats_enabled ? os_gettime_ns() : 0;
+		uint64_t swap_start_ns = (android_stats_enabled || preview) ? os_gettime_ns() : 0;
 #endif
 		gs_present();
 #ifdef __ANDROID__
-		if (android_stats_enabled) {
+		if (android_stats_enabled || preview) {
 			const uint64_t present_ns = os_gettime_ns();
 			const uint64_t wait_ns = present_ns > swap_start_ns ? present_ns - swap_start_ns : 0;
-			android_display_stats_note_swap(display, (int)gs_android_last_present_status(), wait_ns,
-							present_ns);
+			if (preview)
+				android_preview_presented(&display->android_pacing, interval, wait_ns);
+			if (android_stats_enabled)
+				android_display_stats_note_swap(display, (int)gs_android_last_present_status(), wait_ns,
+								present_ns);
 		}
 #endif
 	} else {
@@ -336,6 +349,15 @@ void obs_display_set_enabled(obs_display_t *display, bool enable)
 }
 
 #ifdef __ANDROID__
+void obs_display_set_android_main_preview(obs_display_t *display)
+{
+	if (!display)
+		return;
+	pthread_mutex_lock(&display->draw_info_mutex);
+	display->android_main_preview = true;
+	pthread_mutex_unlock(&display->draw_info_mutex);
+}
+
 void obs_display_set_android_background_paused(obs_display_t *display, bool paused)
 {
 	if (!display)

@@ -537,7 +537,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 			video->android_rgb_stats.texture_copies++;
 			video->android_rgb_stats.win_texture_copies++;
 		}
-		if (android_rgb_mix(video) && !raw_active)
+		if (android_dynamic_rgb_pool(video) && !raw_active)
 			tf.android_produced_sync = gs_android_fence_create();
 		android_record_rgb_pool_water(video);
 #else
@@ -1045,10 +1045,18 @@ static inline void output_frames(void)
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 #endif
 	pthread_mutex_lock(&obs->video.mixes_mutex);
+#ifdef __ANDROID__
+	const bool batch_canvas = !any_callbacks_active && android_can_batch_canvas_output();
+	obs->video.android_surface_active = false;
+	if (batch_canvas)
+		gs_enter_context(obs->video.graphics);
+#endif
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
 		if (mix->view) {
 #ifdef __ANDROID__
+			if (mix->gpu_was_active && mix->using_rgb_tex)
+				obs->video.android_surface_active = true;
 			if (!android_mix_has_consumers(mix, i, any_display_active, any_callbacks_active)) {
 				mix->texture_rendered = false;
 				mix->android_cur_canvas_slot = -1;
@@ -1070,6 +1078,10 @@ static inline void output_frames(void)
 			num--;
 		}
 	}
+#ifdef __ANDROID__
+	if (batch_canvas)
+		gs_leave_context();
+#endif
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 }
 
@@ -1243,9 +1255,13 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
 
+	/* GLES device_begin_frame is empty. Avoid binding and immediately
+	 * releasing the display EGL surface before source ticks on Android. */
+#ifndef __ANDROID__
 	gs_enter_context(obs->video.graphics);
 	gs_begin_frame();
 	gs_leave_context();
+#endif
 
 	profile_start(tick_sources_name);
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);

@@ -854,14 +854,17 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 	struct encoder_surface *s = surface;
 	GLuint source;
 	GLsync produced = NULL;
-	const bool lockless_fenced = (tls_produced_fence && *tls_produced_fence && tls_consumed_fence);
+	/* Repetitions retain the same immutable texture until the last submission.
+	 * Chain each read after the previous read, even if the encoder changed.
+	 * The frame keeps ownership of both fences until MakeCurrent succeeds. */
+	const bool lockless_fenced = tls_produced_fence && tls_consumed_fence &&
+				     (*tls_produced_fence || *tls_consumed_fence);
 	const uint64_t t0 = os_gettime_ns();
 	if (lockless_fenced) {
 		if (texture->device != s->device || texture->type != GS_TEXTURE_2D)
 			return false;
 		source = texture->texture;
-		produced = (GLsync)(*tls_produced_fence);
-		*tls_produced_fence = NULL;
+		produced = (GLsync)*tls_produced_fence;
 	} else {
 		/* Legacy fallback path: publish producer commands while holding the
 		 * graphics lock, then release it before the potentially blocking codec swap. */
@@ -876,17 +879,23 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 		gs_leave_context();
 	}
 	const uint64_t t1 = os_gettime_ns();
-	if (!produced)
+	if (!lockless_fenced && !produced)
 		return false;
 	if (!eglMakeCurrent(s->display, s->surface, s->surface, s->context)) {
-		gs_enter_context(s->graphics);
-		glDeleteSync(produced);
-		gs_leave_context();
+		if (!lockless_fenced) {
+			gs_enter_context(s->graphics);
+			glDeleteSync(produced);
+			gs_leave_context();
+		}
 		return false;
 	}
 	const uint64_t t2 = os_gettime_ns();
-	glWaitSync(produced, 0, GL_TIMEOUT_IGNORED);
-	glDeleteSync(produced);
+	device_android_fence_wait_and_destroy(s->device, produced);
+	if (lockless_fenced) {
+		*tls_produced_fence = NULL;
+		device_android_fence_wait_and_destroy(s->device, *tls_consumed_fence);
+		*tls_consumed_fence = NULL;
+	}
 	EGLint width = 0, height = 0;
 	bool ok = eglQuerySurface(s->display, s->surface, EGL_WIDTH, &width) &&
 		  eglQuerySurface(s->display, s->surface, EGL_HEIGHT, &height);
@@ -930,10 +939,6 @@ bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *surface
 		ok = s->presentation_time(s->display, s->surface, timestamp_ns) &&
 		     eglSwapBuffers(s->display, s->surface);
 	const uint64_t t4 = os_gettime_ns();
-	if (lockless_fenced && *tls_consumed_fence) {
-		glDeleteSync((GLsync)(*tls_consumed_fence));
-		*tls_consumed_fence = NULL;
-	}
 	/* Never enter OBS with our private context still current. */
 	eglMakeCurrent(s->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	const uint64_t t5 = os_gettime_ns();

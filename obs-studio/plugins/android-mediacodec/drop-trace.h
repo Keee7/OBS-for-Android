@@ -19,6 +19,7 @@ enum mc_drop_reason {
 	MC_DROP_REASON_GATE_PENDING,
 	MC_DROP_REASON_GATE_DEGRADED,
 	MC_DROP_REASON_SUBMIT_BUSY,
+	MC_DROP_REASON_BACKLOGGED_REPEAT,
 };
 
 static inline const char *mc_drop_reason_name(enum mc_drop_reason reason)
@@ -30,6 +31,8 @@ static inline const char *mc_drop_reason_name(enum mc_drop_reason reason)
 		return "gate_degraded";
 	case MC_DROP_REASON_SUBMIT_BUSY:
 		return "submit_busy";
+	case MC_DROP_REASON_BACKLOGGED_REPEAT:
+		return "backlogged_repeat";
 	default:
 		return "none";
 	}

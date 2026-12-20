@@ -189,6 +189,12 @@ struct encoder_texture {
 	uint32_t handle;
 	/** Textures, length determined by format */
 	struct gs_texture *tex[4];
+#ifdef __ANDROID__
+	/** This image was already submitted and newer textures are waiting. */
+	bool android_backlogged_repeat;
+	/** Set by the encoder when a fresh frame was shed under overload/busy. */
+	bool android_dropped_overload;
+#endif
 };
 
 /**

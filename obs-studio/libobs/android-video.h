@@ -171,6 +171,22 @@ static inline bool android_can_borrow_canvas(const struct obs_core_video_mix *mi
 	return idle;
 }
 
+/* Called with mixes_mutex held. Keep the graphics context current from
+ * drawing the main canvas through queuing its RGB consumer. Never extend
+ * the graphics lock across raw delivery, inactive views or other mixes. */
+static inline bool android_can_batch_canvas_output(void)
+{
+	if (obs->video.mixes.num != 2)
+		return false;
+	const struct obs_core_video_mix *canvas = obs->video.mixes.array[0];
+	const struct obs_core_video_mix *consumer = obs->video.mixes.array[1];
+	return canvas && consumer && canvas->view && canvas->view == consumer->view &&
+	       !canvas->encoder_only_mix && !canvas->gpu_was_active && !canvas->raw_was_active &&
+	       consumer->gpu_was_active && !consumer->raw_was_active && android_rgb_mix(consumer) &&
+	       canvas->render_space == consumer->render_space && canvas->ovi.base_width == consumer->ovi.base_width &&
+	       canvas->ovi.base_height == consumer->ovi.base_height;
+}
+
 /* RGBA mixes normally go straight to Surface. Only allocate readback
  * buffers if a raw consumer actually starts, on the graphics thread. */
 static inline bool android_prepare_rgb_readback(struct obs_core_video_mix *mix)

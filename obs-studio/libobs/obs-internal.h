@@ -44,6 +44,7 @@
 
 #ifdef __ANDROID__
 #include "android-display-stats.h"
+#include "android-preview.h"
 #endif
 
 /* Custom helpers for the UUID hash table */
@@ -308,8 +309,10 @@ struct obs_display {
 #ifdef __ANDROID__
 	/* Protected by draw_info_mutex: */
 	bool android_bg_paused;
+	bool android_main_preview;
 	/* Owned exclusively by the graphics render thread: */
 	struct android_display_stats android_stats;
+	struct android_preview_pacing android_pacing;
 #endif
 
 	struct obs_display *next;
@@ -492,6 +495,9 @@ struct obs_core_video {
 	pthread_t video_thread;
 	uint32_t total_frames;
 	uint32_t lagged_frames;
+#ifdef __ANDROID__
+	bool android_surface_active;
+#endif
 	bool thread_initialized;
 
 	gs_texture_t *transparent_texture;

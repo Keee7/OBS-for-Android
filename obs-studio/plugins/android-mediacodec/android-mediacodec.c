@@ -144,6 +144,7 @@ struct encoder {
 	 * submit_budget_us is the per-frame submit time budget, adapted from
 	 * the measured swap cost. */
 	uint64_t dropped_load;
+	uint64_t dropped_repeats;
 	uint64_t submit_budget_us;
 	/* Common-timeline keyframe realignment: after overload shedding drops
 	 * frames, hardware codecs whose I_FRAME_INTERVAL counts submitted frames
@@ -183,6 +184,9 @@ static void progress(struct encoder *e, bool final)
 	const uint64_t swap_max_us = e->swap_max_us;
 	e->swap_us_sum = e->swap_max_us = 0;
 	e->swap_samples = 0;
+	if (final && e->dropped_repeats)
+		mc_log(LOG_INFO, "[android-mediacodec] session=%llu event=backlogged-repeats count=%llu",
+		       (unsigned long long)e->session_id, (unsigned long long)e->dropped_repeats);
 	mc_log(LOG_INFO, final ? PROGRESS_FORMAT("summary") : PROGRESS_FORMAT("progress"),
 	     (unsigned long long)e->session_id, e->format->codec,
 	     e->component ? e->component : "none", (unsigned long long)e->flow.submitted,
@@ -1528,9 +1532,10 @@ static enum submit_result submit_yuv(struct encoder *e, const struct encoder_fra
 		       ? SUBMIT_OK : SUBMIT_FAILED;
 }
 
-static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct encoder_frame *frame, int64_t pts,
+static bool encode_frame(struct encoder *e, struct encoder_texture *input, const struct encoder_frame *frame, int64_t pts,
 			 struct encoder_packet *packet, bool *received)
 {
+	gs_texture_t *texture = input ? input->tex[0] : NULL;
 	*received = false;
 	pthread_mutex_lock(&e->mutex);
 	bool failed = e->failed || e->stopping;
@@ -1562,25 +1567,37 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	 * backlog sat at 0-2 frames for a full minute while eglSwapBuffers was
 	 * already 36-44ms, and then jumped straight to the hard limit. */
 	const uint64_t soft_limit = mc_shed_soft_limit(e->degraded);
-	const bool shed = mc_shed_decide(pending_now, e->degraded, soft_limit);
+	const bool overloaded = mc_shed_decide(pending_now, e->degraded, soft_limit);
+	/* Do not spend another Surface swap on an out-of-date repeat at the
+	 * expense of fresh frames. Keep scheduled sync points, drain packets
+	 * and let libobs advance PTS exactly as for other load drops. */
+	const bool stale_repeat = !overloaded && input && input->android_backlogged_repeat &&
+				  pts > 0 && (e->keyint_pts <= 0 || pts % e->keyint_pts != 0);
+	const bool shed = overloaded || stale_repeat;
 	if (shed) {
 		e->dropped_load++;
+		if (stale_repeat)
+			e->dropped_repeats++;
+		else if (input)
+			input->android_dropped_overload = true;
 		e->keyframe_realign_needed = true;
-		if (e->drop_trace)
-			drop_trace_capture(e, &drop, mc_drop_gate_reason(pending_now, soft_limit), pts, ns,
-					   gate_now);
+		if (e->drop_trace) {
+			const enum mc_drop_reason reason = stale_repeat ? MC_DROP_REASON_BACKLOGGED_REPEAT
+								     : mc_drop_gate_reason(pending_now, soft_limit);
+			drop_trace_capture(e, &drop, reason, pts, ns, gate_now);
+		}
 	}
-	const bool shed_changed = e->shedding != shed;
-	e->shedding = shed;
+	const bool shed_changed = e->shedding != overloaded;
+	e->shedding = overloaded;
 	const uint64_t shed_dropped = e->dropped_load;
 	const int shed_degraded = e->degraded;
 	pthread_mutex_unlock(&e->mutex);
 	/* One line per state edge, so "did we drop quality, and when" is
 	 * answerable from the log without diffing two 5-second progress lines. */
 	if (shed_changed)
-		mc_log(shed ? LOG_WARNING : LOG_INFO,
+		mc_log(overloaded ? LOG_WARNING : LOG_INFO,
 			"[android-mediacodec] session=%llu event=%s codec=%s pending=%llu degraded=%d dropped_load=%llu",
-			(unsigned long long)e->session_id, shed ? "shedding" : "recovered",
+			(unsigned long long)e->session_id, overloaded ? "shedding" : "recovered",
 			e->format->codec, (unsigned long long)pending_now, shed_degraded,
 			(unsigned long long)shed_dropped);
 	if (drop.emit || drop.limit_reached)
@@ -1682,6 +1699,8 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 		}
 		pthread_mutex_lock(&e->mutex);
 		e->dropped_load++;
+		if (input)
+			input->android_dropped_overload = true;
 		if (e->drop_trace) {
 			drop_trace_capture(e, &drop, MC_DROP_REASON_SUBMIT_BUSY, pts, ns, now);
 			drop.submit_us = submit_us;
@@ -1720,7 +1739,7 @@ static bool encode(void *data, struct encoder_texture *t, int64_t pts, uint64_t 
 {
 	UNUSED_PARAMETER(lock_key);
 	UNUSED_PARAMETER(next_key);
-	return encode_frame(data, t ? t->tex[0] : NULL, NULL, pts, packet, received);
+	return encode_frame(data, t, NULL, pts, packet, received);
 }
 
 static bool encode_raw(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received)
