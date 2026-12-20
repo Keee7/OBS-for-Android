@@ -3890,6 +3890,148 @@ void obs_source_output_video2(obs_source_t *source, const struct obs_source_fram
 	obs_source_output_video_internal(source, &new_frame);
 }
 
+struct obs_source_frame *obs_source_acquire_async_frame(obs_source_t *source, enum video_format format,
+							uint32_t width, uint32_t height)
+{
+	if (!obs_source_valid(source, "obs_source_acquire_async_frame") || destroying(source) || !width || !height)
+		return NULL;
+
+	struct obs_source_frame *frame = NULL;
+
+	pthread_mutex_lock(&source->async_mutex);
+	if (source->async_cache_width == width && source->async_cache_height == height &&
+	    source->async_cache_format == format) {
+		for (size_t i = 0; i < source->async_cache.num; i++) {
+			struct async_frame *af = &source->async_cache.array[i];
+			if (!af->used) {
+				frame = af->frame;
+				frame->format = format;
+				af->used = true;
+				af->unused_count = 0;
+				os_atomic_inc_long(&frame->refs);
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&source->async_mutex);
+
+	if (!frame) {
+		frame = obs_source_frame_create(format, width, height);
+		if (frame)
+			frame->refs = 1;
+	}
+	return frame;
+}
+
+void obs_source_discard_async_frame(obs_source_t *source, struct obs_source_frame *frame)
+{
+	if (!frame)
+		return;
+	if (!source || destroying(source)) {
+		if (os_atomic_dec_long(&frame->refs) == 0)
+			obs_source_frame_destroy(frame);
+		return;
+	}
+
+	pthread_mutex_lock(&source->async_mutex);
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+		struct async_frame *af = &source->async_cache.array[i];
+		if (af->frame == frame) {
+			af->used = false;
+			af->unused_count = 0;
+			break;
+		}
+	}
+	if (os_atomic_dec_long(&frame->refs) == 0)
+		obs_source_frame_destroy(frame);
+	pthread_mutex_unlock(&source->async_mutex);
+}
+
+void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame *frame)
+{
+	if (!frame)
+		return;
+	if (!obs_source_valid(source, "obs_source_submit_async_frame") || destroying(source)) {
+		obs_source_discard_async_frame(source, frame);
+		return;
+	}
+
+	frame->full_range = format_is_yuv(frame->format) ? frame->full_range : true;
+	source_profiler_async_frame_received(source);
+
+	pthread_mutex_lock(&source->async_mutex);
+
+	if (source->async_max_latency_ns > 0 && !source->async_unbuffered) {
+		const uint64_t now_ns = os_gettime_ns();
+		if (frame->timestamp > now_ns && frame->timestamp - now_ns > MAX_TS_VAR) {
+			for (size_t i = 0; i < source->async_cache.num; i++) {
+				struct async_frame *af = &source->async_cache.array[i];
+				if (af->frame == frame) {
+					af->used = false;
+					af->unused_count = 0;
+					break;
+				}
+			}
+			if (os_atomic_dec_long(&frame->refs) == 0)
+				obs_source_frame_destroy(frame);
+			pthread_mutex_unlock(&source->async_mutex);
+			return;
+		}
+	}
+
+	if (source->async_frames.num >= MAX_ASYNC_FRAMES) {
+		free_async_cache(source);
+		source->last_frame_ts = 0;
+		if (os_atomic_dec_long(&frame->refs) == 0)
+			obs_source_frame_destroy(frame);
+		pthread_mutex_unlock(&source->async_mutex);
+		return;
+	}
+
+	if (async_texture_changed(source, frame)) {
+		free_async_cache(source);
+		source->async_cache_width = frame->width;
+		source->async_cache_height = frame->height;
+	}
+
+	source->async_cache_format = frame->format;
+	source->async_cache_full_range = frame->full_range;
+	source->async_cache_trc = frame->trc;
+
+	bool in_cache = false;
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+		struct async_frame *af = &source->async_cache.array[i];
+		if (af->frame == frame) {
+			af->used = true;
+			af->unused_count = 0;
+			in_cache = true;
+			break;
+		}
+	}
+
+	clean_cache(source);
+
+	if (in_cache) {
+		if (os_atomic_dec_long(&frame->refs) == 0) {
+			obs_source_frame_destroy(frame);
+			pthread_mutex_unlock(&source->async_mutex);
+			return;
+		}
+	} else {
+		struct async_frame new_af = {
+			.frame = frame,
+			.used = true,
+			.unused_count = 0,
+		};
+		da_push_back(source->async_cache, &new_af);
+	}
+
+	da_push_back(source->async_frames, &frame);
+	source->async_active = true;
+
+	pthread_mutex_unlock(&source->async_mutex);
+}
+
 void obs_source_set_async_rotation(obs_source_t *source, long rotation)
 {
 	if (source)

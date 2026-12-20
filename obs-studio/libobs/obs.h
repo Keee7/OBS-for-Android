@@ -1469,6 +1469,17 @@ EXPORT void obs_source_draw(gs_texture_t *image, int x, int y, uint32_t cx, uint
 EXPORT void obs_source_output_video(obs_source_t *source, const struct obs_source_frame *frame);
 EXPORT void obs_source_output_video2(obs_source_t *source, const struct obs_source_frame2 *frame);
 
+/**
+ * Reference-counted zero-copy async frame handoff.
+ * Callers acquire a frame from the source's internal async cache, assemble
+ * pixel data directly into frame->data[], and transfer ownership back via
+ * obs_source_submit_async_frame() or release it via obs_source_discard_async_frame().
+ */
+EXPORT struct obs_source_frame *obs_source_acquire_async_frame(obs_source_t *source, enum video_format format,
+							       uint32_t width, uint32_t height);
+EXPORT void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame *frame);
+EXPORT void obs_source_discard_async_frame(obs_source_t *source, struct obs_source_frame *frame);
+
 EXPORT void obs_source_set_async_rotation(obs_source_t *source, long rotation);
 
 EXPORT void obs_source_output_cea708(obs_source_t *source, const struct obs_source_cea_708 *captions);
