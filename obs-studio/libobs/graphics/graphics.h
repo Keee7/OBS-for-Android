@@ -377,6 +377,11 @@ EXPORT gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android
  * previous image is released here, one frame after its last use. */
 EXPORT bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer);
 EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *texture);
+/* Bind an AHardwareBuffer directly to a standard GL_TEXTURE_2D via cached EGLImage
+ * (zero-copy upload for CPU-written AHardwareBuffers such as UVC packed 4:2:2). */
+EXPORT bool gs_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *ahardware_buffer);
+/* Create and duplicate an EGL native fence fd for the current GL command stream (-1 if unavailable). */
+EXPORT int gs_android_create_native_fence_fd(void);
 
 /* Result of the most recent gs_present() until the next one. */
 enum gs_android_present_status {

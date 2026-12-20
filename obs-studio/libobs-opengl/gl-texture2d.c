@@ -191,6 +191,10 @@ void gs_texture_destroy(gs_texture_t *tex)
 				tex2d->rb_swap_buf = NULL;
 				tex2d->rb_swap_size = 0;
 			}
+			if (tex2d->ahb_cache) {
+				gl_android_texture_destroy_ahb_cache(tex2d->ahb_cache);
+				tex2d->ahb_cache = NULL;
+			}
 #else
 			if (tex2d->unpack_buffer)
 				gl_delete_buffers(1, &tex2d->unpack_buffer);

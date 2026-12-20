@@ -59,6 +59,8 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	GRAPHICS_IMPORT(device_android_external_texture_render_buffer_fenced);
 	GRAPHICS_IMPORT(device_android_external_texture_set_buffer);
 	GRAPHICS_IMPORT(device_android_external_texture_destroy);
+	GRAPHICS_IMPORT_OPTIONAL(device_android_texture_bind_hardware_buffer);
+	GRAPHICS_IMPORT_OPTIONAL(device_android_create_native_fence_fd);
 	GRAPHICS_IMPORT(device_android_last_present_status);
 	GRAPHICS_IMPORT(device_android_gpu_timer_begin);
 	GRAPHICS_IMPORT(device_android_gpu_timer_end);

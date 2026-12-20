@@ -1892,3 +1892,174 @@ void device_android_external_texture_destroy(gs_android_external_texture_t *text
 	gs_texture_destroy(t->output);
 	bfree(t);
 }
+
+/* ---------------- Zero-copy AHardwareBuffer -> GL_TEXTURE_2D binding ---------------- */
+
+#define AHB_TEX2D_CACHE_CAP 8
+
+struct ahb_tex2d_cache {
+	EGLDisplay display;
+	PFNEGLCREATEIMAGEKHRPROC create_image;
+	PFNEGLDESTROYIMAGEKHRPROC destroy_image;
+	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer;
+	pfn_ahardwarebuffer_get_id_t get_buffer_id;
+	struct {
+		AHardwareBuffer *buffer;
+		uint64_t id;
+		bool has_id;
+		EGLImageKHR image;
+		uint64_t last_use;
+	} entries[AHB_TEX2D_CACHE_CAP];
+	uint64_t tick;
+	bool logged_active;
+};
+
+void gl_android_texture_destroy_ahb_cache(void *ptr)
+{
+	struct ahb_tex2d_cache *c = (struct ahb_tex2d_cache *)ptr;
+	if (!c)
+		return;
+	for (size_t i = 0; i < AHB_TEX2D_CACHE_CAP; i++) {
+		if (c->entries[i].image != EGL_NO_IMAGE_KHR && c->destroy_image && c->display != EGL_NO_DISPLAY)
+			c->destroy_image(c->display, c->entries[i].image);
+		if (c->entries[i].buffer)
+			AHardwareBuffer_release(c->entries[i].buffer);
+	}
+	bfree(c);
+}
+
+bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardware_buffer)
+{
+	if (!tex || tex->type != GS_TEXTURE_2D || !hardware_buffer)
+		return false;
+	struct gs_texture_2d *tex2d = (struct gs_texture_2d *)tex;
+	if (tex2d->ahb_unsupported || !tex2d->base.texture)
+		return false;
+
+	struct ahb_tex2d_cache *c = (struct ahb_tex2d_cache *)tex2d->ahb_cache;
+	if (!c) {
+		EGLDisplay display = eglGetCurrentDisplay();
+		PFNEGLCREATEIMAGEKHRPROC create_image =
+			(PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+		PFNEGLDESTROYIMAGEKHRPROC destroy_image =
+			(PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+		PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_client =
+			(PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+		if (display == EGL_NO_DISPLAY || !create_image || !destroy_image || !get_client ||
+		    !glEGLImageTargetTexture2DOES) {
+			tex2d->ahb_unsupported = true;
+			return false;
+		}
+		c = bzalloc(sizeof(*c));
+		if (!c)
+			return false;
+		c->display = display;
+		c->create_image = create_image;
+		c->destroy_image = destroy_image;
+		c->get_native_client_buffer = get_client;
+		c->get_buffer_id = (pfn_ahardwarebuffer_get_id_t)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId");
+		for (size_t i = 0; i < AHB_TEX2D_CACHE_CAP; i++)
+			c->entries[i].image = EGL_NO_IMAGE_KHR;
+		tex2d->ahb_cache = c;
+	}
+
+	AHardwareBuffer *hb = (AHardwareBuffer *)hardware_buffer;
+	uint64_t hb_id = 0;
+	const bool has_id = (c->get_buffer_id && c->get_buffer_id(hb, &hb_id) == 0);
+	EGLImageKHR image = EGL_NO_IMAGE_KHR;
+	for (size_t i = 0; i < AHB_TEX2D_CACHE_CAP; i++) {
+		if (c->entries[i].image == EGL_NO_IMAGE_KHR || !c->entries[i].buffer)
+			continue;
+		const bool match = has_id ? (c->entries[i].has_id && c->entries[i].id == hb_id)
+					  : (c->entries[i].buffer == hb);
+		if (match) {
+			image = c->entries[i].image;
+			c->entries[i].last_use = ++c->tick;
+			break;
+		}
+	}
+
+	if (image == EGL_NO_IMAGE_KHR) {
+		EGLClientBuffer client = c->get_native_client_buffer(hb);
+		if (!client)
+			return false;
+		image = c->create_image(c->display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, NULL);
+		if (image == EGL_NO_IMAGE_KHR) {
+			blog(LOG_WARNING, "Android interop: AHB->GL_TEXTURE_2D eglCreateImageKHR failed (0x%x)",
+			     eglGetError());
+			tex2d->ahb_unsupported = true;
+			return false;
+		}
+		size_t slot = 0;
+		for (size_t i = 0; i < AHB_TEX2D_CACHE_CAP; i++) {
+			if (!c->entries[i].buffer) {
+				slot = i;
+				break;
+			}
+			if (c->entries[i].last_use < c->entries[slot].last_use)
+				slot = i;
+		}
+		if (c->entries[slot].image != EGL_NO_IMAGE_KHR)
+			c->destroy_image(c->display, c->entries[slot].image);
+		if (c->entries[slot].buffer)
+			AHardwareBuffer_release(c->entries[slot].buffer);
+		AHardwareBuffer_acquire(hb);
+		c->entries[slot].buffer = hb;
+		c->entries[slot].id = hb_id;
+		c->entries[slot].has_id = has_id;
+		c->entries[slot].image = image;
+		c->entries[slot].last_use = ++c->tick;
+	}
+
+	while (glGetError() != GL_NO_ERROR)
+		;
+	GLint prev_tex = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	glBindTexture(GL_TEXTURE_2D, tex2d->base.texture);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)image);
+	const GLenum err = glGetError();
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+	if (err != GL_NO_ERROR) {
+		blog(LOG_WARNING,
+		     "Android interop: glEGLImageTargetTexture2DOES(GL_TEXTURE_2D) failed (0x%x); falling back to PBO",
+		     err);
+		tex2d->ahb_unsupported = true;
+		return false;
+	}
+	if (!c->logged_active) {
+		c->logged_active = true;
+		blog(LOG_INFO, "Android interop: AHardwareBuffer->GL_TEXTURE_2D zero-copy active (%ux%u)",
+		     tex2d->width, tex2d->height);
+	}
+	return true;
+}
+
+int device_android_create_native_fence_fd(void)
+{
+	EGLDisplay display = eglGetCurrentDisplay();
+	if (display == EGL_NO_DISPLAY)
+		return -1;
+	static PFNEGLCREATESYNCKHRPROC s_create_sync = NULL;
+	static PFNEGLDESTROYSYNCKHRPROC s_destroy_sync = NULL;
+	static PFNEGLDUPNATIVEFENCEFDANDROIDPROC s_dup_fence_fd = NULL;
+	static bool s_resolved = false;
+	if (!s_resolved) {
+		s_resolved = true;
+		const char *exts = eglQueryString(display, EGL_EXTENSIONS);
+		if (exts && strstr(exts, "EGL_ANDROID_native_fence_sync")) {
+			s_create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+			s_destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+			s_dup_fence_fd =
+				(PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+		}
+	}
+	if (!s_create_sync || !s_destroy_sync || !s_dup_fence_fd)
+		return -1;
+	EGLSyncKHR sync = s_create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+	if (sync == EGL_NO_SYNC_KHR)
+		return -1;
+	glFlush();
+	int fd = s_dup_fence_fd(display, sync);
+	s_destroy_sync(display, sync);
+	return fd == EGL_NO_NATIVE_FENCE_FD_ANDROID ? -1 : fd;
+}

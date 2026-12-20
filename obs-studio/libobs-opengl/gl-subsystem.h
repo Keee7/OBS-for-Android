@@ -681,6 +681,7 @@ struct gs_texture {
 
 #if defined(__ANDROID__)
 #define GS_ANDROID_PBO_RING_SIZE 3
+extern void gl_android_texture_destroy_ahb_cache(void *ahb_cache);
 #endif
 
 struct gs_texture_2d {
@@ -694,6 +695,8 @@ struct gs_texture_2d {
 	uint32_t unpack_index;
 	uint8_t *rb_swap_buf;
 	size_t rb_swap_size;
+	void *ahb_cache;
+	bool ahb_unsupported;
 #else
 	GLuint unpack_buffer;
 #endif

@@ -1599,6 +1599,24 @@ void gs_android_external_texture_destroy(gs_android_external_texture_t *texture)
 	if (texture && gs_valid("gs_android_external_texture_destroy"))
 		thread_graphics->exports.device_android_external_texture_destroy(texture);
 }
+
+bool gs_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *ahardware_buffer)
+{
+	if (!tex || !ahardware_buffer || !gs_valid("gs_android_texture_bind_hardware_buffer"))
+		return false;
+	if (!thread_graphics->exports.device_android_texture_bind_hardware_buffer)
+		return false;
+	return thread_graphics->exports.device_android_texture_bind_hardware_buffer(tex, ahardware_buffer);
+}
+
+int gs_android_create_native_fence_fd(void)
+{
+	if (!gs_valid("gs_android_create_native_fence_fd"))
+		return -1;
+	if (!thread_graphics->exports.device_android_create_native_fence_fd)
+		return -1;
+	return thread_graphics->exports.device_android_create_native_fence_fd();
+}
 #endif
 
 #ifdef __ANDROID__
