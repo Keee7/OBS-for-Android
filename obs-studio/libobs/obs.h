@@ -324,6 +324,10 @@ struct obs_source_frame {
 	/* used internally by libobs */
 	volatile long refs;
 	bool prev_frame;
+#ifdef __ANDROID__
+	void *android_ahb;        /* Optional AHardwareBuffer* backing data[0] */
+	int android_ahb_fence_fd; /* Optional GPU release fence fd (>= 0) */
+#endif
 };
 
 struct obs_source_frame2 {
@@ -2639,11 +2643,25 @@ EXPORT bool obs_service_can_try_to_connect(const obs_service_t *service);
 EXPORT void obs_source_frame_init(struct obs_source_frame *frame, enum video_format format, uint32_t width,
 				  uint32_t height);
 
+#ifdef __ANDROID__
+EXPORT void obs_source_frame_free_android_ahb(struct obs_source_frame *frame);
+#endif
+
 static inline void obs_source_frame_free(struct obs_source_frame *frame)
 {
 	if (frame) {
+#ifdef __ANDROID__
+		if (frame->android_ahb)
+			obs_source_frame_free_android_ahb(frame);
+		else
+			bfree(frame->data[0]);
+#else
 		bfree(frame->data[0]);
+#endif
 		memset(frame, 0, sizeof(*frame));
+#ifdef __ANDROID__
+		frame->android_ahb_fence_fd = -1;
+#endif
 	}
 }
 
@@ -2654,13 +2672,24 @@ static inline struct obs_source_frame *obs_source_frame_create(enum video_format
 
 	frame = (struct obs_source_frame *)bzalloc(sizeof(*frame));
 	obs_source_frame_init(frame, format, width, height);
+#ifdef __ANDROID__
+	if (frame)
+		frame->android_ahb_fence_fd = -1;
+#endif
 	return frame;
 }
 
 static inline void obs_source_frame_destroy(struct obs_source_frame *frame)
 {
 	if (frame) {
+#ifdef __ANDROID__
+		if (frame->android_ahb)
+			obs_source_frame_free_android_ahb(frame);
+		else
+			bfree(frame->data[0]);
+#else
 		bfree(frame->data[0]);
+#endif
 		bfree(frame);
 	}
 }
