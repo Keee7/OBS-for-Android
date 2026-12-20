@@ -58,7 +58,10 @@ void free_os_font_list(void)
 
 bool load_cached_os_font_list(void)
 {
-	return false;
+	/* Defer full /system/fonts scan until a non-builtin font family is actually
+	 * requested; otherwise the first OBSBasicPreview::DrawSpacingHelpers() call
+	 * runs init_plugin() on the graphics thread and stalls rendering for ~176 ms. */
+	return true;
 }
 
 static inline bool ends_with_ci(const char *str, const char *suffix)
@@ -86,9 +89,12 @@ static void add_font_file(const char *path, uint32_t *num_faces_added, uint32_t 
 	}
 
 	const FT_Long num_faces = face->num_faces > 0 ? face->num_faces : 1;
+	const uint32_t before0 = (uint32_t)font_list.num;
+	build_font_path_info(face, 0, path);
+	*num_faces_added += (uint32_t)font_list.num - before0;
 	FT_Done_Face(face);
 
-	for (FT_Long i = 0; i < num_faces; i++) {
+	for (FT_Long i = 1; i < num_faces; i++) {
 		if (FT_New_Face(ft2_lib, path, i, &face) != 0) {
 			(*num_failed)++;
 			continue;
@@ -330,6 +336,38 @@ static const char *match_font_path(const char *family, uint16_t size, const char
 	return best_path;
 }
 
+static const char *fast_builtin_font_path(const char *family, uint32_t flags, FT_Long *idx)
+{
+	if (!family)
+		return NULL;
+	const bool bold = (flags & OBS_FONT_BOLD) != 0;
+	if (astrcmpi(family, "Monospace") == 0) {
+		static const char *const mono_paths[] = {
+			"/system/fonts/DroidSansMono.ttf",
+			"/system/fonts/CutiveMono.ttf",
+			"/system/fonts/Roboto-Bold.ttf",
+			"/system/fonts/Roboto-Regular.ttf",
+		};
+		for (size_t i = 0; i < sizeof(mono_paths) / sizeof(*mono_paths); i++) {
+			if (os_file_exists(mono_paths[i])) {
+				*idx = 0;
+				return mono_paths[i];
+			}
+		}
+	} else if (astrcmpi(family, "Roboto") == 0 || astrcmpi(family, "Sans Serif") == 0) {
+		const char *primary = bold ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf";
+		if (os_file_exists(primary)) {
+			*idx = 0;
+			return primary;
+		}
+		if (os_file_exists("/system/fonts/Roboto-Regular.ttf")) {
+			*idx = 0;
+			return "/system/fonts/Roboto-Regular.ttf";
+		}
+	}
+	return NULL;
+}
+
 const char *get_font_path(const char *family, uint16_t size, const char *style, uint32_t flags, FT_Long *idx)
 {
 	const char *path;
@@ -337,8 +375,12 @@ const char *get_font_path(const char *family, uint16_t size, const char *style, 
 	if (!family || !*family)
 		return NULL;
 
-	if (!font_list_scanned)
+	if (!font_list_scanned) {
+		path = fast_builtin_font_path(family, flags, idx);
+		if (path)
+			return path;
 		load_os_font_list();
+	}
 
 	path = match_font_path(family, size, style, flags, idx);
 	if (path)
