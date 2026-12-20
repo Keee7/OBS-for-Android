@@ -17,6 +17,9 @@
 #define UVC_BULK_CHUNK_SIZE (64U * 1024U)
 #define UVC_BULK_BATCH_TARGET (128U * 1024U)
 #define UVC_BULK_IN_FLIGHT 32
+#define UVC_BULK_READY_BUDGET_MIN (2U * 1024U * 1024U)
+#define UVC_BULK_READY_BUDGET_DEFAULT (4U * 1024U * 1024U)
+#define UVC_BULK_READY_BUDGET_MAX (16U * 1024U * 1024U)
 
 /* Bulk is a byte stream: fixed-size UVC payloads remain recoverable after
  * several payloads are received by one host transfer. */
@@ -56,6 +59,10 @@ struct uvc_bulk_pump *uvc_bulk_pump_start_sized(libusb_context *ctx, libusb_devi
 struct uvc_bulk_pump *uvc_bulk_pump_start_sized_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
 						   unsigned transfer_size, int *error_out,
 						   struct uvc_bulk_pump **retained_out);
+struct uvc_bulk_pump *uvc_bulk_pump_start_sized_budget_ex(libusb_context *ctx, libusb_device_handle *handle,
+							  uint8_t endpoint, unsigned transfer_size,
+							  unsigned ready_budget_bytes, int *error_out,
+							  struct uvc_bulk_pump **retained_out);
 /* Fixed-size raw payloads use up to 128 KiB per URB. The returned block still
  * contains complete payloads whenever actual_length is payload-aligned; the
  * consumer splits them without copying. A shorter final payload is legal UVC
@@ -65,6 +72,10 @@ struct uvc_bulk_pump *uvc_bulk_pump_start_payload(libusb_context *ctx, libusb_de
 struct uvc_bulk_pump *uvc_bulk_pump_start_payload_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
 						     unsigned payload_size, int *error_out,
 						     struct uvc_bulk_pump **retained_out);
+struct uvc_bulk_pump *uvc_bulk_pump_start_payload_budget_ex(libusb_context *ctx, libusb_device_handle *handle,
+							    uint8_t endpoint, unsigned payload_size,
+							    unsigned ready_budget_bytes, int *error_out,
+							    struct uvc_bulk_pump **retained_out);
 /* Single consumer; acquire at most one block at a time. 1 = block, 0 = timeout, -1 = stopped/fatal.
  * On a sequence gap discard the partial parser frame before appending the returned block.
  * Waits use a monotonic clock when pthread condition attributes support it;

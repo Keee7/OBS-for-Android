@@ -10,7 +10,7 @@
 #include <sys/time.h>
 
 #define XFER_COUNT UVC_BULK_IN_FLIGHT
-#define READY_BUDGET (4U * 1024U * 1024U)
+#define READY_MIN 8U
 #define READY_MAX 256U
 #define BUFFER_MAX (XFER_COUNT + READY_MAX)
 #define ERROR_LIMIT 20U
@@ -359,7 +359,7 @@ static int finish_pump_teardown(struct uvc_bulk_pump *p, struct uvc_bulk_pump **
 }
 
 static struct uvc_bulk_pump *pump_start_sized_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
-						 unsigned transfer_size, int *error_out,
+						 unsigned transfer_size, unsigned ready_budget_bytes, int *error_out,
 						 struct uvc_bulk_pump **retained_out)
 {
 	if (retained_out)
@@ -394,18 +394,29 @@ static struct uvc_bulk_pump *pump_start_sized_ex(libusb_context *ctx, libusb_dev
 	p->endpoint = endpoint;
 	p->transfer_size = transfer_size;
 	p->borrowed = -1;
-	p->ready_capacity = READY_BUDGET / transfer_size;
+	unsigned budget = ready_budget_bytes ? ready_budget_bytes : UVC_BULK_READY_BUDGET_DEFAULT;
+	if (budget < UVC_BULK_READY_BUDGET_MIN)
+		budget = UVC_BULK_READY_BUDGET_MIN;
+	if (budget > UVC_BULK_READY_BUDGET_MAX)
+		budget = UVC_BULK_READY_BUDGET_MAX;
+	p->ready_capacity = budget / transfer_size;
 	if (p->ready_capacity > READY_MAX)
 		p->ready_capacity = READY_MAX;
-	if (p->ready_capacity < XFER_COUNT)
-		p->ready_capacity = XFER_COUNT;
+	if (p->ready_capacity < READY_MIN)
+		p->ready_capacity = READY_MIN;
 	p->buffer_count = XFER_COUNT + p->ready_capacity;
-	p->stats.ready_capacity = p->ready_capacity;
+	unsigned allocated = 0;
 	for (unsigned i = 0; i < p->buffer_count; i++) {
 		p->buffers[i] = malloc(transfer_size);
 		if (!p->buffers[i])
-			goto fail;
+			break;
+		allocated++;
 	}
+	if (allocated < XFER_COUNT + READY_MIN)
+		goto fail;
+	p->buffer_count = allocated;
+	p->ready_capacity = allocated - XFER_COUNT;
+	p->stats.ready_capacity = p->ready_capacity;
 	for (unsigned i = XFER_COUNT; i < p->buffer_count; i++)
 		p->free_ids[p->free_count++] = i;
 	for (unsigned i = 0; i < XFER_COUNT; i++) {
@@ -446,9 +457,10 @@ fail_null:
 		*error_out = err;
 	return NULL;
 }
-struct uvc_bulk_pump *uvc_bulk_pump_start_sized_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
-						   unsigned transfer_size, int *error_out,
-						   struct uvc_bulk_pump **retained_out)
+struct uvc_bulk_pump *uvc_bulk_pump_start_sized_budget_ex(libusb_context *ctx, libusb_device_handle *handle,
+							  uint8_t endpoint, unsigned transfer_size,
+							  unsigned ready_budget_bytes, int *error_out,
+							  struct uvc_bulk_pump **retained_out)
 {
 	if (retained_out)
 		*retained_out = NULL;
@@ -457,16 +469,23 @@ struct uvc_bulk_pump *uvc_bulk_pump_start_sized_ex(libusb_context *ctx, libusb_d
 			*error_out = LIBUSB_ERROR_INVALID_PARAM;
 		return NULL;
 	}
-	return pump_start_sized_ex(ctx, handle, endpoint, transfer_size, error_out, retained_out);
+	return pump_start_sized_ex(ctx, handle, endpoint, transfer_size, ready_budget_bytes, error_out, retained_out);
+}
+struct uvc_bulk_pump *uvc_bulk_pump_start_sized_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
+						   unsigned transfer_size, int *error_out,
+						   struct uvc_bulk_pump **retained_out)
+{
+	return uvc_bulk_pump_start_sized_budget_ex(ctx, handle, endpoint, transfer_size, 0, error_out, retained_out);
 }
 struct uvc_bulk_pump *uvc_bulk_pump_start_sized(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
 						unsigned transfer_size, int *error_out)
 {
 	return uvc_bulk_pump_start_sized_ex(ctx, handle, endpoint, transfer_size, error_out, NULL);
 }
-struct uvc_bulk_pump *uvc_bulk_pump_start_payload_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
-						     unsigned payload_size, int *error_out,
-						     struct uvc_bulk_pump **retained_out)
+struct uvc_bulk_pump *uvc_bulk_pump_start_payload_budget_ex(libusb_context *ctx, libusb_device_handle *handle,
+							    uint8_t endpoint, unsigned payload_size,
+							    unsigned ready_budget_bytes, int *error_out,
+							    struct uvc_bulk_pump **retained_out)
 {
 	if (retained_out)
 		*retained_out = NULL;
@@ -476,7 +495,13 @@ struct uvc_bulk_pump *uvc_bulk_pump_start_payload_ex(libusb_context *ctx, libusb
 			*error_out = LIBUSB_ERROR_INVALID_PARAM;
 		return NULL;
 	}
-	return pump_start_sized_ex(ctx, handle, endpoint, transfer_size, error_out, retained_out);
+	return pump_start_sized_ex(ctx, handle, endpoint, transfer_size, ready_budget_bytes, error_out, retained_out);
+}
+struct uvc_bulk_pump *uvc_bulk_pump_start_payload_ex(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
+						     unsigned payload_size, int *error_out,
+						     struct uvc_bulk_pump **retained_out)
+{
+	return uvc_bulk_pump_start_payload_budget_ex(ctx, handle, endpoint, payload_size, 0, error_out, retained_out);
 }
 struct uvc_bulk_pump *uvc_bulk_pump_start_payload(libusb_context *ctx, libusb_device_handle *handle, uint8_t endpoint,
 						  unsigned payload_size, int *error_out)

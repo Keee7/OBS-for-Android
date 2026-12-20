@@ -3103,15 +3103,47 @@ static void active_pump_snapshot(const struct uvc_active_pump *pump, struct uvc_
 	}
 }
 
+static unsigned calc_bulk_ready_budget(const struct uvc_dev *d)
+{
+	if (!d || d->chosen < 0 || d->chosen >= d->n_modes)
+		return UVC_BULK_READY_BUDGET_DEFAULT;
+	const struct uvc_mode *m = &d->modes[d->chosen];
+	uint64_t frame_bytes = 0;
+	if (m->kind == MODE_MJPEG || m->kind == MODE_H264 || m->kind == MODE_HEVC) {
+		/* Compressed streams are much smaller than raw YUV; cap estimate conservatively. */
+		frame_bytes = (uint64_t)m->w * (uint64_t)m->h / 2ULL;
+		if (m->max_frame_size > 0 && m->max_frame_size < frame_bytes)
+			frame_bytes = m->max_frame_size;
+	} else if (m->bpp > 0) {
+		frame_bytes = ((uint64_t)m->w * (uint64_t)m->h * (uint64_t)m->bpp) / 8ULL;
+	} else if (m->max_frame_size > 0) {
+		frame_bytes = m->max_frame_size;
+	}
+	const uint64_t interval_100ns = d->frame_interval ? d->frame_interval : m->def_interval;
+	if (!frame_bytes || !interval_100ns)
+		return UVC_BULK_READY_BUDGET_DEFAULT;
+	/* Target ~50 ms of burst headroom at the negotiated stream throughput,
+	 * clamped to [UVC_BULK_READY_BUDGET_MIN, UVC_BULK_READY_BUDGET_MAX]. */
+	const uint64_t bytes_per_sec = (frame_bytes * 10000000ULL) / interval_100ns;
+	const uint64_t target = (bytes_per_sec * 50ULL) / 1000ULL;
+	if (target < UVC_BULK_READY_BUDGET_MIN)
+		return UVC_BULK_READY_BUDGET_MIN;
+	if (target > UVC_BULK_READY_BUDGET_MAX)
+		return UVC_BULK_READY_BUDGET_MAX;
+	return (unsigned)target;
+}
+
 static struct uvc_bulk_pump *start_input_pump(struct uvc_dev *d, struct uvc_source *s, struct uvc_active_pump *pump,
 					      int *error)
 {
+	const unsigned ready_budget = calc_bulk_ready_budget(d);
 	/* A bulk URB may cover several fixed-size payloads. The consumer reframes
 	 * by dwMaxPayloadTransferSize; no short packet or firmware change is needed. */
 	if (use_raw_packets(d, s))
-		return uvc_bulk_pump_start_payload_ex(d->ctx, d->h, d->ep_in, d->payload_size, error,
-						     &pump->retained_bulk);
-	return uvc_bulk_pump_start_sized_ex(d->ctx, d->h, d->ep_in, UVC_BULK_CHUNK_SIZE, error, &pump->retained_bulk);
+		return uvc_bulk_pump_start_payload_budget_ex(d->ctx, d->h, d->ep_in, d->payload_size, ready_budget,
+							     error, &pump->retained_bulk);
+	return uvc_bulk_pump_start_sized_budget_ex(d->ctx, d->h, d->ep_in, UVC_BULK_CHUNK_SIZE, ready_budget, error,
+						   &pump->retained_bulk);
 }
 
 static int stop_active_pump(struct uvc_active_pump *pump)
