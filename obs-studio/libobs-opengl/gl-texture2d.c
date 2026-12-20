@@ -48,12 +48,6 @@ static bool create_pixel_unpack_buffer(struct gs_texture_2d *tex)
 	GLsizeiptr size;
 	bool success = true;
 
-	if (!gl_gen_buffers(1, &tex->unpack_buffer))
-		return false;
-
-	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex->unpack_buffer))
-		return false;
-
 	size = tex->width * gs_get_format_bpp(tex->base.format);
 	if (!gs_is_compressed_format(tex->base.format)) {
 		size /= 8;
@@ -64,9 +58,33 @@ static bool create_pixel_unpack_buffer(struct gs_texture_2d *tex)
 		size /= 8;
 	}
 
+#if defined(__ANDROID__)
+	if (!gl_gen_buffers(GS_ANDROID_PBO_RING_SIZE, tex->unpack_buffers))
+		return false;
+
+	for (uint32_t i = 0; i < GS_ANDROID_PBO_RING_SIZE; i++) {
+		if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex->unpack_buffers[i])) {
+			success = false;
+			break;
+		}
+		glBufferData(GL_PIXEL_UNPACK_BUFFER, size, 0, GL_STREAM_DRAW);
+		if (!gl_success("glBufferData")) {
+			success = false;
+			break;
+		}
+	}
+	tex->unpack_index = 0;
+#else
+	if (!gl_gen_buffers(1, &tex->unpack_buffer))
+		return false;
+
+	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex->unpack_buffer))
+		return false;
+
 	glBufferData(GL_PIXEL_UNPACK_BUFFER, size, 0, GL_DYNAMIC_DRAW);
 	if (!gl_success("glBufferData"))
 		success = false;
+#endif
 
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0))
 		success = false;
@@ -161,14 +179,21 @@ void gs_texture_destroy(gs_texture_t *tex)
 	if (!tex->is_dummy && tex->is_dynamic) {
 		if (tex->type == GS_TEXTURE_2D) {
 			struct gs_texture_2d *tex2d = (struct gs_texture_2d *)tex;
-			if (tex2d->unpack_buffer)
-				gl_delete_buffers(1, &tex2d->unpack_buffer);
 #if defined(__ANDROID__)
+			for (uint32_t i = 0; i < GS_ANDROID_PBO_RING_SIZE; i++) {
+				if (tex2d->unpack_buffers[i]) {
+					gl_delete_buffers(1, &tex2d->unpack_buffers[i]);
+					tex2d->unpack_buffers[i] = 0;
+				}
+			}
 			if (tex2d->rb_swap_buf) {
 				bfree(tex2d->rb_swap_buf);
 				tex2d->rb_swap_buf = NULL;
 				tex2d->rb_swap_size = 0;
 			}
+#else
+			if (tex2d->unpack_buffer)
+				gl_delete_buffers(1, &tex2d->unpack_buffer);
 #endif
 		} else if (tex->type == GS_TEXTURE_3D) {
 			struct gs_texture_3d *tex3d = (struct gs_texture_3d *)tex;
@@ -225,6 +250,8 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 	*linesize = (*linesize + 3) & 0xFFFFFFFC;
 
 #if defined(__ANDROID__)
+	tex2d->unpack_index = (tex2d->unpack_index + 1) % GS_ANDROID_PBO_RING_SIZE;
+
 	/* BGRA 纹理在 Android GLES 上需要 R/B 换序后再传给 GL_RGBA。
 	 * 避免把 GPU PBO 以 GL_READ_WRITE 映射回 CPU（读取非缓存 GPU 内存极慢，
 	 * 1080p YUYV 每帧 4.15MB 会吃掉 ~6ms）：map 阶段先返回可缓存的 CPU 暂存区，
@@ -241,10 +268,13 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 		*ptr = tex2d->rb_swap_buf;
 		return true;
 	}
-#endif
 
+	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffers[tex2d->unpack_index]))
+		goto fail;
+#else
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto fail;
+#endif
 
 	*ptr = gl_map_buffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
 	if (!gl_success("glMapBuffer"))
@@ -264,8 +294,13 @@ void gs_texture_unmap(gs_texture_t *tex)
 	if (!is_texture_2d(tex, "gs_texture_unmap"))
 		goto failed;
 
+#if defined(__ANDROID__)
+	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffers[tex2d->unpack_index]))
+		goto failed;
+#else
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto failed;
+#endif
 
 #if defined(__ANDROID__)
 	if (gs_format_needs_rb_swap(tex->format) && tex2d->rb_swap_buf && tex2d->rb_swap_size > 0) {

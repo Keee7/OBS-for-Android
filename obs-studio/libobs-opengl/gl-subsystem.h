@@ -679,16 +679,23 @@ struct gs_texture {
 	struct fbo_info *fbo;
 };
 
+#if defined(__ANDROID__)
+#define GS_ANDROID_PBO_RING_SIZE 3
+#endif
+
 struct gs_texture_2d {
 	struct gs_texture base;
 
 	uint32_t width;
 	uint32_t height;
 	bool gen_mipmaps;
-	GLuint unpack_buffer;
 #if defined(__ANDROID__)
+	GLuint unpack_buffers[GS_ANDROID_PBO_RING_SIZE];
+	uint32_t unpack_index;
 	uint8_t *rb_swap_buf;
 	size_t rb_swap_size;
+#else
+	GLuint unpack_buffer;
 #endif
 };
 
