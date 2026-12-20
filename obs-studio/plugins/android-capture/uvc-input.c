@@ -359,7 +359,9 @@ struct uvc_stream {
 	bool diag_dumped;       /* 本轮已打过一次诊断 dump，之后不再打 */
 	uint64_t frames_done;   /* 重组完成的帧数（含坏帧），打点限频用 */
 
-	uint8_t *frame_buf; /* 当前帧的纯载荷重组（只含数据、绝不含 payload 头） */
+	uint8_t *frame_buf; /* 当前帧的纯载荷重组（只含数据、绝不含 payload 头；可指向 pooled_frame 或 fallback_frame_buf） */
+	uint8_t *fallback_frame_buf;          /* 兜底堆缓冲（非直传格式/跨距不对齐时使用） */
+	struct obs_source_frame *pooled_frame; /* 从 libobs async_cache 借出的共享引用计数帧 */
 	uint8_t *rgba_buf; /* Used for RGB-ordered pixels only. */
 	size_t frame_cap;
 	size_t frame_len;
@@ -2412,9 +2414,108 @@ static void expand_rgb24(const uint8_t *src, uint8_t *dst, uint32_t width, uint3
 	}
 }
 
-static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st, uint32_t len,
-			   uint64_t received_ns, uint32_t clock_freq, bool same_batch_hint)
+static bool uvc_mode_pooled_video_format(const struct uvc_mode *m, enum video_format *fmt_out, uint32_t *stride_out,
+					 bool *two_plane_out)
 {
+	if (!m || !m->w || !m->h)
+		return false;
+	*two_plane_out = false;
+	switch (m->kind) {
+	case MODE_YUYV:
+		*fmt_out = VIDEO_FORMAT_YUY2;
+		*stride_out = (uint32_t)m->w * 2U;
+		return true;
+	case MODE_UYVY:
+	case MODE_HDYC:
+		*fmt_out = VIDEO_FORMAT_UYVY;
+		*stride_out = (uint32_t)m->w * 2U;
+		return true;
+	case MODE_YVYU:
+		*fmt_out = VIDEO_FORMAT_YVYU;
+		*stride_out = (uint32_t)m->w * 2U;
+		return true;
+	case MODE_NV12:
+		*fmt_out = VIDEO_FORMAT_NV12;
+		*stride_out = (uint32_t)m->w;
+		*two_plane_out = true;
+		return true;
+	case MODE_P010:
+		*fmt_out = VIDEO_FORMAT_P010;
+		*stride_out = (uint32_t)m->w * 2U;
+		*two_plane_out = true;
+		return true;
+	case MODE_Y800:
+		*fmt_out = VIDEO_FORMAT_Y800;
+		*stride_out = (uint32_t)m->w;
+		return true;
+	case MODE_BGR24:
+		*fmt_out = VIDEO_FORMAT_BGR3;
+		*stride_out = rgb24_stride(m);
+		return true;
+	case MODE_BGRX:
+		*fmt_out = VIDEO_FORMAT_BGRX;
+		*stride_out = (uint32_t)m->w * 4U;
+		return true;
+	case MODE_BGRA:
+		*fmt_out = VIDEO_FORMAT_BGRA;
+		*stride_out = (uint32_t)m->w * 4U;
+		return true;
+	case MODE_RGBA:
+		*fmt_out = VIDEO_FORMAT_RGBA;
+		*stride_out = (uint32_t)m->w * 4U;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st)
+{
+	if (!s || !s->source || !m || !st)
+		return false;
+	if (st->pooled_frame)
+		return true;
+	enum video_format fmt = VIDEO_FORMAT_NONE;
+	uint32_t stride = 0;
+	bool two_plane = false;
+	if (!uvc_mode_pooled_video_format(m, &fmt, &stride, &two_plane)) {
+		st->frame_buf = st->fallback_frame_buf;
+		return false;
+	}
+	struct obs_source_frame *f = obs_source_acquire_async_frame(s->source, fmt, m->w, m->h);
+	if (!f || !f->data[0] || f->linesize[0] != stride) {
+		if (f)
+			obs_source_discard_async_frame(s->source, f);
+		st->frame_buf = st->fallback_frame_buf;
+		return false;
+	}
+	if (two_plane &&
+	    (!f->data[1] || f->linesize[1] != stride || f->data[1] != f->data[0] + (size_t)stride * (size_t)m->h)) {
+		obs_source_discard_async_frame(s->source, f);
+		st->frame_buf = st->fallback_frame_buf;
+		return false;
+	}
+	st->pooled_frame = f;
+	st->frame_buf = f->data[0];
+	return true;
+}
+
+static void uvc_release_pooled_frame(struct uvc_source *s, struct uvc_stream *st)
+{
+	if (!st)
+		return;
+	if (st->pooled_frame) {
+		obs_source_discard_async_frame(s ? s->source : NULL, st->pooled_frame);
+		st->pooled_frame = NULL;
+	}
+	st->frame_buf = st->fallback_frame_buf;
+}
+
+static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st, uint32_t len,
+			   uint64_t received_ns, uint32_t clock_freq, bool same_batch_hint, bool *submitted_pooled)
+{
+	if (submitted_pooled)
+		*submitted_pooled = false;
 	if (len < raw_frame_bytes(m)) {
 		s->frames_dropped++;
 		return false;
@@ -2525,6 +2626,24 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 	out->timestamp = ts;
 	atomic_store_explicit(&s->cur_w, (uint32_t)m->w, memory_order_relaxed);
 	atomic_store_explicit(&s->cur_h, (uint32_t)m->h, memory_order_relaxed);
+	if (st->pooled_frame && st->pooled_frame->data[0] == st->frame_buf && st->pooled_frame->format == format &&
+	    st->pooled_frame->width == m->w && st->pooled_frame->height == m->h) {
+		struct obs_source_frame *f = st->pooled_frame;
+		st->pooled_frame = NULL;
+		f->timestamp = ts;
+		f->full_range = (range == VIDEO_RANGE_FULL);
+		f->max_luminance = 0;
+		f->flip = false;
+		f->flags = 0;
+		f->trc = out->trc;
+		memcpy(f->color_matrix, out->color_matrix, sizeof(f->color_matrix));
+		memcpy(f->color_range_min, out->color_range_min, sizeof(f->color_range_min));
+		memcpy(f->color_range_max, out->color_range_max, sizeof(f->color_range_max));
+		obs_source_submit_async_frame(s->source, f);
+		if (submitted_pooled)
+			*submitted_pooled = true;
+		return true;
+	}
 	/* The legacy output API forces full range on RGB frames. */
 	obs_source_output_video2(s->source, out);
 	return true;
@@ -3582,6 +3701,11 @@ struct uvc_frame_delivery_ctx {
 	bool yuyv_fallback_done;
 	int yuyv_mode_idx;
 
+	struct uvc_raw_payload_state *raw_asm;
+	struct uvc_bulk_payload_assembler *bulk_asm;
+	struct uvc_iso_assembler *iso_asm;
+	bool pooled_logged;
+
 	/* H.26x decoder mode for the current capture loop. */
 	bool codec_surface;
 	bool surface_fallback_done;
@@ -4009,6 +4133,12 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 	st->bad_streak = 0;
 	st->resync_streak = 0;
 
+	bool nv12_pre_black = false;
+	if (!s->requested_interval && !raw_low_latency(s) && !ctx->yuyv_fallback_done && mode->kind == MODE_NV12) {
+		nv12_pre_black = st->frame_buf && (size_t)mode->w * mode->h > 0 &&
+				 frame_is_black(st->frame_buf, (size_t)mode->w * mode->h, 1);
+	}
+
 	const bool same_batch_hint = (ctx->batch_id != 0 && ctx->batch_id == ctx->last_delivered_batch_id);
 	const uint64_t submit_started = os_gettime_ns();
 	if (mode->kind == MODE_MJPEG) {
@@ -4127,8 +4257,19 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 	} else {
 		uvc_cadence_observe_pts(&s->cadence, st->has_pts, st->frame_pts);
 		ctx->last_delivered_batch_id = ctx->batch_id;
-		if (!push_frame_raw(s, mode, st, flen, received_ns, d->clock_frequency, same_batch_hint))
+		bool submitted_pooled = false;
+		if (!push_frame_raw(s, mode, st, flen, received_ns, d->clock_frequency, same_batch_hint,
+				    &submitted_pooled))
 			return UVC_DELIVER_CONTINUE;
+		if (submitted_pooled) {
+			uvc_acquire_pooled_frame(s, mode, st);
+			if (ctx->raw_asm)
+				ctx->raw_asm->frame = st->frame_buf;
+			if (ctx->bulk_asm)
+				ctx->bulk_asm->frame_buf = st->frame_buf;
+			if (ctx->iso_asm)
+				ctx->iso_asm->frame_buf = st->frame_buf;
+		}
 		s->cur_w = mode->w;
 		s->cur_h = mode->h;
 	}
@@ -4148,10 +4289,8 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 		if (!ctx->black_win_start)
 			ctx->black_win_start = ctx->last_frame_ns;
 		ctx->black_checked++;
-		const bool is_black = mode->kind == MODE_MJPEG
-					      ? mjpeg_frame_is_black(&ctx->mjpeg_frame)
-					      : (st->frame_buf && (size_t)mode->w * mode->h > 0 &&
-						 frame_is_black(st->frame_buf, (size_t)mode->w * mode->h, 1));
+		const bool is_black = mode->kind == MODE_MJPEG ? mjpeg_frame_is_black(&ctx->mjpeg_frame)
+							       : nv12_pre_black;
 		if (is_black)
 			ctx->black_frames++;
 		if (ctx->last_frame_ns - ctx->black_win_start >= 3000000000ULL) {
@@ -5077,14 +5216,15 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	bulk_payload_mode = use_bulk_payload_assembler(&d, s);
 	st.frame_cap = frame_cap;
 	st.frame_total = raw_frame_bytes(mode); /* MJPEG = 0 */
-	st.frame_buf = bmalloc(st.frame_cap);
+	st.fallback_frame_buf = bmalloc(st.frame_cap);
+	st.frame_buf = st.fallback_frame_buf;
 	if (mode->kind == MODE_RGB24)
 		st.rgba_buf = bmalloc((size_t)mode->w * mode->h * 4);
 
 	if (!d.is_iso && !raw_packets && !bulk_payload_mode)
 		ensure_bulk_stream_buffer(&st);
 
-	if (!st.frame_buf || (!d.is_iso && !raw_packets && !bulk_payload_mode && !st.input.data) ||
+	if (!st.fallback_frame_buf || (!d.is_iso && !raw_packets && !bulk_payload_mode && !st.input.data) ||
 	    (mode->kind == MODE_RGB24 && !st.rgba_buf)) {
 		blog(LOG_ERROR, "uvc: 缓冲分配失败（帧 %zu / 流 %zu 字节）", st.frame_cap, st.input.capacity);
 		set_status_key(s, "Status.OutOfMemoryBuffer", NULL, 0);
@@ -5117,6 +5257,12 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 			blog(LOG_ERROR, "uvc: %s pump startup failed: %d", d.is_iso ? "iso" : "bulk", pump_error);
 			goto out;
 		}
+	}
+	const bool pooled_ok = uvc_acquire_pooled_frame(s, mode, &st);
+	if (pooled_ok) {
+		blog(LOG_INFO, "uvc: event=frame_pool enabled=1 format=%s width=%u height=%u stride=%u",
+		     mode_kind_name(mode->kind), (unsigned)mode->w, (unsigned)mode->h,
+		     st.pooled_frame ? (unsigned)st.pooled_frame->linesize[0] : 0U);
 	}
 	uvc_raw_payload_init(&raw, st.frame_buf, st.frame_total);
 	uvc_bulk_payload_init(&bulk_asm, st.frame_buf, st.frame_cap, st.frame_total, mode->kind == MODE_MJPEG,
@@ -5178,6 +5324,9 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	fctx.tj = tj;
 	fctx.recovery = &recovery;
 	fctx.fps_window_start = last_wait_log_ns;
+	fctx.raw_asm = &raw;
+	fctx.bulk_asm = &bulk_asm;
+	fctx.iso_asm = &iso_asm;
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
 		if (!uvc_h26x_poll_runtime_failure(&fctx))
@@ -5819,17 +5968,20 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 			d.chosen = fctx.yuyv_mode_idx;
 			mode = &d.modes[d.chosen];
 			fctx.mode = mode;
+			uvc_release_pooled_frame(s, &st);
 			st.frame_total = raw_frame_bytes(mode);
 			if (st.frame_total > st.frame_cap) {
-				bfree(st.frame_buf);
+				bfree(st.fallback_frame_buf);
 				st.frame_cap = st.frame_total;
-				st.frame_buf = bmalloc(st.frame_cap);
+				st.fallback_frame_buf = bmalloc(st.frame_cap);
 			}
-			if (!st.frame_buf) {
+			st.frame_buf = st.fallback_frame_buf;
+			if (!st.fallback_frame_buf) {
 				blog(LOG_ERROR, "uvc: 切 YUYV 重配帧缓冲失败（%zu 字节）", st.frame_cap);
 				abort_stream = true;
 				break;
 			}
+			uvc_acquire_pooled_frame(s, mode, &st);
 			d.iso_override_interval = 0;
 			const int nr = restart_active_pump(&d, s, &pump);
 			blog(LOG_WARNING, "uvc: 黑场自降级的重新协商结果 %d，解析状态已重置", nr);
@@ -5991,10 +6143,12 @@ out:
 		if (d.bridge_fd >= 0)
 			obs_android_usb_close(d.bridge_fd); /* fd 归 Java，只还不关 */
 	}
+	uvc_release_pooled_frame(s, &st);
 	bfree(st.input.storage);
 	bfree(st.rgba_buf);
-	if (st.frame_buf)
-		bfree(st.frame_buf);
+	bfree(st.fallback_frame_buf);
+	st.fallback_frame_buf = NULL;
+	st.frame_buf = NULL;
 	android_mjpeg_buffer_free(&fctx.mjpeg_buf);
 	if (modes_changed)
 		uvc_notify_properties_updated(s);
