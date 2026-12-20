@@ -2,7 +2,14 @@
 
 Highlights compiled from major repository releases and commit milestones (full history on [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) and [Releases](https://github.com/Keee7/OBS-for-Android/releases)).
 
-## v0.4.0 (Current Release)
+## v0.4.1 (Current Release)
+
+* **Eliminated 30-Second Periodic Recording/Streaming Stutter**: Disabled the inherited Linux desktop `xdg-screensaver` sleep-inhibitor subprocess on Android (where `ObsForegroundService` and `FLAG_KEEP_SCREEN_ON` already handle keep-awake natively), eliminating the 46–68 ms frame-interval spikes every 30 seconds during recording, streaming, and projectors.
+* **Major UVC Capture & GLES Rendering Performance Upgrade**: Added reference-counted zero-copy async frame handoff in `libobs` with a shared UVC frame pool (cutting 1080p60 YUYV submit latency to ~0.07 ms), raw-byte GPU upload for packed 4:2:2 (`YUYV`/`UYVY`/`YVYU`), 3-slot PBO ring uploads, ARM64 NEON BGRA R/B channel swap, exact integer `texelFetch` luma sampling, throughput-based dynamic USB receive queue sizing (2–16 MiB), and 0.5 ms async frame catch-up hysteresis—reducing 1080p60 YUYV average render time from 8.5 ms to ~3.4 ms.
+* **HDR / SDR Encoding & CQ File-Size Fixes**: Required the standard Android P010 visual ID (`0x36`) for 10-bit YUV encoder surfaces, fixing HLG failures and PQ green-striped corruption on Xiaomi XRING / Mali devices exposing private `0x104` configs (cleanly falling back to ByteBuffer P010 while preserving zero-copy on Qualcomm Adreno); added automatic HEVC Main10 → 8-bit HEVC fallback when switching to 8-bit SDR formats; aligned MediaCodec CQ quality tiers with upstream desktop OBS (`Small=50% / HQ=70%`) to prevent QP=0 near-lossless file bloat in HQ mode.
+* **Preview Recovery, Multiview Z-Order & Render-Thread Unblocking**: Fixed preview failing to resume after screen-off or app upgrades and fixed floating Multiview z-order falling behind main docks; deferred full FreeType2 system font scanning off the render thread to eliminate the ~176 ms first-selection stall.
+
+## v0.4.0
 
 * **Zero-Copy GPU Rendering & High-FPS Encode Pipeline**: Introduced lockless EGLSync fence handoff, fused OES-to-2D rendering, zero-copy RGB canvas rings with idle skip, canvas texture sharing across encoders in a mix, background preview pause, high-FPS preview pacing, and backlogged repeat shedding, alongside Multiview main-canvas reuse and panel caching for substantially lower render lag and CPU load.
 * **End-to-End 10-bit & HDR Encoding/Decoding**: Added HEVC Main10 encoding from HDR and SDR surfaces in MediaCodec, enforced dual 8-bit/10-bit `x265` entry points with HDR10 PQ static metadata, and preserved FLV reader compatibility for RTMP HDR `colorInfo`; extended MediaCodec Surface zero-copy decoding to 10-bit and HDR (Limited Range) streams in Media Source and Media Playlist (with automatic ByteBuffer fallback for Full Range), and fixed `GS_CS_SRGB_16F` framebuffer sRGB conversion and HLG mux metadata.

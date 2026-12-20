@@ -2,7 +2,14 @@
 
 以下记录整理自本仓库主要发布节点与工程提交历史（完整提交记录见 [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) 与 [Releases](https://github.com/Keee7/OBS-for-Android/releases)）。
 
-## v0.4.0（当前版本）
+## v0.4.1（当前版本）
+
+* **消除录制/推流 30 秒周期性卡顿**：在 Android 平台禁用 `libobs` 遗留的 Linux 桌面 `xdg-screensaver` 防休眠子进程（由 `ObsForegroundService` 与 `FLAG_KEEP_SCREEN_ON` 原生负责防休眠），彻底消除录制/直播期间每 30 秒触发的 46–68 ms 帧间隔尖峰。
+* **UVC 采集与 GLES 渲染性能大幅优化**：新增 `libobs` 引用计数零拷贝异步帧交接与 UVC 共享帧池（消除每帧整帧内存拷贝，1080p60 YUYV 采集提交耗时降至 ~0.07 ms）、Packed 4:2:2（`YUYV`/`UYVY`/`YVYU`）原始字节直传 GPU、3 槽 PBO 轮换上传、ARM64 NEON BGRA 通道换序、`texelFetch` 精确整数亮度采样、按协商吞吐量动态分配 USB 接收队列（2–16 MiB）以及 0.5 ms 选帧迟滞保护；1080p60 YUYV 渲染帧均值从 8.5 ms 降至约 3.4 ms。
+* **HDR / SDR 编码与 CQ 体积修复**：要求 10-bit YUV 编码 Surface 使用标准 Android P010 视觉格式（`0x36`），修复小米玄戒（XRING）/ Mali 等私有格式（`0x104`）设备上 HLG 录制失败与 PQ 绿屏竖条纹问题（自动安全回退 ByteBuffer P010，高通 Adreno 保持零拷贝）；修复从 HDR 切回 8-bit SDR 后沿用 HEVC Main10 导致输出失败的问题；将 CQ 质量档位映射对齐上游桌面端 OBS（`Small=50% / HQ=70%`），修复 HQ 模式下触发 QP=0 无损导致录像体积暴涨的问题。
+* **预览恢复、多视图与渲染线程去阻塞**：修复息屏恢复或升级后预览画面偶发无法启动的问题，并同步修复多视图（Multiview）浮窗被主界面停靠区遮挡的 Z 序问题；延迟 FreeType2 全量系统字体扫描，消除首次选中源时阻塞图形线程 ~176 ms 的卡顿。
+
+## v0.4.0
 
 * **GPU 零拷贝渲染与高帧率编码管线重构**：新增无锁 EGLSync fence 交接、OES→2D 融合渲染、零拷贝 RGB 画布环与空闲帧跳过、同编码器 mix 画布共享、后台预览暂停、高帧率预览节拍调度与过期重复帧丢弃，并优化多视图（Multiview）主画布复用与面板缓存，显著降低高负载渲染错帧与 CPU 占用。
 * **10-bit / HDR 编解码全链路完善**：MediaCodec 硬件编码新增 HDR/SDR Surface 直出 HEVC Main10，补齐 `x265` 8-bit/10-bit 入口校验与 HDR10 PQ 静态元数据，保持 RTMP/FLV `colorInfo` 读取兼容；媒体源与播放列表源新增 10-bit / HDR（Limited Range）MediaCodec Surface 零拷贝硬解（Full Range 等不兼容流自动回退 ByteBuffer），并修复 `GS_CS_SRGB_16F` 异步视频帧缓冲 sRGB 转换与 HLG 封装元数据。
