@@ -3956,7 +3956,6 @@ void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame
 		return;
 	}
 
-	frame->full_range = format_is_yuv(frame->format) ? frame->full_range : true;
 	source_profiler_async_frame_received(source);
 
 	pthread_mutex_lock(&source->async_mutex);
