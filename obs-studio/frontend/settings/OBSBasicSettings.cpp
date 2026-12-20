@@ -4280,6 +4280,7 @@ void OBSBasicSettings::SaveSettings()
 	}
 	const auto oldColorSpace = OBSAndroidVideoColorSpace();
 	const auto oldColorRange = OBSAndroidVideoColorRange();
+	const auto oldVideoFormat = OBSAndroidVideoFormat();
 #endif
 	if (generalChanged) {
 		SaveGeneralSettings();
@@ -4316,7 +4317,8 @@ void OBSBasicSettings::SaveSettings()
 		const int videoRet = main->ResetVideo();
 #ifdef __ANDROID__
 		if (videoRet == OBS_VIDEO_SUCCESS &&
-		    (oldColorSpace != OBSAndroidVideoColorSpace() || oldColorRange != OBSAndroidVideoColorRange()))
+		    (oldColorSpace != OBSAndroidVideoColorSpace() || oldColorRange != OBSAndroidVideoColorRange() ||
+		     oldVideoFormat != OBSAndroidVideoFormat()))
 			resetOutputs = true;
 #endif
 		if (videoRet != OBS_VIDEO_SUCCESS && videoRet != OBS_VIDEO_CURRENTLY_ACTIVE) {
@@ -4734,6 +4736,8 @@ void OBSBasicSettings::on_colorFormat_currentIndexChanged(int)
 	const QString format = ui->colorFormat->currentData().toString();
 	if (!loading && (space == "2100PQ" || space == "2100HLG") && format != "P010" && format != "I010")
 		ui->colorSpace->setCurrentIndex(ui->colorSpace->findData("709"));
+	if (!loading)
+		SimpleRecordingEncoderChanged();
 #endif
 	UpdateColorFormatSpaceWarning();
 }
@@ -6390,6 +6394,12 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 				   (activeSpace == VIDEO_CS_2100_PQ || activeSpace == VIDEO_CS_2100_HLG) &&
 				   OBSAndroidHevcMain10Available(activeSpace == VIDEO_CS_2100_PQ, false)) {
 				effectiveId = "android_mediacodec_hevc_main10";
+			} else if (recEncId && strcmp(recEncId, "android_mediacodec_hevc_main10") == 0 &&
+				   activeSpace != VIDEO_CS_2100_PQ && activeSpace != VIDEO_CS_2100_HLG) {
+				const QString selFmt = ui->colorFormat->currentData().toString();
+				if (selFmt != "P010" && selFmt != "I010" &&
+				    obs_get_encoder_codec("android_mediacodec_hevc"))
+					effectiveId = "android_mediacodec_hevc";
 			}
 
 			if (effectiveId && strncmp(effectiveId, "android_mediacodec_", 19) == 0) {

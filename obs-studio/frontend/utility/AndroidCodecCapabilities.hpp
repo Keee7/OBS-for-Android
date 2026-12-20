@@ -46,6 +46,7 @@ OBSAndroidSoftwareFallbackReason OBSAndroidSoftwareFallbackForVideo(const char *
 								    video_range_type range, bool cbr);
 video_colorspace OBSAndroidVideoColorSpace();
 video_range_type OBSAndroidVideoColorRange();
+video_format OBSAndroidVideoFormat();
 const char *OBSAndroidEncoderForVideo(const char *id, bool cbr = false, bool *fellBackToSoftware = nullptr,
 				      OBSAndroidSoftwareFallbackReason *reasonOut = nullptr);
 void OBSAndroidRegisterCodecQuery();

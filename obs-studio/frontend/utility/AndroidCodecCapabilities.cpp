@@ -459,6 +459,12 @@ video_range_type OBSAndroidVideoColorRange()
 	return obs_get_video_info(&video) ? video.range : VIDEO_RANGE_PARTIAL;
 }
 
+video_format OBSAndroidVideoFormat()
+{
+	obs_video_info video;
+	return obs_get_video_info(&video) ? video.output_format : VIDEO_FORMAT_NV12;
+}
+
 static const char *softwareFallbackEncoderForId(const char *id)
 {
 	if (!id)
@@ -521,8 +527,8 @@ bool OBSAndroidHardwareFullRangeSupported(const char *id, video_colorspace space
 	return ok;
 }
 
-static const char *resolveAndroidEncoder(const char *id, video_colorspace space, video_range_type range, bool cbr,
-					     OBSAndroidSoftwareFallbackReason *reasonOut)
+static const char *resolveAndroidEncoder(const char *id, video_colorspace space, video_range_type range,
+					 video_format fmt, bool cbr, OBSAndroidSoftwareFallbackReason *reasonOut)
 {
 	if (reasonOut)
 		*reasonOut = OBSAndroidSoftwareFallbackReason::None;
@@ -530,10 +536,12 @@ static const char *resolveAndroidEncoder(const char *id, video_colorspace space,
 		return id;
 
 	const char *resolved = id;
+	constexpr auto hevcMain = "android_mediacodec_hevc";
 	constexpr auto hevcMain10 = "android_mediacodec_hevc_main10";
 	const bool pq = space == VIDEO_CS_2100_PQ;
 	const bool hlg = space == VIDEO_CS_2100_HLG;
-	if (strcmp(id, "android_mediacodec_hevc") == 0 || strcmp(id, hevcMain10) == 0) {
+	const bool fmtIs10Bit = (fmt == VIDEO_FORMAT_P010 || fmt == VIDEO_FORMAT_I010);
+	if (strcmp(id, hevcMain) == 0 || strcmp(id, hevcMain10) == 0) {
 		if (pq || hlg) {
 			if (OBSAndroidHevcMain10Available(pq, cbr)) {
 				resolved = hevcMain10;
@@ -542,6 +550,9 @@ static const char *resolveAndroidEncoder(const char *id, video_colorspace space,
 					*reasonOut = OBSAndroidSoftwareFallbackReason::HdrMain10Unavailable;
 				return "ffmpeg_x265";
 			}
+		} else if (strcmp(id, hevcMain10) == 0 && fmt != VIDEO_FORMAT_NONE && !fmtIs10Bit &&
+			   obs_get_encoder_codec(hevcMain)) {
+			resolved = hevcMain;
 		}
 	}
 
@@ -560,7 +571,7 @@ OBSAndroidSoftwareFallbackReason OBSAndroidSoftwareFallbackForVideo(const char *
 								    video_range_type range, bool cbr)
 {
 	OBSAndroidSoftwareFallbackReason reason = OBSAndroidSoftwareFallbackReason::None;
-	resolveAndroidEncoder(id, space, range, cbr, &reason);
+	resolveAndroidEncoder(id, space, range, OBSAndroidVideoFormat(), cbr, &reason);
 	return reason;
 }
 
@@ -570,7 +581,8 @@ const char *OBSAndroidEncoderForVideo(const char *id, bool cbr, bool *fellBackTo
 	OBSAndroidSoftwareFallbackReason reason = OBSAndroidSoftwareFallbackReason::None;
 	const auto space = OBSAndroidVideoColorSpace();
 	const auto range = OBSAndroidVideoColorRange();
-	const char *resolved = resolveAndroidEncoder(id, space, range, cbr, &reason);
+	const auto fmt = OBSAndroidVideoFormat();
+	const char *resolved = resolveAndroidEncoder(id, space, range, fmt, cbr, &reason);
 	if (reason == OBSAndroidSoftwareFallbackReason::HdrMain10Unavailable) {
 		blog(LOG_WARNING,
 		     "MediaCodec HEVC Main10 unavailable for the active HDR color space. Using %s.", resolved);
@@ -578,6 +590,10 @@ const char *OBSAndroidEncoderForVideo(const char *id, bool cbr, bool *fellBackTo
 		blog(LOG_WARNING,
 		     "MediaCodec hardware encoder %s does not support Full color range; falling back to %s.",
 		     id ? id : "(null)", resolved);
+	} else if (id && resolved && strcmp(id, "android_mediacodec_hevc_main10") == 0 &&
+		   strcmp(resolved, "android_mediacodec_hevc") == 0) {
+		blog(LOG_INFO,
+		     "MediaCodec HEVC Main10 requires P010/I010; using %s for active 8-bit SDR video format.", resolved);
 	}
 	if (fellBackToSoftware)
 		*fellBackToSoftware = reason != OBSAndroidSoftwareFallbackReason::None;
