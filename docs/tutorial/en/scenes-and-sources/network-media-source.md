@@ -34,9 +34,9 @@ To play intros, bumpers, or a sequence of clips continuously, add a **Media Play
 
 ## 3. Hardware Decoding & Automatic Fallback
 
-* **Use hardware decoding when available** is checked by default. Standard 8-bit SDR streams (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`) prefer **zero-copy MediaCodec Surface decoding** for minimal CPU load.
+* Both **Media Source** and **Media Playlist** have **Use hardware decoding when available** enabled by default. Standard 8-bit SDR as well as **10-bit / HDR (Limited Range)** streams (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`) prefer **zero-copy MediaCodec Surface decoding** for minimal CPU load.
 * OBS transparently switches to non-Surface decoding (`NV12`/`P010` ByteBuffer or software FFmpeg) without user intervention when:
-  * Playing 10-bit or HDR (`PQ`/`HLG`) media;
+  * Playing Full-Range video or H.264 10-bit streams;
   * Asynchronous video filters are attached to the source;
-  * A custom color range, linear alpha, or VP8/VP9 alpha channel is enabled;
-  * The device lacks hardware decode support for that codec.
+  * A manual color range, linear alpha, or VP8/VP9 alpha channel is enabled;
+  * The device lacks hardware decode support for that codec, or Surface decoding is unchecked in Properties.

@@ -5,8 +5,9 @@ OBS for Android features a mobile-tailored `android-mediacodec` plugin that redu
 ## 1. Zero-Copy EGL Surface Architecture
 
 * **Direct GPU Submission**: Every rendered frame from OBS's OpenGL ES compositor passes directly into MediaCodec's input **EGL Surface** with **no CPU readback or intermediate memory copy**.
-* **Shared Context & Bidirectional GPU Fences**: Encoding runs on a dedicated shared `EGLContext` decoupled via bidirectional GPU Sync Fences—brief encoder stalls never freeze the UI preview.
-* **Watchdog Overload Protection**: Tracks submission latency and packet progress; if the hardware encoder stalls with no output for 5 seconds or overflows the queue, OBS exits output safely instead of hanging silently.
+* **Shared Context & Lockless GPU Sync**: Encoding runs on a dedicated shared `EGLContext` with lockless EGLSync fence handoff, fused OES-to-2D rendering, zero-copy RGB canvas rings, high-FPS preview pacing, and backlogged repeat shedding—brief encoder stalls never freeze the UI preview.
+* **Overload Protection & Keyframe Realignment**: Tracks submission latency and packet progress, automatically realigning keyframes to the common timeline after overload shedding; if the hardware encoder stalls with no output for 5 seconds or overflows the queue, OBS exits output safely instead of hanging silently.
+* **Multitrack Video & Dynamic Bitrate (DBR)**: Supports MediaCodec Multitrack Video encoding and DBR with Vulkan-backed GPU `vendor_id`/`device_id` reporting plus an opt-in desktop hardware compatibility mode; Simple Output displays the negotiated recording rate-control mode, and the Auto-Configuration Wizard probes real MediaCodec capabilities with safe fallbacks.
 
 ## 2. Advanced Output Controls
 

@@ -8,7 +8,7 @@ OBS for Android automatically switches between two UI layouts based on available
 
 1. **Scenes**: Switch between prearranged layouts (such as "Gameplay", "BRB", or "Facecam Only").
 2. **Sources**: Manage layers inside the current scene, stacked **top-to-bottom** (higher items draw over lower items). Toggle the eye icon to show/hide or the lock icon to prevent accidental drags.
-3. **Canvas Preview & Zoom**: View the live composite in real time and use `- / +` at the bottom to inspect details (keeping **Scale to Window** is recommended for daily use).
+3. **Canvas Preview & Zoom**: View the live composite in real time with **two-finger pinch-to-zoom and pan** directly on the canvas, or use `- / +` at the bottom (keeping **Scale to Window** is recommended for daily use).
 4. **Context Toolbar**: Select a source to reveal quick buttons for **Properties** and **Filters**; interactive sources (like Android Browser) also display **Interact**.
 5. **Audio Mixer**: Live level meters, mute toggles, and Advanced Audio Properties.
 6. **Scene Transitions**: Choose transition style and duration between scenes (defaults to **Fade 300 ms**).
@@ -42,7 +42,7 @@ All top-level desktop menus live inside the `☰` button in Controls:
 * **External HDMI/DP Fullscreen Projector & Windowed Projectors**: Long-press the preview canvas or any source to open the context menu—select **Fullscreen Projector** to output a clean feed directly to an external HDMI/DP monitor via Android `Presentation` (with saved display identity), or open a **Windowed Projector** you can drag freely on screen.
 * **Notification & Floating Quick Controls**: Enable **Notification quick actions** or **Enable floating quick controls** under **Settings → General** to start/stop streams, control recordings, and save replays over other apps (see [Background Keep-Alive Guide](../streaming-and-recording/background-keepalive.md)).
 * **Edge-to-Edge Cutout & Gesture Safe Insets**: Automatically pads around display cutouts, rounded corners, and system bars while excluding system gesture zones to avoid edge touch conflicts.
-* **Touch-Scrollable Editable Lists**: Playlists, script lists, and other editable lists natively support single-finger touch scrolling and long-press menus.
+* **Touch-Scrollable Lists & Faster Settings**: Playlists, script lists, and other editable lists natively support single-finger touch scrolling, selection-preserving drag-and-drop, and long-press menus; the Settings dialog uses lazy page loading and instance reuse for faster opens.
 
 ## 5. Usage Tips
 

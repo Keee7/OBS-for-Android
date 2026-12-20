@@ -13,8 +13,8 @@
 
 | 路线 | 色彩格式 | 输出编码器 | 适用条件与说明 |
 | --- | --- | --- | --- |
-| **10-bit 硬件管线（推荐）** | `P010` | **Android MediaCodec HEVC Main10** | 需 **Android 13+** 且 SoC 硬件支持 HEVC Main10；CPU 占用极低，适合 1080p60 HDR 实录。 |
-| **10-bit 软件管线** | `I010` | **Software HEVC (x265)** 或 **Software AV1 (AOM)** | 设备不支持硬件 Main10 或旧系统时使用；CPU 负载高，建议降低分辨率或帧率录制。 |
+| **10-bit 硬件管线（推荐）** | `P010` | **Android MediaCodec HEVC Main10** | 需 **Android 13+** 且 SoC 硬件支持 HEVC Main10；支持从 HDR/SDR Surface 直接零拷贝编码，CPU 占用极低，适合 1080p60 HDR 实录与兼容 RTMP/FLV 的 HDR 推流。 |
+| **10-bit 软件管线** | `I010` | **Software HEVC (x265)** 或 **Software AV1 (AOM)** | 设备不支持硬件 Main10 或旧系统时使用；`x265` 已内置 8-bit/10-bit 入口与 HDR10 PQ 静态元数据，CPU 负载较高，建议降低分辨率或帧率录制。 |
 
 3. **色彩范围**：HDR 下务必保持 **`常规 (Limited)`**（绝大多数手机硬件编码器不支持 Full 范围）。
 
@@ -22,4 +22,4 @@
 
 * **SDR 内容混入**：常规图片、浏览器弹幕、FreeType 文字以及 Android 屏幕采集（MediaProjection）本身输出的是 SDR 画面，合进 HDR 画布时会根据高级视频设置里的 **SDR 白电平**（默认 `300 nits`）自动做亮度映射。
 * **界面预览**：主界面的预览窗仍按 SDR 显示输出色调，不影响最终写入 Hybrid MP4 录像文件的真实 10-bit HDR 亮度信息。
-* **真 10-bit HDR 采集输入**：目前支持通过 `P010` 兼容的 USB 采集卡（需采集卡硬件支持 P010 输出）或 10-bit HDR 媒体源输入。
+* **真 10-bit HDR 采集输入**：支持通过 `P010` 兼容的 USB 采集卡（需采集卡硬件支持 P010 输出）或 10-bit HDR 媒体源/播放列表源输入（Limited Range 优先走 MediaCodec Surface 零拷贝硬解）。

@@ -45,10 +45,10 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 
 | Feature | Highlights |
 | --- | --- |
-| **Hardware Encoding** | Smooth hardware-accelerated H.264, HEVC, AV1, and VP9 encoding out of the box, with software fallbacks (`x264`, `x265`, `AV1`) when needed. |
+| **Hardware Encoding** | Smooth zero-copy hardware H.264, HEVC (including Main10), AV1, and VP9 encoding with Multitrack Video &amp; dynamic bitrate (DBR), plus software fallbacks (`x264`, `x265`, `AV1`). |
 | **Multi-Protocol Streaming** | Stream over `RTMP(S)`, `SRT`, `RIST`, `WHIP` (WebRTC), and `HLS`. |
 | **Flexible Recording** | Record to `Hybrid MP4/MOV`, `MKV`, `MP4`, `FLV`, and `MPEG-TS` directly into shared folders (e.g. `Movies/OBS`), with Replay Buffer and built-in Remux. |
-| **10-bit HDR** | Rec. 2100 PQ / HLG compositing and 10-bit HDR recording on supported devices. |
+| **10-bit HDR** | Rec. 2100 PQ / HLG compositing, 10-bit HDR recording/streaming, and 10-bit/HDR Surface hardware decoding on supported devices. |
 
 ### Capture, Audio & Media
 
