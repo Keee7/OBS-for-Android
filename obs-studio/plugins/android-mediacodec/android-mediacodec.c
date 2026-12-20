@@ -1170,10 +1170,16 @@ static bool try_start_candidates(struct encoder *e, int w, int h, int query_num,
 			 * complexity range: probe real AMediaCodec_configure() to decide. */
 			supported = true;
 		}
-		if (supported && controls_ok && quality)
+		if (supported && controls_ok && e->mode == 0) {
+			/* Align CQ quality tiers with upstream desktop OBS Simple Output
+			 * (Apple VideoToolbox 0..100: Small=50, HQ=70; x264/NVENC CRF 23/16).
+			 * Mapping High(3) to 100% hits QP=0 (lossless, 100+ Mbps) on 0..100
+			 * encoders such as c2.xring.hevc.encoder. */
+			static const int cq_pct[4] = {50, 30, 50, 70};
+			control_value = (int)(low + ((high - low) * cq_pct[quality] + 50) / 100);
+		} else if (supported && controls_ok && quality) {
 			control_value = (int)(low + ((high - low) * (quality - 1) + 1) / 2);
-		else if (supported && controls_ok && e->mode == 0)
-			control_value = (int)(low + (high - low) / 2);
+		}
 		mc_log(LOG_INFO,
 		       "[android-mediacodec] component=%s mode=%d control=%d range=%lld..%lld controls_ok=%d try=%d",
 		       component, e->mode, control_value, (long long)low, (long long)high, controls_ok, supported);
