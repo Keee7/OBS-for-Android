@@ -2227,19 +2227,22 @@ void OBSBasic::changeEvent(QEvent *event)
 {
 #ifdef __ANDROID__
 	if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
-		/* On Android, all Qt top-level windows share one Activity and OBSBasic
-		 * fills the entire screen. Raising OBSBasic on touch or preview box-select
-		 * would otherwise bury floating windowed projectors and the floating stats
-		 * window behind OBSBasic with no taskbar to bring them back. */
+		/* On Android, QAndroidPlatformScreen::raise() unconditionally calls
+		 * topVisibleWindowChanged() -> handleFocusWindowChanged(top), which
+		 * steals focus back from OBSBasic mid-touch if called while the
+		 * floating window is already stacked above OBSBasic. Only re-raise a
+		 * floating window when OBSBasic actually moved above it in QtRootLayout
+		 * and no pointer is currently pressed. */
 		QTimer::singleShot(0, this, [this]() {
 			if (!isActiveWindow() || QApplication::activeModalWidget() ||
-			    QApplication::activePopupWidget())
+			    QApplication::activePopupWidget() || QApplication::mouseButtons() != Qt::NoButton)
 				return;
 			for (OBSProjector *p : projectors) {
-				if (p && p->isVisible() && p->GetMonitor() == -1)
+				if (p && p->isVisible() && p->GetMonitor() == -1 &&
+				    obsAndroidIsWindowStackedAbove(this, p))
 					p->raise();
 			}
-			if (stats && stats->isVisible())
+			if (stats && stats->isVisible() && obsAndroidIsWindowStackedAbove(this, stats))
 				stats->raise();
 		});
 	}

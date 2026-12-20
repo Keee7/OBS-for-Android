@@ -681,6 +681,16 @@ void OBSBasicStats::hideEvent(QHideEvent *)
 }
 
 #ifdef __ANDROID__
+bool OBSBasicStats::event(QEvent *event)
+{
+	const QEvent::Type evType = event->type();
+	if (evType == QEvent::TouchCancel || evType == QEvent::WindowDeactivate || evType == QEvent::UngrabMouse ||
+	    evType == QEvent::Hide) {
+		androidDragging = false;
+	}
+	return QFrame::event(event);
+}
+
 void OBSBasicStats::mousePressEvent(QMouseEvent *event)
 {
 	if (!parentWidget() && event->button() == Qt::LeftButton) {

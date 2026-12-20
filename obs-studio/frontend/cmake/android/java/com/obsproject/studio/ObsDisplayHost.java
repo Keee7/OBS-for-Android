@@ -95,6 +95,19 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         }
     }
 
+    /** Returns true if both views share a ViewGroup parent and viewA is stacked above viewB. */
+    public static boolean isViewStackedAbove(final View viewA, final View viewB) {
+        if (viewA == null || viewB == null || viewA == viewB)
+            return false;
+        final ViewParent parentA = viewA.getParent();
+        if (!(parentA instanceof ViewGroup) || parentA != viewB.getParent())
+            return false;
+        final ViewGroup group = (ViewGroup) parentA;
+        final int idxA = group.indexOfChild(viewA);
+        final int idxB = group.indexOfChild(viewB);
+        return idxA >= 0 && idxB >= 0 && idxA > idxB;
+    }
+
     private static boolean refreshDisplayStatsEnabled() {
         final long now = System.nanoTime();
         if (now < displayStatsNextCheckNs)

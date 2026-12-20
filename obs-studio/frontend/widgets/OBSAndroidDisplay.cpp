@@ -290,6 +290,23 @@ QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
 	return event->globalPosition().toPoint();
 }
 
+bool obsAndroidIsWindowStackedAbove(const QWidget *a, const QWidget *b)
+{
+	if (!a || !b || a == b)
+		return false;
+	QWindow *wa = a->windowHandle();
+	QWindow *wb = b->windowHandle();
+	if (!wa || !wa->handle() || !wb || !wb->handle())
+		return false;
+	const jboolean above = QJniObject::callStaticMethod<jboolean>(
+		displayHostClass, "isViewStackedAbove", "(Landroid/view/View;Landroid/view/View;)Z",
+		reinterpret_cast<jobject>(wa->winId()), reinterpret_cast<jobject>(wb->winId()));
+	QJniEnvironment env;
+	if (env.checkAndClearExceptions())
+		return false;
+	return above == JNI_TRUE;
+}
+
 QList<int> obsAndroidSupportedRefreshRates()
 {
 	QList<int> rates;

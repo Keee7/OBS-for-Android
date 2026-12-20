@@ -730,7 +730,8 @@ public:
 
 		const QEvent::Type type = e->type();
 		if (type == QEvent::ApplicationStateChange) {
-			if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+			const auto state = QGuiApplication::applicationState();
+			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden)
 				reset();
 			return false;
 		}
@@ -754,12 +755,11 @@ public:
 			// On Android, Qt's topmost non-modal floating window (e.g. Stats / Multiview)
 			// can bounce QEvent::WindowDeactivate to OBSBasic mid-touch while the finger is
 			// still physically on OBSBasic. Only cancel the in-flight scroll-guard press
-			// when the app actually leaves foreground or a modal/popup interrupts input.
-			if (obsAndroidShouldCancelOnWindowDeactivate()) {
-				QWidget *trackedWin = activeWindow();
-				if (trackedWin && receiver == trackedWin)
-					reset();
-			}
+			// when the app leaves foreground, a modal/popup interrupts input, or the
+			// deactivated window is itself a floating window.
+			QWidget *trackedWin = activeWindow();
+			if (trackedWin && receiver == trackedWin && obsAndroidShouldCancelOnWindowDeactivate(trackedWin))
+				reset();
 			return false;
 		}
 		if (type != QEvent::MouseButtonPress && type != QEvent::MouseButtonDblClick &&
@@ -1184,16 +1184,18 @@ protected:
 		 * 自己 close() 会绕过它；而根界面上浮动 dock 之类也是顶层窗，close() 会把它直接收掉。
 		 * 送 Escape 就等于把"桌面上按 Escape 会发生什么"原样搬过来：QDialog 靠 app_event_filter:266
 		 * 放行 + 它自己的 keyPressEvent reject，投影仪/Multiview 靠那条快捷键。 */
-		case QEvent::ApplicationStateChange:
-			if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
+		case QEvent::ApplicationStateChange: {
+			const auto state = QGuiApplication::applicationState();
+			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
 				timer.stop();
 				armed = false;
 				comboPress = nullptr;
 				target.clear();
 			}
 			break;
+		}
 		case QEvent::WindowDeactivate:
-			if (!obsAndroidShouldCancelOnWindowDeactivate())
+			if (!obsAndroidShouldCancelOnWindowDeactivate(qobject_cast<QWidget *>(watched)))
 				break;
 			timer.stop();
 			armed = false;
@@ -1466,8 +1468,17 @@ void AndroidAfterAppNotify(QEvent *e)
 		guard->afterNotify(e);
 }
 
-bool obsAndroidShouldCancelOnWindowDeactivate()
+bool obsAndroidShouldCancelOnWindowDeactivate(const QWidget *window)
 {
-	return QGuiApplication::applicationState() != Qt::ApplicationActive ||
-	       QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr;
+	const auto state = QGuiApplication::applicationState();
+	if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden ||
+	    QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr)
+		return true;
+	if (window) {
+		const QWidget *top = window->window();
+		const QWidget *main = static_cast<OBSApp *>(qApp)->GetMainWindow();
+		if (top && main && top != main)
+			return true;
+	}
+	return false;
 }

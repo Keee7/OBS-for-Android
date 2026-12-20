@@ -35,10 +35,13 @@ def check_source_contracts(errors: list[str]) -> None:
         if sig not in display_host_java:
             fail(errors, f"ObsDisplayHost.java missing per-View raw touch isolation: {sig}")
 
-    # 2. AndroidTouchScrollGuard must intercept TouchCancel releases even when source == MouseEventNotSynthesized.
+    # 2. AndroidTouchScrollGuard must intercept TouchCancel releases even when source == MouseEventNotSynthesized,
+    #    and must not cancel active touches on temporary ApplicationInactive focus loss.
     input_cpp = read_text("utility/OBSAndroidInput.cpp")
     if "case QEvent::TouchCancel:" not in input_cpp or "handleTouchCancel(app)" not in input_cpp:
         fail(errors, "OBSAndroidInput.cpp missing TouchCancel handling")
+    if "Qt::ApplicationSuspended || state == Qt::ApplicationHidden" not in input_cpp:
+        fail(errors, "OBSAndroidInput.cpp must gate background cancel on Suspended/Hidden, not ApplicationInactive")
     release_block = re.search(r"bool handleRelease\b.*?\n\t\}", input_cpp, re.S)
     if not release_block:
         fail(errors, "OBSAndroidInput.cpp missing handleRelease()")
@@ -47,7 +50,7 @@ def check_source_contracts(errors: list[str]) -> None:
         if "if (suppressNextRelease && me->button() == Qt::LeftButton)" not in body:
             fail(errors, "OBSAndroidInput.cpp handleRelease() must not filter suppressNextRelease by me->source()")
 
-    # 3. OBSProjector must defer both windowed and fullscreen Android Multiview taps to release and clear on cancel.
+    # 3. OBSProjector must defer both windowed and fullscreen Android Multiview taps to release and clear on cancel/deactivate.
     proj_cpp = read_text("widgets/OBSProjector.cpp")
     for required in (
         "ClearAndroidTouchState()",
@@ -55,9 +58,29 @@ def check_source_contracts(errors: list[str]) -> None:
         "event->source() != Qt::MouseEventNotSynthesized",
         "rect().contains(event->position().toPoint())",
         "evType == QEvent::TouchCancel",
+        "evType == QEvent::WindowDeactivate",
     ):
         if required not in proj_cpp:
             fail(errors, f"OBSProjector.cpp missing fullscreen/windowed touch-cancel guard: {required}")
+
+    # 3b. Floating OBSBasicStats must clear androidDragging on touch/focus interrupt events.
+    stats_cpp = read_text("widgets/OBSBasicStats.cpp")
+    for required in (
+        "bool OBSBasicStats::event(QEvent *event)",
+        "QEvent::TouchCancel",
+        "QEvent::WindowDeactivate",
+        "QEvent::UngrabMouse",
+        "QEvent::Hide",
+    ):
+        if required not in stats_cpp:
+            fail(errors, f"OBSBasicStats.cpp missing floating-window drag interrupt cleanup: {required}")
+
+    # 3c. OBSBasic::changeEvent must not steal focus via raise() while floating windows are already above OBSBasic.
+    basic_cpp = read_text("widgets/OBSBasic.cpp")
+    if "obsAndroidIsWindowStackedAbove(this, stats)" not in basic_cpp:
+        fail(errors, "OBSBasic.cpp must guard floating-window raise() with obsAndroidIsWindowStackedAbove()")
+    if "isViewStackedAbove(final View viewA, final View viewB)" not in display_host_java:
+        fail(errors, "ObsDisplayHost.java missing isViewStackedAbove() stacking check")
 
     # 4. OBSBasicPreview must finalize group resize deferral and deduplicate undo via CommitTransformUndo.
     preview_cpp = read_text("widgets/OBSBasicPreview.cpp")

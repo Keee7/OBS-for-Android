@@ -95,7 +95,7 @@ bool AbsoluteSlider::eventFilter(QObject *obj, QEvent *event)
 		   (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide ||
 		    (event->type() == QEvent::WindowDeactivate
 #ifdef __ANDROID__
-		     && obsAndroidShouldCancelOnWindowDeactivate()
+		     && obsAndroidShouldCancelOnWindowDeactivate(this)
 #endif
 		     ))) {
 		dragging = false;

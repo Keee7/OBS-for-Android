@@ -58,6 +58,7 @@ private:
 
 void obsAndroidAttachRawTouchTracker(const QWidget *w);
 QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event);
+bool obsAndroidIsWindowStackedAbove(const QWidget *a, const QWidget *b);
 QList<int> obsAndroidSupportedRefreshRates();
 void obsAndroidSetPreferredRefreshRate(int targetHz);
 void obsAndroidDisplayLog(const char *fmt, ...);

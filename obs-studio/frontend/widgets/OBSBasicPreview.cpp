@@ -669,7 +669,7 @@ bool OBSBasicPreview::event(QEvent *event)
 {
 	const QEvent::Type type = event->type();
 	const bool interruptDeactivate =
-		type == QEvent::WindowDeactivate && obsAndroidShouldCancelOnWindowDeactivate();
+		type == QEvent::WindowDeactivate && obsAndroidShouldCancelOnWindowDeactivate(this);
 	if (type == QEvent::TouchCancel || interruptDeactivate || type == QEvent::UngrabMouse ||
 	    type == QEvent::Hide) {
 		pinchActive = false;
