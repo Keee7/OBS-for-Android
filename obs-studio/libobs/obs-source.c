@@ -1893,7 +1893,12 @@ static inline bool set_packed422_sizes(struct obs_source *source, const struct o
 	const uint32_t half_width = (width + 1) / 2;
 	source->async_convert_width[0] = half_width;
 	source->async_convert_height[0] = height;
+#ifdef __ANDROID__
+	/* Upload raw packed 4:2:2 bytes into GL_RGBA8 without CPU BGRA R/B swap or staging copy. */
+	source->async_texture_formats[0] = GS_RGBA_UNORM;
+#else
 	source->async_texture_formats[0] = GS_BGRA;
+#endif
 	source->async_channel_count = 1;
 	return true;
 }
@@ -2335,20 +2340,40 @@ static const char *select_conversion_technique(enum video_format format, bool fu
 {
 	switch (format) {
 	case VIDEO_FORMAT_UYVY:
+#ifdef __ANDROID__
+		return "UYVY_Reverse_RawRGBA";
+#else
 		return "UYVY_Reverse";
+#endif
 
 	case VIDEO_FORMAT_YUY2:
 		switch (trc) {
 		case VIDEO_TRC_PQ:
+#ifdef __ANDROID__
+			return "YUY2_PQ_Reverse_RawRGBA";
+#else
 			return "YUY2_PQ_Reverse";
+#endif
 		case VIDEO_TRC_HLG:
+#ifdef __ANDROID__
+			return "YUY2_HLG_Reverse_RawRGBA";
+#else
 			return "YUY2_HLG_Reverse";
+#endif
 		default:
+#ifdef __ANDROID__
+			return "YUY2_Reverse_RawRGBA";
+#else
 			return "YUY2_Reverse";
+#endif
 		}
 
 	case VIDEO_FORMAT_YVYU:
+#ifdef __ANDROID__
+		return "YVYU_Reverse_RawRGBA";
+#else
 		return "YVYU_Reverse";
+#endif
 
 	case VIDEO_FORMAT_I420:
 		switch (trc) {

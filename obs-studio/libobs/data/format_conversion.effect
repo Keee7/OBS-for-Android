@@ -627,6 +627,69 @@ float4 PSYVYU_Reverse(FragTexTex frag_in) : TARGET
 	return float4(rgb, 1.);
 }
 
+/* Raw-byte RGBA8 packed 4:2:2 shaders (Android direct PBO upload without CPU R/B swap):
+ * UYVY=[U,Y0,V,Y1] -> xz=cbcr, yw=y01;
+ * YUY2=[Y0,U,Y1,V] -> xz=y01, yw=cbcr;
+ * YVYU=[Y0,V,Y1,U] -> xz=y01, wy=cbcr. */
+float4 PSUYVY_Reverse_RawRGBA(FragTexTex frag_in) : TARGET
+{
+	float2 y01 = image.Load(int3(frag_in.uvuv.xy, 0)).yw;
+	float2 cbcr = image.Sample(def_sampler, frag_in.uvuv.zw).xz;
+	float leftover = frac(frag_in.uvuv.x);
+	float y = (leftover < 0.5) ? y01.x : y01.y;
+	float3 yuv = float3(y, cbcr);
+	float3 rgb = YUV_to_RGB(yuv);
+	return float4(rgb, 1.);
+}
+
+float4 PSYUY2_Reverse_RawRGBA(FragTexTex frag_in) : TARGET
+{
+	float2 y01 = image.Load(int3(frag_in.uvuv.xy, 0)).xz;
+	float2 cbcr = image.Sample(def_sampler, frag_in.uvuv.zw).yw;
+	float leftover = frac(frag_in.uvuv.x);
+	float y = (leftover < 0.5) ? y01.x : y01.y;
+	float3 yuv = float3(y, cbcr);
+	float3 rgb = YUV_to_RGB(yuv);
+	return float4(rgb, 1.);
+}
+
+float4 PSYUY2_PQ_Reverse_RawRGBA(FragTexTex frag_in) : TARGET
+{
+	float2 y01 = image.Load(int3(frag_in.uvuv.xy, 0)).xz;
+	float2 cbcr = image.Sample(def_sampler, frag_in.uvuv.zw).yw;
+	float leftover = frac(frag_in.uvuv.x);
+	float y = (leftover < 0.5) ? y01.x : y01.y;
+	float3 yuv = float3(y, cbcr);
+	float3 pq = YUV_to_RGB(yuv);
+	float3 hdr2020 = st2084_to_linear_eetf(pq, hdr_lw, hdr_lmax) * maximum_over_sdr_white_nits;
+	float3 rgb = rec2020_to_rec709(hdr2020);
+	return float4(rgb, 1.);
+}
+
+float4 PSYUY2_HLG_Reverse_RawRGBA(FragTexTex frag_in) : TARGET
+{
+	float2 y01 = image.Load(int3(frag_in.uvuv.xy, 0)).xz;
+	float2 cbcr = image.Sample(def_sampler, frag_in.uvuv.zw).yw;
+	float leftover = frac(frag_in.uvuv.x);
+	float y = (leftover < 0.5) ? y01.x : y01.y;
+	float3 yuv = float3(y, cbcr);
+	float3 hlg = YUV_to_RGB(yuv);
+	float3 hdr2020 = hlg_to_linear(hlg, hlg_exponent) * maximum_over_sdr_white_nits;
+	float3 rgb = rec2020_to_rec709(hdr2020);
+	return float4(rgb, 1.);
+}
+
+float4 PSYVYU_Reverse_RawRGBA(FragTexTex frag_in) : TARGET
+{
+	float2 y01 = image.Load(int3(frag_in.uvuv.xy, 0)).xz;
+	float2 cbcr = image.Sample(def_sampler, frag_in.uvuv.zw).wy;
+	float leftover = frac(frag_in.uvuv.x);
+	float y = (leftover < 0.5) ? y01.x : y01.y;
+	float3 yuv = float3(y, cbcr);
+	float3 rgb = YUV_to_RGB(yuv);
+	return float4(rgb, 1.);
+}
+
 float4 PSPlanar420_Reverse(VertTexPos frag_in) : TARGET
 {
 	float y = image.Load(int3(frag_in.pos.xy, 0)).x;
@@ -1468,6 +1531,51 @@ technique YVYU_Reverse
 	{
 		vertex_shader = VSPacked422Left_Reverse(id);
 		pixel_shader  = PSYVYU_Reverse(frag_in);
+	}
+}
+
+technique UYVY_Reverse_RawRGBA
+{
+	pass
+	{
+		vertex_shader = VSPacked422Left_Reverse(id);
+		pixel_shader  = PSUYVY_Reverse_RawRGBA(frag_in);
+	}
+}
+
+technique YUY2_Reverse_RawRGBA
+{
+	pass
+	{
+		vertex_shader = VSPacked422Left_Reverse(id);
+		pixel_shader  = PSYUY2_Reverse_RawRGBA(frag_in);
+	}
+}
+
+technique YUY2_PQ_Reverse_RawRGBA
+{
+	pass
+	{
+		vertex_shader = VSPacked422Left_Reverse(id);
+		pixel_shader  = PSYUY2_PQ_Reverse_RawRGBA(frag_in);
+	}
+}
+
+technique YUY2_HLG_Reverse_RawRGBA
+{
+	pass
+	{
+		vertex_shader = VSPacked422Left_Reverse(id);
+		pixel_shader  = PSYUY2_HLG_Reverse_RawRGBA(frag_in);
+	}
+}
+
+technique YVYU_Reverse_RawRGBA
+{
+	pass
+	{
+		vertex_shader = VSPacked422Left_Reverse(id);
+		pixel_shader  = PSYVYU_Reverse_RawRGBA(frag_in);
 	}
 }
 
