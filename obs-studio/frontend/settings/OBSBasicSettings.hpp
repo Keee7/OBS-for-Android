@@ -253,8 +253,8 @@ private:
 	QString lastService;
 	QString protocol;
 	QString lastCustomServer;
-	int prevLangIndex;
-	bool prevBrowserAccel;
+	int prevLangIndex = -1;
+	bool prevBrowserAccel = false;
 
 	void ServiceChanged(bool resetFields = false);
 	QString FindProtocol();

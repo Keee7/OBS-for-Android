@@ -4376,9 +4376,16 @@ void OBSBasicSettings::SaveSettings()
 	}
 
 	bool langChanged = (ui->language->currentIndex() != prevLangIndex);
+#ifdef __ANDROID__
+	bool audioRestart = audioPageLoaded && (ui->channelSetup->currentIndex() != channelIndex ||
+						ui->sampleRate->currentIndex() != sampleRateIndex);
+	bool browserHWAccelChanged =
+		advancedPageLoaded && ui->browserHWAccel && ui->browserHWAccel->isChecked() != prevBrowserAccel;
+#else
 	bool audioRestart =
 		(ui->channelSetup->currentIndex() != channelIndex || ui->sampleRate->currentIndex() != sampleRateIndex);
 	bool browserHWAccelChanged = (ui->browserHWAccel && ui->browserHWAccel->isChecked() != prevBrowserAccel);
+#endif
 
 	if (langChanged || audioRestart || browserHWAccelChanged) {
 		restart = true;

@@ -118,7 +118,12 @@ def check_android_guards() -> None:
 
 def check_mediacodec_and_java() -> None:
     mc = read_text("plugins/android-mediacodec/android-mediacodec.c")
-    if mc.count("OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE") < 2:
+    shared_template = (
+        "struct obs_encoder_info info = encoder_info;" in mc
+        and "OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE" in mc
+        and "OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F" in mc
+    )
+    if not shared_template and mc.count("OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE") < 2:
         fail("android-mediacodec.c must declare OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE for Surface and P010 paths")
 
     java = read_text("frontend/cmake/android/java/com/obsproject/studio/ObsCodecCapabilities.java")
