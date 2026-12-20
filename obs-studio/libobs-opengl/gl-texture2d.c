@@ -329,14 +329,37 @@ void gs_texture_unmap(gs_texture_t *tex)
 		goto failed;
 #endif
 
+#if defined(__ANDROID__)
+	/* If this texture was previously bound to an AHardwareBuffer via EGLImage,
+	 * calling glTexSubImage2D on the same GL texture handle silently overwrites
+	 * the previous AHardwareBuffer on both Adreno and Mali. Recreate a fresh
+	 * independent GL texture handle and storage before PBO upload. */
+	if (tex2d->ahb_bound) {
+		GLuint fresh = 0;
+		if (!gl_gen_textures(1, &fresh))
+			goto failed;
+		gl_delete_textures(1, &tex2d->base.texture);
+		tex2d->base.texture = fresh;
+		tex2d->ahb_bound = false;
+		if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
+			goto failed;
+		glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0,
+			     tex->gl_format, tex->gl_type, 0);
+		if (!gl_success("glTexImage2D"))
+			goto failed;
+		uint32_t num_levels = tex->levels ? tex->levels : gs_get_total_levels(tex2d->width, tex2d->height, 1);
+		gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, num_levels - 1);
+	} else {
+		if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
+			goto failed;
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex2d->width, tex2d->height, tex->gl_format, tex->gl_type, 0);
+		if (!gl_success("glTexSubImage2D"))
+			goto failed;
+	}
+#else
 	if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
 		goto failed;
 
-#if defined(__ANDROID__)
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex2d->width, tex2d->height, tex->gl_format, tex->gl_type, 0);
-	if (!gl_success("glTexSubImage2D"))
-		goto failed;
-#else
 	glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0, tex->gl_format,
 		     tex->gl_type, 0);
 	if (!gl_success("glTexImage2D"))

@@ -2026,6 +2026,7 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		tex2d->ahb_unsupported = true;
 		return false;
 	}
+	tex2d->ahb_bound = true;
 	if (!c->logged_active) {
 		c->logged_active = true;
 		blog(LOG_INFO, "Android interop: AHardwareBuffer->GL_TEXTURE_2D zero-copy active (%ux%u)",
@@ -2062,4 +2063,19 @@ int device_android_create_native_fence_fd(void)
 	int fd = s_dup_fence_fd(display, sync);
 	s_destroy_sync(display, sync);
 	return fd == EGL_NO_NATIVE_FENCE_FD_ANDROID ? -1 : fd;
+}
+
+void device_android_texture_disable_ahb(gs_texture_t *tex)
+{
+	if (!tex || tex->type != GS_TEXTURE_2D)
+		return;
+	struct gs_texture_2d *tex2d = (struct gs_texture_2d *)tex;
+	if (!tex2d->ahb_unsupported) {
+		blog(LOG_WARNING,
+		     "Android interop: native fence unavailable for AHB->GL_TEXTURE_2D; synchronizing once and "
+		     "falling back to PBO");
+		tex2d->ahb_unsupported = true;
+	}
+	/* Ensure GPU sampling of the current AHB has finished before CPU re-lock. */
+	glFinish();
 }

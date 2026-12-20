@@ -1617,6 +1617,14 @@ int gs_android_create_native_fence_fd(void)
 		return -1;
 	return thread_graphics->exports.device_android_create_native_fence_fd();
 }
+
+void gs_android_texture_disable_ahb(gs_texture_t *tex)
+{
+	if (!tex || !gs_valid("gs_android_texture_disable_ahb"))
+		return;
+	if (thread_graphics->exports.device_android_texture_disable_ahb)
+		thread_graphics->exports.device_android_texture_disable_ahb(tex);
+}
 #endif
 
 #ifdef __ANDROID__

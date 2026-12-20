@@ -696,6 +696,7 @@ struct gs_texture_2d {
 	uint8_t *rb_swap_buf;
 	size_t rb_swap_size;
 	void *ahb_cache;
+	bool ahb_bound;
 	bool ahb_unsupported;
 #else
 	GLuint unpack_buffer;

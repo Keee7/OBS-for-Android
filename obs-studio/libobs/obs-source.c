@@ -2299,14 +2299,14 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	return source->async_textures[0] != NULL;
 }
 
-static void upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_source_frame *frame)
+static bool upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_source_frame *frame)
 {
 #ifdef __ANDROID__
 	gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
 	if (frame->android_ahb && tex[0] && !tex[1]) {
 		if (gs_android_texture_bind_hardware_buffer(tex[0], frame->android_ahb)) {
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-			return;
+			return true;
 		}
 		void *vaddr = NULL;
 		if (AHardwareBuffer_lock((AHardwareBuffer *)frame->android_ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
@@ -2316,7 +2316,7 @@ static void upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_
 			AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
 		}
 		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-		return;
+		return false;
 	}
 #endif
 	switch (get_convert_type(frame->format, frame->full_range, frame->trc)) {
@@ -2353,6 +2353,7 @@ static void upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_
 #ifdef __ANDROID__
 	gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
 #endif
+	return false;
 }
 
 static const char *select_conversion_technique(enum video_format format, bool full_range, uint8_t trc)
@@ -2542,7 +2543,8 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 
 	gs_texrender_reset(texrender);
 
-	upload_raw_frame(tex, frame);
+	const bool used_ahb_bind = upload_raw_frame(tex, frame);
+	UNUSED_PARAMETER(used_ahb_bind);
 
 	uint32_t cx = source->async_width;
 	uint32_t cy = source->async_height;
@@ -2620,13 +2622,17 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 
 		gs_texrender_end(texrender);
 #ifdef __ANDROID__
-		if (frame->android_ahb) {
+		if (used_ahb_bind && frame->android_ahb) {
 			struct obs_source_frame *mut = (struct obs_source_frame *)frame;
 			if (mut->android_ahb_fence_fd >= 0) {
 				close(mut->android_ahb_fence_fd);
 				mut->android_ahb_fence_fd = -1;
 			}
-			mut->android_ahb_fence_fd = gs_android_create_native_fence_fd();
+			const int fd = gs_android_create_native_fence_fd();
+			if (fd >= 0)
+				mut->android_ahb_fence_fd = fd;
+			else
+				gs_android_texture_disable_ahb(tex[0]);
 		}
 #endif
 	}
@@ -3818,6 +3824,12 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 
 	for (size_t i = 0; i < source->async_cache.num; i++) {
 		struct async_frame *af = &source->async_cache.array[i];
+#ifdef __ANDROID__
+		/* Never hand an AHB-backed frame (whose CPU data[0] is NULL when unlocked)
+		 * to the legacy CPU copy_frame_data() path. */
+		if (af->frame && af->frame->android_ahb)
+			continue;
+#endif
 		if (!af->used) {
 			new_frame = af->frame;
 			new_frame->format = format;

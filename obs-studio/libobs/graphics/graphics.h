@@ -382,6 +382,8 @@ EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *t
 EXPORT bool gs_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *ahardware_buffer);
 /* Create and duplicate an EGL native fence fd for the current GL command stream (-1 if unavailable). */
 EXPORT int gs_android_create_native_fence_fd(void);
+/* Emergency sync + circuit breaker when native fence creation fails on an AHB-bound texture. */
+EXPORT void gs_android_texture_disable_ahb(gs_texture_t *tex);
 
 /* Result of the most recent gs_present() until the next one. */
 enum gs_android_present_status {
