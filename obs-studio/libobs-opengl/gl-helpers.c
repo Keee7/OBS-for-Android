@@ -20,9 +20,32 @@
 #include <string.h>
 
 #if defined(__ANDROID__)
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 void gl_swap_rb_bgra(uint8_t *dst, const uint8_t *src, size_t px_count)
 {
-	for (size_t i = 0; i < px_count; i++) {
+	size_t i = 0;
+#if defined(__aarch64__)
+	static const uint8_t k_idx[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+	const uint8x16_t idx = vld1q_u8(k_idx);
+	for (; i + 16 <= px_count; i += 16) {
+		uint8x16_t v0 = vld1q_u8(src + (i + 0) * 4);
+		uint8x16_t v1 = vld1q_u8(src + (i + 4) * 4);
+		uint8x16_t v2 = vld1q_u8(src + (i + 8) * 4);
+		uint8x16_t v3 = vld1q_u8(src + (i + 12) * 4);
+		vst1q_u8(dst + (i + 0) * 4, vqtbl1q_u8(v0, idx));
+		vst1q_u8(dst + (i + 4) * 4, vqtbl1q_u8(v1, idx));
+		vst1q_u8(dst + (i + 8) * 4, vqtbl1q_u8(v2, idx));
+		vst1q_u8(dst + (i + 12) * 4, vqtbl1q_u8(v3, idx));
+	}
+	for (; i + 4 <= px_count; i += 4) {
+		uint8x16_t v = vld1q_u8(src + i * 4);
+		vst1q_u8(dst + i * 4, vqtbl1q_u8(v, idx));
+	}
+#endif
+	for (; i < px_count; i++) {
 		const uint8_t b = src[i * 4 + 0];
 		const uint8_t r = src[i * 4 + 2];
 		dst[i * 4 + 0] = r;

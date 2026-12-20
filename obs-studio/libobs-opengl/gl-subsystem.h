@@ -686,6 +686,10 @@ struct gs_texture_2d {
 	uint32_t height;
 	bool gen_mipmaps;
 	GLuint unpack_buffer;
+#if defined(__ANDROID__)
+	uint8_t *rb_swap_buf;
+	size_t rb_swap_size;
+#endif
 };
 
 struct gs_texture_3d {

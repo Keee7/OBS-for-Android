@@ -163,6 +163,13 @@ void gs_texture_destroy(gs_texture_t *tex)
 			struct gs_texture_2d *tex2d = (struct gs_texture_2d *)tex;
 			if (tex2d->unpack_buffer)
 				gl_delete_buffers(1, &tex2d->unpack_buffer);
+#if defined(__ANDROID__)
+			if (tex2d->rb_swap_buf) {
+				bfree(tex2d->rb_swap_buf);
+				tex2d->rb_swap_buf = NULL;
+				tex2d->rb_swap_size = 0;
+			}
+#endif
 		} else if (tex->type == GS_TEXTURE_3D) {
 			struct gs_texture_3d *tex3d = (struct gs_texture_3d *)tex;
 			if (tex3d->unpack_buffer)
@@ -214,6 +221,28 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 		goto fail;
 	}
 
+	*linesize = tex2d->width * gs_get_format_bpp(tex->format) / 8;
+	*linesize = (*linesize + 3) & 0xFFFFFFFC;
+
+#if defined(__ANDROID__)
+	/* BGRA 纹理在 Android GLES 上需要 R/B 换序后再传给 GL_RGBA。
+	 * 避免把 GPU PBO 以 GL_READ_WRITE 映射回 CPU（读取非缓存 GPU 内存极慢，
+	 * 1080p YUYV 每帧 4.15MB 会吃掉 ~6ms）：map 阶段先返回可缓存的 CPU 暂存区，
+	 * unmap 时再用 NEON 边换序边单向写入 GL_WRITE_ONLY PBO。 */
+	if (gs_format_needs_rb_swap(tex->format)) {
+		const size_t total = (size_t)(*linesize) * (size_t)tex2d->height;
+		if (!tex2d->rb_swap_buf || tex2d->rb_swap_size != total) {
+			bfree(tex2d->rb_swap_buf);
+			tex2d->rb_swap_buf = bmalloc(total);
+			tex2d->rb_swap_size = tex2d->rb_swap_buf ? total : 0;
+		}
+		if (!tex2d->rb_swap_buf)
+			goto fail;
+		*ptr = tex2d->rb_swap_buf;
+		return true;
+	}
+#endif
+
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto fail;
 
@@ -222,9 +251,6 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 		goto fail;
 
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-	*linesize = tex2d->width * gs_get_format_bpp(tex->format) / 8;
-	*linesize = (*linesize + 3) & 0xFFFFFFFC;
 	return true;
 
 fail:
@@ -241,49 +267,42 @@ void gs_texture_unmap(gs_texture_t *tex)
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto failed;
 
+#if defined(__ANDROID__)
+	if (gs_format_needs_rb_swap(tex->format) && tex2d->rb_swap_buf && tex2d->rb_swap_size > 0) {
+		uint8_t *dst = gl_map_buffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
+		if (!dst || !gl_success("glMapBuffer")) {
+			if (dst)
+				glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+			goto failed;
+		}
+		gl_swap_rb_bgra(dst, tex2d->rb_swap_buf, tex2d->rb_swap_size / 4);
+		glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+		if (!gl_success("glUnmapBuffer"))
+			goto failed;
+	} else {
+		glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+		if (!gl_success("glUnmapBuffer"))
+			goto failed;
+	}
+#else
 	glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
 	if (!gl_success("glUnmapBuffer"))
 		goto failed;
+#endif
 
 	if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
 		goto failed;
 
 #if defined(__ANDROID__)
-	/* 上面那次 glUnmapBuffer 之后数据已在 buffer 对象里；BGRA 系的外部格式换成了
-	 * GL_RGBA（见 gl-subsystem.h 的 convert_gs_upload_format），所以这里要原地把
-	 * 已经写进 unpack buffer 的字节换序，否则 R/B 会反。这条路径不经过 gl_init_face，
-	 * 换序必须单独补一次。 */
-	if (gs_format_needs_rb_swap(tex->format)) {
-		uint8_t *px = gl_map_buffer(GL_PIXEL_UNPACK_BUFFER, GL_READ_WRITE);
-		GLint buf_size = 0;
-
-		if (!px) {
-			gl_success("glMapBuffer");
-			goto failed;
-		}
-		if (!gl_success("glMapBuffer")) {
-			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-			goto failed;
-		}
-
-		glGetBufferParameteriv(GL_PIXEL_UNPACK_BUFFER, GL_BUFFER_SIZE, &buf_size);
-		if (buf_size <= 0) {
-			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-			goto failed;
-		}
-
-		gl_swap_rb_bgra(px, px, (size_t)buf_size / 4);
-
-		glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-		if (!gl_success("glUnmapBuffer"))
-			goto failed;
-	}
-#endif
-
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex2d->width, tex2d->height, tex->gl_format, tex->gl_type, 0);
+	if (!gl_success("glTexSubImage2D"))
+		goto failed;
+#else
 	glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0, tex->gl_format,
 		     tex->gl_type, 0);
 	if (!gl_success("glTexImage2D"))
 		goto failed;
+#endif
 
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
 	gl_bind_texture(GL_TEXTURE_2D, 0);
