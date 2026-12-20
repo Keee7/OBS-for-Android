@@ -679,6 +679,14 @@ struct os_inhibit_info {
 
 os_inhibit_t *os_inhibit_sleep_create(const char *reason)
 {
+#ifdef __ANDROID__
+	/* Android handles sleep inhibition natively via ObsForegroundService
+	 * (PARTIAL_WAKE_LOCK) and FLAG_KEEP_SCREEN_ON. Spawning Linux desktop
+	 * `xdg-screensaver` every 30 s via posix_spawnp stalls USB/UVC/render
+	 * threads for ~25-31 ms on Android. */
+	UNUSED_PARAMETER(reason);
+	return NULL;
+#else
 	struct os_inhibit_info *info = bzalloc(sizeof(*info));
 	sigset_t set;
 
@@ -710,6 +718,7 @@ os_inhibit_t *os_inhibit_sleep_create(const char *reason)
 
 	info->reason = bstrdup(reason);
 	return info;
+#endif
 }
 
 extern char **environ;
