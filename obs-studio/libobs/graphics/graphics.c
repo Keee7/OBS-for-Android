@@ -1517,6 +1517,26 @@ gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width
 	return thread_graphics->exports.device_android_external_texture_create(thread_graphics->device, width, height);
 }
 
+gs_android_external_texture_t *gs_android_external_texture_create_ex(uint32_t width, uint32_t height,
+								     enum gs_color_format format)
+{
+	if (!gs_valid("gs_android_external_texture_create_ex") || !width || !height)
+		return NULL;
+	return thread_graphics->exports.device_android_external_texture_create_ex(thread_graphics->device, width, height,
+										format);
+}
+
+void gs_android_external_texture_set_color_params(gs_android_external_texture_t *texture,
+						  enum gs_android_external_color_mode mode,
+						  float max_over_sdr_white_nits, float hlg_exponent, float hdr_lw,
+						  float hdr_lmax)
+{
+	if (!texture || !gs_valid("gs_android_external_texture_set_color_params"))
+		return;
+	thread_graphics->exports.device_android_external_texture_set_color_params(
+		texture, mode, max_over_sdr_white_nits, hlg_exponent, hdr_lw, hdr_lmax);
+}
+
 uint32_t gs_android_external_texture_get_id(gs_android_external_texture_t *texture)
 {
 	if (!texture || !gs_valid("gs_android_external_texture_get_id"))

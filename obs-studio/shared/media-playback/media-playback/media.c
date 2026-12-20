@@ -469,11 +469,21 @@ void mp_media_next_video(mp_media_t *m, bool preload)
 
 #ifdef __ANDROID__
 	if (d->android_surface && f->format == AV_PIX_FMT_MEDIACODEC) {
-		new_space = convert_color_space(f->colorspace, f->color_trc, f->color_primaries);
-		new_range = m->force_range == VIDEO_RANGE_DEFAULT ? convert_color_range(f->color_range)
-								  : m->force_range;
+		const AVCodecParameters *cp = d->stream ? d->stream->codecpar : NULL;
+		const enum AVColorSpace av_spc =
+			(f->colorspace != AVCOL_SPC_UNSPECIFIED || !cp) ? f->colorspace : cp->color_space;
+		const enum AVColorTransferCharacteristic av_trc =
+			(f->color_trc != AVCOL_TRC_UNSPECIFIED || !cp) ? f->color_trc : cp->color_trc;
+		const enum AVColorPrimaries av_pri =
+			(f->color_primaries != AVCOL_PRI_UNSPECIFIED || !cp) ? f->color_primaries : cp->color_primaries;
+		const enum AVColorRange av_rng =
+			(f->color_range != AVCOL_RANGE_UNSPECIFIED || !cp) ? f->color_range : cp->color_range;
+		const bool is_bt2020 = av_spc == AVCOL_SPC_BT2020_NCL || av_spc == AVCOL_SPC_BT2020_CL ||
+				       av_pri == AVCOL_PRI_BT2020;
+		new_space = convert_color_space(av_spc, av_trc, av_pri);
+		new_range = m->force_range == VIDEO_RANGE_DEFAULT ? convert_color_range(av_rng) : m->force_range;
 		enum video_trc trc = VIDEO_TRC_DEFAULT;
-		switch (f->color_trc) {
+		switch (av_trc) {
 		case AVCOL_TRC_BT709:
 		case AVCOL_TRC_GAMMA22:
 		case AVCOL_TRC_GAMMA28:
@@ -499,19 +509,16 @@ void mp_media_next_video(mp_media_t *m, bool preload)
 		AVMediaCodecBuffer *mc_buf = (AVMediaCodecBuffer *)f->data[3];
 		int v_width = f->width;
 		int v_height = f->height;
-		const bool is_hdr_surface = new_space == VIDEO_CS_2100_PQ || new_space == VIDEO_CS_2100_HLG ||
-					    trc == VIDEO_TRC_PQ || trc == VIDEO_TRC_HLG;
-		const int rel = mc_buf ? av_mediacodec_release_buffer(mc_buf, is_hdr_surface ? 0 : 1)
+		const bool full_range_fallback = (new_range == VIDEO_RANGE_FULL);
+		const int rel = mc_buf ? av_mediacodec_release_buffer(mc_buf, full_range_fallback ? 0 : 1)
 				       : AVERROR_INVALIDDATA;
 		av_frame_unref(f);
 		if (preload)
 			d->frame_ready = false;
-		if (is_hdr_surface) {
+		if (full_range_fallback) {
+			blog(LOG_INFO, "MP: full-range video on MediaCodec Surface; falling back to ByteBuffer decode");
 			if (m->v_gpu_fail_cb)
 				m->v_gpu_fail_cb(m->opaque);
-			else if (m->v_gpu_cb)
-				m->v_gpu_cb(m->opaque, (uint32_t)v_width, (uint32_t)v_height, new_space, new_range,
-					    trc, preload);
 			return;
 		}
 		if (rel < 0) {
@@ -522,7 +529,7 @@ void mp_media_next_video(mp_media_t *m, bool preload)
 		}
 		if (m->v_gpu_cb)
 			m->v_gpu_cb(m->opaque, (uint32_t)v_width, (uint32_t)v_height, new_space, new_range, trc,
-				    preload);
+				    is_bt2020, d->android_high_bit_depth, d->max_luminance, preload);
 		return;
 	}
 #endif

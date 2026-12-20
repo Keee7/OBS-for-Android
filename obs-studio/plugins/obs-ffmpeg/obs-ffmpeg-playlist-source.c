@@ -385,7 +385,7 @@ static bool is_local_media_path(const char *path)
 }
 
 #ifdef __ANDROID__
-static void *acquire_playlist_native_window(void *opaque, int width, int height)
+static void *acquire_playlist_native_window(void *opaque, int width, int height, int32_t dataspace)
 {
 	struct ffmpeg_playlist_source *s = opaque;
 	const int w = width > 0 ? width : 1920;
@@ -399,7 +399,7 @@ static void *acquire_playlist_native_window(void *opaque, int width, int height)
 		return NULL;
 	}
 	const enum android_gpu_window_result res =
-		android_gpu_surface_acquire_window_locked(&s->gpu, width, height, &status);
+		android_gpu_surface_acquire_window_locked(&s->gpu, width, height, dataspace, &status);
 	ANativeWindow *win = (res == ANDROID_GPU_WINDOW_OK) ? s->gpu.window : NULL;
 	const size_t item = s->gpu_attempt_item;
 	pthread_mutex_unlock(&s->gpu_mx);
@@ -446,23 +446,20 @@ static void on_playlist_gpu_fail(void *opaque)
 }
 
 static void on_playlist_gpu_frame(void *opaque, uint32_t width, uint32_t height, enum video_colorspace space,
-				  enum video_range_type range, enum video_trc trc, bool preload)
+				  enum video_range_type range, enum video_trc trc, bool is_bt2020, bool high_bit_depth,
+				  uint16_t max_luminance, bool preload)
 {
 	struct ffmpeg_playlist_source *s = opaque;
-	UNUSED_PARAMETER(range);
 	UNUSED_PARAMETER(preload);
 
 	if (os_atomic_load_bool(&s->gpu_attempt_closing))
 		return;
-	if (space == VIDEO_CS_2100_PQ || space == VIDEO_CS_2100_HLG || trc == VIDEO_TRC_PQ || trc == VIDEO_TRC_HLG) {
-		on_playlist_gpu_fail(s);
-		return;
-	}
 
 	const uint64_t now_ns = os_gettime_ns();
 	pthread_mutex_lock(&s->gpu_mx);
 	if (!os_atomic_load_bool(&s->gpu_attempt_closing) && s->gpu_attempt_surface_requested) {
-		android_gpu_surface_note_frame_locked(&s->gpu, width, height, now_ns);
+		android_gpu_surface_note_frame_locked(&s->gpu, width, height, space, range, trc, is_bt2020,
+						      high_bit_depth, max_luminance, now_ns);
 		os_atomic_set_bool(&s->gpu_cpu_fallback_log_pending, false);
 		os_atomic_set_long(&s->gpu_active, 1);
 		os_atomic_set_long(&s->cpu_width, 0);
@@ -1223,9 +1220,10 @@ static void playlist_render(void *data, gs_effect_t *effect)
 			gs_texture_t *held = (!s->gpu.cleared && s->gpu.image) ? s->gpu.image : NULL;
 			const uint32_t held_w = s->gpu.tex_width;
 			const uint32_t held_h = s->gpu.tex_height;
+			const enum gs_color_space held_cs = s->gpu.color_space;
 			pthread_mutex_unlock(&s->gpu_mx);
 			if (held && held_w && held_h)
-				android_gpu_surface_draw_texture(held, held_w, held_h);
+				android_gpu_surface_draw_texture(held, held_w, held_h, held_cs);
 			return;
 		}
 
@@ -1280,6 +1278,7 @@ static void playlist_render(void *data, gs_effect_t *effect)
 	gs_texture_t *tex = rr.texture;
 	const uint32_t draw_w = rr.draw_w;
 	const uint32_t draw_h = rr.draw_h;
+	const enum gs_color_space draw_cs = rr.color_space;
 	const bool can_draw = rr.drawable;
 	const size_t item = s->gpu_attempt_item;
 	pthread_mutex_unlock(&s->gpu_mx);
@@ -1291,7 +1290,17 @@ static void playlist_render(void *data, gs_effect_t *effect)
 		PL_LOG(LOG_INFO, "Android playlist item %zu: surface GPU render active (%ux%u)", item + 1,
 		       draw_w, draw_h);
 	if (can_draw)
-		android_gpu_surface_draw_texture(tex, draw_w, draw_h);
+		android_gpu_surface_draw_texture(tex, draw_w, draw_h, draw_cs);
+}
+
+static enum gs_color_space playlist_get_color_space(void *data, size_t count,
+						    const enum gs_color_space *preferred_spaces)
+{
+	struct ffmpeg_playlist_source *s = data;
+	pthread_mutex_lock(&s->gpu_mx);
+	const enum gs_color_space src_space = s->gpu.color_space;
+	pthread_mutex_unlock(&s->gpu_mx);
+	return android_gpu_surface_get_color_space(src_space, count, preferred_spaces);
 }
 #endif
 
@@ -1313,6 +1322,7 @@ struct obs_source_info ffmpeg_playlist_source = {
 	.video_tick = playlist_tick,
 #ifdef __ANDROID__
 	.video_render = playlist_render,
+	.video_get_color_space = playlist_get_color_space,
 	.get_width = playlist_get_width,
 	.get_height = playlist_get_height,
 #endif

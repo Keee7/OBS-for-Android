@@ -2,17 +2,77 @@
 
 #ifdef __ANDROID__
 
+#include <dlfcn.h>
 #include <inttypes.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <android/hardware_buffer.h>
 #include <obs-module.h>
 #include <util/platform.h>
 
 #include <media/NdkMediaError.h>
 
 #include "android-gpu-surface.h"
+
+typedef media_status_t (*pfn_aimage_get_dataspace_t)(const AImage *image, int32_t *dataSpace);
+typedef media_status_t (*pfn_aimagereader_new_with_dataspace_t)(int32_t width, int32_t height, uint64_t usage,
+								int32_t maxImages, uint32_t hardwareBufferFormat,
+								int32_t dataSpace, AImageReader **reader);
+
+static pthread_once_t ndk_dataspace_once = PTHREAD_ONCE_INIT;
+static pfn_aimage_get_dataspace_t pfn_aimage_get_dataspace = NULL;
+static pfn_aimagereader_new_with_dataspace_t pfn_aimagereader_new_with_dataspace = NULL;
+
+static void resolve_ndk_dataspace_apis(void)
+{
+	pfn_aimage_get_dataspace = (pfn_aimage_get_dataspace_t)dlsym(RTLD_DEFAULT, "AImage_getDataSpace");
+	pfn_aimagereader_new_with_dataspace =
+		(pfn_aimagereader_new_with_dataspace_t)dlsym(RTLD_DEFAULT, "AImageReader_newWithDataSpace");
+}
+
+static int32_t query_aimage_dataspace(const AImage *image, int *out_status)
+{
+	pthread_once(&ndk_dataspace_once, resolve_ndk_dataspace_apis);
+	pfn_aimage_get_dataspace_t fn = pfn_aimage_get_dataspace;
+	int32_t ds = 0;
+	if (!fn || !image) {
+		if (out_status)
+			*out_status = -1;
+		return 0;
+	}
+	const media_status_t st = fn(image, &ds);
+	if (out_status)
+		*out_status = (int)st;
+	return (st == AMEDIA_OK) ? ds : 0;
+}
+
+static media_status_t create_image_reader_with_dataspace(int32_t w, int32_t h, int32_t dataspace,
+							 AImageReader **out_reader, bool *used_dataspace_api)
+{
+	pthread_once(&ndk_dataspace_once, resolve_ndk_dataspace_apis);
+	pfn_aimagereader_new_with_dataspace_t fn = pfn_aimagereader_new_with_dataspace;
+	if (used_dataspace_api)
+		*used_dataspace_api = false;
+	if (fn && dataspace != 0) {
+		/* AIMAGE_FORMAT_PRIVATE == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED (0x22). */
+		const media_status_t st = fn(w, h, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
+					     (uint32_t)AIMAGE_FORMAT_PRIVATE, dataspace, out_reader);
+		if (st == AMEDIA_OK && *out_reader) {
+			if (used_dataspace_api)
+				*used_dataspace_api = true;
+			return AMEDIA_OK;
+		}
+		blog(LOG_WARNING, "AImageReader_newWithDataSpace(%dx%d, ds=0x%x) failed (%d); falling back to newWithUsage",
+		     w, h, (unsigned int)dataspace, (int)st);
+		*out_reader = NULL;
+	}
+	return AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
+					 out_reader);
+}
 
 bool android_gpu_surface_host_supported(void)
 {
@@ -79,6 +139,7 @@ void android_gpu_surface_destroy(struct android_gpu_surface *g, pthread_mutex_t 
 	g->image = NULL;
 	g->tex_width = 0;
 	g->tex_height = 0;
+	g->tex_format = GS_UNKNOWN;
 	pthread_mutex_unlock(mx);
 	if (ext)
 		gs_android_external_texture_destroy(ext);
@@ -92,6 +153,12 @@ void android_gpu_surface_destroy(struct android_gpu_surface *g, pthread_mutex_t 
 	g->window = NULL;
 	g->width = 0;
 	g->height = 0;
+	g->color_space = GS_CS_SRGB;
+	g->color_mode = GS_ANDROID_EXT_COLOR_SRGB;
+	g->requested_dataspace = 0;
+	g->max_luminance = 0;
+	g->full_range = false;
+	g->color_logged = false;
 	g->cleared = false;
 	android_surface_health_reset(&g->health);
 	memset(&g->counts, 0, sizeof(g->counts));
@@ -99,7 +166,8 @@ void android_gpu_surface_destroy(struct android_gpu_surface *g, pthread_mutex_t 
 }
 
 enum android_gpu_window_result android_gpu_surface_acquire_window_locked(struct android_gpu_surface *g, int width,
-									  int height, int *api_status)
+									  int height, int32_t dataspace,
+									  int *api_status)
 {
 	const int w = width > 0 ? width : 1920;
 	const int h = height > 0 ? height : 1080;
@@ -107,9 +175,8 @@ enum android_gpu_window_result android_gpu_surface_acquire_window_locked(struct 
 		*api_status = 0;
 
 	if (!g->reader) {
-		media_status_t st = AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE,
-							      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
-							      &g->reader);
+		bool used_ds_api = false;
+		media_status_t st = create_image_reader_with_dataspace(w, h, dataspace, &g->reader, &used_ds_api);
 		if (st != AMEDIA_OK || !g->reader) {
 			if (api_status)
 				*api_status = (int)st;
@@ -123,6 +190,10 @@ enum android_gpu_window_result android_gpu_surface_acquire_window_locked(struct 
 			g->window = NULL;
 			return ANDROID_GPU_WINDOW_GET_WINDOW_FAILED;
 		}
+		g->requested_dataspace = used_ds_api ? dataspace : 0;
+		g->color_logged = false;
+		blog(LOG_INFO, "Android GPU Surface reader created: %dx%d dataspace=0x%x (newWithDataSpace=%s)", w, h,
+		     (unsigned int)dataspace, used_ds_api ? "yes" : "no");
 		android_surface_health_reset(&g->health);
 	}
 	return ANDROID_GPU_WINDOW_OK;
@@ -139,10 +210,31 @@ void android_gpu_surface_release_window_locked(struct android_gpu_surface *g)
 }
 
 void android_gpu_surface_note_frame_locked(struct android_gpu_surface *g, uint32_t width, uint32_t height,
-					   uint64_t now_ns)
+					   enum video_colorspace space, enum video_range_type range,
+					   enum video_trc trc, bool is_bt2020, bool high_bit_depth,
+					   uint16_t max_luminance, uint64_t now_ns)
 {
+	UNUSED_PARAMETER(space);
 	g->width = width;
 	g->height = height;
+	g->max_luminance = max_luminance;
+	g->full_range = (range == VIDEO_RANGE_FULL);
+	if (trc == VIDEO_TRC_PQ) {
+		g->color_mode = GS_ANDROID_EXT_COLOR_PQ_16F;
+		g->color_space = GS_CS_709_EXTENDED;
+	} else if (trc == VIDEO_TRC_HLG) {
+		g->color_mode = GS_ANDROID_EXT_COLOR_HLG_16F;
+		g->color_space = GS_CS_709_EXTENDED;
+	} else if (is_bt2020) {
+		g->color_mode = GS_ANDROID_EXT_COLOR_BT2020_SDR_16F;
+		g->color_space = GS_CS_SRGB_16F;
+	} else if (high_bit_depth) {
+		g->color_mode = GS_ANDROID_EXT_COLOR_SDR_16F;
+		g->color_space = GS_CS_SRGB_16F;
+	} else {
+		g->color_mode = GS_ANDROID_EXT_COLOR_SRGB;
+		g->color_space = GS_CS_SRGB;
+	}
 	g->cleared = false;
 	g->counts.submits++;
 	android_surface_health_on_submit(&g->health, now_ns);
@@ -210,15 +302,19 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 			g->counts.last_crop = crop;
 			const uint32_t vis_w = (uint32_t)(crop.right - crop.left);
 			const uint32_t vis_h = (uint32_t)(crop.bottom - crop.top);
-			if (g->external && (g->tex_width != vis_w || g->tex_height != vis_h)) {
+			const enum gs_color_format desired_format =
+				(g->color_mode == GS_ANDROID_EXT_COLOR_SRGB) ? GS_RGBA : GS_RGBA16F;
+			if (g->external &&
+			    (g->tex_width != vis_w || g->tex_height != vis_h || g->tex_format != desired_format)) {
 				gs_android_external_texture_t *replacement =
-					gs_android_external_texture_create(vis_w, vis_h);
+					gs_android_external_texture_create_ex(vis_w, vis_h, desired_format);
 				if (replacement) {
 					gs_android_external_texture_destroy(g->external);
 					g->external = replacement;
 					g->image = NULL;
 					g->tex_width = vis_w;
 					g->tex_height = vis_h;
+					g->tex_format = desired_format;
 					g->counts.tex_recreates++;
 				} else {
 					out->log_event = ANDROID_GPU_EVENT_TEX_RESIZE_FAIL;
@@ -229,9 +325,10 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 				}
 			}
 			if (!gpu_failed && !g->external) {
-				g->external = gs_android_external_texture_create(vis_w, vis_h);
+				g->external = gs_android_external_texture_create_ex(vis_w, vis_h, desired_format);
 				g->tex_width = g->external ? vis_w : 0;
 				g->tex_height = g->external ? vis_h : 0;
+				g->tex_format = g->external ? desired_format : GS_UNKNOWN;
 				if (g->external) {
 					g->counts.tex_recreates++;
 				} else {
@@ -240,6 +337,34 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 					out->vis_h = vis_h;
 					gpu_failed = true;
 					fail_reason = "tex-create-fail";
+				}
+			}
+			if (!gpu_failed && g->external && desired_format == GS_RGBA16F) {
+				const float sdr_white = obs_get_video_sdr_white_level();
+				const float hdr_peak = obs_get_video_hdr_nominal_peak_level();
+				float hlg_peak = hdr_peak > 1000.0f ? 1000.0f : hdr_peak;
+				if (hlg_peak < 1.0f)
+					hlg_peak = 1000.0f;
+				const float max_nits =
+					(g->color_mode == GS_ANDROID_EXT_COLOR_HLG_16F) ? hlg_peak : 10000.0f;
+				const float max_over_sdr =
+					(sdr_white > 0.0f) ? (max_nits / sdr_white) : (max_nits / 300.0f);
+				const float hlg_exp = 0.2f + (0.42f * log10f(hlg_peak / 1000.0f));
+				gs_android_external_texture_set_color_params(
+					g->external, g->color_mode, max_over_sdr, hlg_exp, (float)g->max_luminance,
+					hdr_peak);
+				if (!g->color_logged) {
+					g->color_logged = true;
+					AHardwareBuffer_Desc desc = {0};
+					AHardwareBuffer_describe(hb, &desc);
+					int ds_st = 0;
+					const int32_t ds = query_aimage_dataspace(new_img, &ds_st);
+					blog(LOG_INFO,
+					     "Android GPU Surface 10-bit/HDR active: mode=%d cs=%d full=%d %ux%u buf_fmt=%u req_ds=0x%x img_ds=0x%x(st=%d) max_lum=%u sdr_white=%.0f hdr_peak=%.0f",
+					     (int)g->color_mode, (int)g->color_space, g->full_range ? 1 : 0, vis_w,
+					     vis_h, desc.format, (unsigned int)g->requested_dataspace,
+					     (unsigned int)ds, ds_st, (unsigned int)g->max_luminance, sdr_white,
+					     hdr_peak);
 				}
 			}
 			if (!gpu_failed && g->external && gs_android_external_texture_set_buffer(g->external, hb)) {
@@ -308,6 +433,7 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 	out->texture = g->image;
 	out->draw_w = g->tex_width;
 	out->draw_h = g->tex_height;
+	out->color_space = g->color_space;
 	out->drawable = g->image && g->tex_width && g->tex_height;
 }
 
@@ -395,7 +521,7 @@ bool android_gpu_surface_stage_and_emit(struct android_gpu_surface *g, pthread_m
 
 	obs_enter_graphics();
 	pthread_mutex_lock(mx);
-	if (g->image && !g->cleared && g->tex_width > 0 && g->tex_height > 0) {
+	if (g->image && !g->cleared && g->tex_width > 0 && g->tex_height > 0 && g->tex_format == GS_RGBA) {
 		w = g->tex_width;
 		h = g->tex_height;
 		stage = gs_stagesurface_create(w, h, GS_RGBA);
@@ -426,13 +552,83 @@ bool android_gpu_surface_stage_and_emit(struct android_gpu_surface *g, pthread_m
 	return staged;
 }
 
-void android_gpu_surface_draw_texture(gs_texture_t *tex, uint32_t width, uint32_t height)
+enum gs_color_space android_gpu_surface_get_color_space(enum gs_color_space source_space, size_t count,
+							const enum gs_color_space *preferred_spaces)
+{
+	enum gs_color_space space = source_space;
+	for (size_t i = 0; i < count; ++i) {
+		space = preferred_spaces[i];
+		if (space == source_space)
+			break;
+	}
+	return space;
+}
+
+void android_gpu_surface_draw_texture(gs_texture_t *tex, uint32_t width, uint32_t height,
+				      enum gs_color_space source_space)
 {
 	if (!tex || !width || !height)
 		return;
-	const bool prev_linear = gs_set_linear_srgb(false);
+	const enum gs_color_space current_space = gs_get_color_space();
+	const char *tech_name = "Draw";
+	float multiplier = 1.0f;
+	bool linear_srgb = false;
+
+	switch (source_space) {
+	case GS_CS_SRGB:
+		linear_srgb = (current_space != GS_CS_SRGB);
+		if (current_space == GS_CS_709_SCRGB) {
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+		}
+		break;
+	case GS_CS_SRGB_16F:
+		if (current_space == GS_CS_SRGB) {
+			linear_srgb = true;
+		} else if (current_space == GS_CS_709_SCRGB) {
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+		}
+		break;
+	case GS_CS_709_EXTENDED:
+		switch (current_space) {
+		case GS_CS_SRGB:
+		case GS_CS_SRGB_16F:
+			tech_name = "DrawTonemap";
+			linear_srgb = true;
+			break;
+		case GS_CS_709_SCRGB:
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+			break;
+		case GS_CS_709_EXTENDED:
+			break;
+		}
+		break;
+	case GS_CS_709_SCRGB:
+		switch (current_space) {
+		case GS_CS_SRGB:
+		case GS_CS_SRGB_16F:
+			tech_name = "DrawMultiplyTonemap";
+			multiplier = 80.0f / obs_get_video_sdr_white_level();
+			linear_srgb = true;
+			break;
+		case GS_CS_709_EXTENDED:
+			tech_name = "DrawMultiply";
+			multiplier = 80.0f / obs_get_video_sdr_white_level();
+			break;
+		case GS_CS_709_SCRGB:
+			break;
+		}
+		break;
+	}
+
+	const bool prev_linear = gs_set_linear_srgb(linear_srgb);
 	gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	while (gs_effect_loop(draw, "Draw"))
+	gs_eparam_t *mult_param = gs_effect_get_param_by_name(draw, "multiplier");
+	if (mult_param)
+		gs_effect_set_float(mult_param, multiplier);
+	while (gs_effect_loop(draw, tech_name))
 		obs_source_draw(tex, 0, 0, width, height, false);
 	gs_set_linear_srgb(prev_linear);
 }

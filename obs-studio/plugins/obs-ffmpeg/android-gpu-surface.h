@@ -79,6 +79,13 @@ struct android_gpu_surface {
 	uint32_t height;
 	uint32_t tex_width;
 	uint32_t tex_height;
+	enum gs_color_format tex_format;
+	enum gs_color_space color_space;
+	enum gs_android_external_color_mode color_mode;
+	int32_t requested_dataspace;
+	uint16_t max_luminance;
+	bool full_range;
+	bool color_logged;
 	bool cleared;
 	struct android_surface_health health;
 	struct android_gpu_surface_counts counts;
@@ -92,6 +99,7 @@ struct android_gpu_render_result {
 	gs_texture_t *texture;
 	uint32_t draw_w;
 	uint32_t draw_h;
+	enum gs_color_space color_space;
 	enum android_gpu_render_log_event log_event;
 	int acq_status;
 	int32_t iw;
@@ -124,12 +132,15 @@ void android_gpu_surface_reset_counts_locked(struct android_gpu_surface *g);
 
 /* Reader/window lifecycle; safe to call from the media worker thread. */
 enum android_gpu_window_result android_gpu_surface_acquire_window_locked(struct android_gpu_surface *g, int width,
-									  int height, int *api_status);
+									  int height, int32_t dataspace,
+									  int *api_status);
 void android_gpu_surface_release_window_locked(struct android_gpu_surface *g);
 
 /* Frame submission from the media worker callback; no GL / waiting. */
 void android_gpu_surface_note_frame_locked(struct android_gpu_surface *g, uint32_t width, uint32_t height,
-					   uint64_t now_ns);
+					   enum video_colorspace space, enum video_range_type range,
+					   enum video_trc trc, bool is_bt2020, bool high_bit_depth,
+					   uint16_t max_luminance, uint64_t now_ns);
 
 /* Must be called with a graphics context current and mx held. */
 void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uint64_t now_ns, bool playing,
@@ -147,8 +158,13 @@ size_t android_gpu_surface_describe_render_event(const struct android_gpu_render
 bool android_gpu_surface_stage_and_emit(struct android_gpu_surface *g, pthread_mutex_t *mx, void *opaque,
 					android_gpu_async_emit_cb cb);
 
+/* Resolves the preferred render color space for a GPU Surface source. */
+enum gs_color_space android_gpu_surface_get_color_space(enum gs_color_space source_space, size_t count,
+							const enum gs_color_space *preferred_spaces);
+
 /* Draws a rendered 2D texture; caller must have a graphics context current. */
-void android_gpu_surface_draw_texture(gs_texture_t *tex, uint32_t width, uint32_t height);
+void android_gpu_surface_draw_texture(gs_texture_t *tex, uint32_t width, uint32_t height,
+				      enum gs_color_space source_space);
 
 #ifdef __cplusplus
 }

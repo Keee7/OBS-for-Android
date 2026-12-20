@@ -534,7 +534,7 @@ static void destroy_android_gpu_surface(struct ffmpeg_source *s)
 	pthread_mutex_unlock(&s->gpu_mx);
 }
 
-static void *acquire_android_native_window(void *opaque, int width, int height)
+static void *acquire_android_native_window(void *opaque, int width, int height, int32_t dataspace)
 {
 	struct ffmpeg_source *s = opaque;
 	const int w = width > 0 ? width : 1920;
@@ -543,7 +543,7 @@ static void *acquire_android_native_window(void *opaque, int width, int height)
 
 	pthread_mutex_lock(&s->gpu_mx);
 	const enum android_gpu_window_result res =
-		android_gpu_surface_acquire_window_locked(&s->gpu, width, height, &status);
+		android_gpu_surface_acquire_window_locked(&s->gpu, width, height, dataspace, &status);
 	ANativeWindow *win = (res == ANDROID_GPU_WINDOW_OK) ? s->gpu.window : NULL;
 	pthread_mutex_unlock(&s->gpu_mx);
 
@@ -572,18 +572,14 @@ static void on_android_gpu_fail(void *opaque)
 }
 
 static void on_android_gpu_frame(void *opaque, uint32_t width, uint32_t height, enum video_colorspace space,
-				 enum video_range_type range, enum video_trc trc, bool preload)
+				 enum video_range_type range, enum video_trc trc, bool is_bt2020, bool high_bit_depth,
+				 uint16_t max_luminance, bool preload)
 {
 	struct ffmpeg_source *s = opaque;
-	UNUSED_PARAMETER(range);
-
-	if (space == VIDEO_CS_2100_PQ || space == VIDEO_CS_2100_HLG || trc == VIDEO_TRC_PQ || trc == VIDEO_TRC_HLG) {
-		on_android_gpu_fail(s);
-		return;
-	}
 
 	pthread_mutex_lock(&s->gpu_mx);
-	android_gpu_surface_note_frame_locked(&s->gpu, width, height, os_gettime_ns());
+	android_gpu_surface_note_frame_locked(&s->gpu, width, height, space, range, trc, is_bt2020, high_bit_depth,
+					      max_luminance, os_gettime_ns());
 	pthread_mutex_unlock(&s->gpu_mx);
 
 	os_atomic_set_long(&s->gpu_active, 1);
@@ -1424,13 +1420,14 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 			gs_texture_t *held = (!s->gpu.cleared && s->gpu.image) ? s->gpu.image : NULL;
 			const uint32_t held_w = s->gpu.tex_width;
 			const uint32_t held_h = s->gpu.tex_height;
+			const enum gs_color_space held_cs = s->gpu.color_space;
 			if (held && held_w && held_h)
 				s->diag.draw_held++;
 			else
 				s->diag.draw_async++;
 			pthread_mutex_unlock(&s->gpu_mx);
 			if (held && held_w && held_h) {
-				android_gpu_surface_draw_texture(held, held_w, held_h);
+				android_gpu_surface_draw_texture(held, held_w, held_h, held_cs);
 				android_diag_maybe_log(s, now_ns, ANDROID_DRAW_HELD, held_w, held_h, NULL);
 				return;
 			}
@@ -1463,6 +1460,7 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 	gs_texture_t *tex = rr.texture;
 	uint32_t draw_w = rr.draw_w;
 	uint32_t draw_h = rr.draw_h;
+	const enum gs_color_space draw_cs = rr.color_space;
 	const bool can_draw = rr.drawable;
 	if (can_draw)
 		s->diag.draw_gpu++;
@@ -1476,8 +1474,18 @@ static void ffmpeg_source_render(void *data, gs_effect_t *effect)
 		FF_BLOG(LOG_WARNING, "%s", event_msg);
 
 	if (can_draw)
-		android_gpu_surface_draw_texture(tex, draw_w, draw_h);
+		android_gpu_surface_draw_texture(tex, draw_w, draw_h, draw_cs);
 	android_diag_maybe_log(s, now_ns, can_draw ? ANDROID_DRAW_GPU : ANDROID_DRAW_NULL, draw_w, draw_h, fail_reason);
+}
+
+static enum gs_color_space ffmpeg_source_get_color_space(void *data, size_t count,
+							 const enum gs_color_space *preferred_spaces)
+{
+	struct ffmpeg_source *s = data;
+	pthread_mutex_lock(&s->gpu_mx);
+	const enum gs_color_space src_space = s->gpu.color_space;
+	pthread_mutex_unlock(&s->gpu_mx);
+	return android_gpu_surface_get_color_space(src_space, count, preferred_spaces);
 }
 #endif
 
@@ -1500,6 +1508,7 @@ struct obs_source_info ffmpeg_source = {
 	.video_tick = ffmpeg_source_tick,
 #ifdef __ANDROID__
 	.video_render = ffmpeg_source_render,
+	.video_get_color_space = ffmpeg_source_get_color_space,
 	.get_width = ffmpeg_source_get_width,
 	.get_height = ffmpeg_source_get_height,
 #endif

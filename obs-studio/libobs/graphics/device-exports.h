@@ -49,6 +49,11 @@ EXPORT void device_android_fence_wait_and_destroy(gs_device_t *, void *);
 EXPORT void device_android_fence_destroy(gs_device_t *, void *);
 EXPORT void device_android_encoder_surface_set_submit_fences(void **, void **);
 EXPORT gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *, uint32_t, uint32_t);
+EXPORT gs_android_external_texture_t *device_android_external_texture_create_ex(gs_device_t *, uint32_t, uint32_t,
+										enum gs_color_format);
+EXPORT void device_android_external_texture_set_color_params(gs_android_external_texture_t *,
+							     enum gs_android_external_color_mode, float, float, float,
+							     float);
 EXPORT uint32_t device_android_external_texture_get_id(gs_android_external_texture_t *);
 EXPORT gs_texture_t *device_android_external_texture_render(gs_android_external_texture_t *, const float *);
 EXPORT gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_texture_t *, const float *, int,

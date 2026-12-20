@@ -62,6 +62,7 @@ struct mp_decode {
 #ifdef __ANDROID__
 	bool android_hw_first_frame_pending;
 	bool android_surface;
+	bool android_high_bit_depth;
 #endif
 	uint16_t max_luminance;
 

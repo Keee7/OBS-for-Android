@@ -3224,6 +3224,11 @@ enum gs_color_space obs_source_get_color_space(obs_source_t *source, size_t coun
 	}
 
 	if (source->info.output_flags & OBS_SOURCE_ASYNC) {
+#ifdef __ANDROID__
+		if ((source->info.output_flags & OBS_SOURCE_CUSTOM_DRAW) != 0 && !source->async_active &&
+		    source->info.video_get_color_space)
+			return source->info.video_get_color_space(source->context.data, count, preferred_spaces);
+#endif
 		const enum gs_color_space video_space = convert_video_space(source->async_format, source->async_trc);
 
 		enum gs_color_space space = video_space;

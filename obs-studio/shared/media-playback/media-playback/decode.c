@@ -255,8 +255,14 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 	const bool try_p010 = main10 || vp9_high ||
 			      (pixdesc && pixdesc->nb_components && pixdesc->comp[0].depth == 10) ||
 			      params->bits_per_raw_sample == 10 || hdr_trc || hdr_colors || d->max_luminance > 0;
+	d->android_high_bit_depth = high_bit_depth;
+	/* Android GLES samplerExternalOES ignores full-range VUI/DataSpace on
+	 * Qualcomm/Adreno opaque YUV buffers and expands them as limited-range,
+	 * clipping [0..63] and [941..1023]. Route full-range streams through
+	 * ByteBuffer (NV12/P010) so OBS's exact color matrix preserves full range. */
+	const bool is_full_range = params->color_range == AVCOL_RANGE_JPEG;
 	const bool surface_capable = hw && type == AVMEDIA_TYPE_VIDEO && m->acquire_native_window &&
-				     m->force_range == VIDEO_RANGE_DEFAULT && !high_bit_depth && !try_p010;
+				     m->force_range == VIDEO_RANGE_DEFAULT && !h264_hi10 && !is_full_range;
 	if (hw && type == AVMEDIA_TYPE_VIDEO && (surface_capable || !high_bit_depth || try_p010)) {
 		const char *name = NULL;
 		switch (id) {
@@ -274,14 +280,37 @@ bool mp_decode_init(mp_media_t *m, enum AVMediaType type, bool hw)
 			if (hardware) {
 				d->codec = hardware;
 				if (surface_capable) {
-					void *win = m->acquire_native_window(m->opaque, params->width, params->height);
+					const int32_t ds_std =
+						hdr_colors
+							? (6 << 16) /* ADATASPACE_STANDARD_BT2020 */
+							: ((params->color_space == AVCOL_SPC_BT470BG ||
+							    params->color_space == AVCOL_SPC_SMPTE170M)
+								   ? (2 << 16) /* ADATASPACE_STANDARD_BT601_625 */
+								   : (1 << 16)); /* ADATASPACE_STANDARD_BT709 */
+					const int32_t ds_trc =
+						params->color_trc == AVCOL_TRC_SMPTE2084
+							? (7 << 22) /* ADATASPACE_TRANSFER_ST2084 */
+							: (params->color_trc == AVCOL_TRC_ARIB_STD_B67
+								   ? (8 << 22) /* ADATASPACE_TRANSFER_HLG */
+								   : (3 << 22)); /* ADATASPACE_TRANSFER_SMPTE_170M */
+					const int32_t ds_rng =
+						params->color_range == AVCOL_RANGE_JPEG
+							? (1 << 27) /* ADATASPACE_RANGE_FULL */
+							: (2 << 27); /* ADATASPACE_RANGE_LIMITED */
+					const int32_t android_ds = ds_std | ds_trc | ds_rng;
+					void *win = m->acquire_native_window(m->opaque, params->width, params->height,
+									     android_ds);
 					if (win) {
 						ret = mp_open_codec(d, false, true, false, win);
 						if (ret >= 0) {
 							d->android_hw_first_frame_pending = true;
 							blog(LOG_INFO,
-							     "MP: hardware MediaCodec surface decoder opened: %s%s",
-							     name, try_p010 ? " (10-bit)" : "");
+							     "MP: hardware MediaCodec surface decoder opened: %s%s (ds=0x%x)",
+							     name,
+							     hdr_trc ? " (10-bit HDR)"
+								     : (hdr_colors ? " (BT.2020 SDR)"
+										   : (high_bit_depth ? " (10-bit)" : "")),
+							     (unsigned int)android_ds);
 							goto codec_opened;
 						}
 						blog(LOG_WARNING,

@@ -341,7 +341,21 @@ EXPORT void *gs_android_fence_create(void);
 EXPORT void gs_android_fence_wait_and_destroy(void *fence);
 EXPORT void gs_android_fence_destroy(void *fence);
 EXPORT void gs_android_encoder_surface_set_submit_fences(void **produced_fence, void **consumed_fence);
+enum gs_android_external_color_mode {
+	GS_ANDROID_EXT_COLOR_SRGB = 0,
+	GS_ANDROID_EXT_COLOR_SDR_16F = 1,
+	GS_ANDROID_EXT_COLOR_BT2020_SDR_16F = 2,
+	GS_ANDROID_EXT_COLOR_PQ_16F = 3,
+	GS_ANDROID_EXT_COLOR_HLG_16F = 4,
+};
+
 EXPORT gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width, uint32_t height);
+EXPORT gs_android_external_texture_t *gs_android_external_texture_create_ex(uint32_t width, uint32_t height,
+									    enum gs_color_format format);
+EXPORT void gs_android_external_texture_set_color_params(gs_android_external_texture_t *texture,
+							 enum gs_android_external_color_mode mode,
+							 float max_over_sdr_white_nits, float hlg_exponent,
+							 float hdr_lw, float hdr_lmax);
 EXPORT uint32_t gs_android_external_texture_get_id(gs_android_external_texture_t *texture);
 /* The returned texture belongs to the external-texture handle. */
 EXPORT gs_texture_t *gs_android_external_texture_render(gs_android_external_texture_t *texture,

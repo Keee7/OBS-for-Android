@@ -253,6 +253,76 @@ static const char *external_fragment =
 	"s=mix(s/12.92,pow((s+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),s));"
 	"color=vec4(s,c.a); }\n";
 
+/* 16-bit float OES->2D shader for 10-bit SDR and 10-bit HDR (PQ / HLG).
+ * Exact port of obs-studio/libobs/data/{color,format_conversion}.effect.
+ * color_mode:
+ *   1 = 10-bit SDR (BT.709/601) -> linear Rec.709 (GS_CS_SRGB_16F)
+ *   2 = 10-bit SDR BT.2020      -> linear Rec.709 (GS_CS_SRGB_16F)
+ *   3 = 10-bit HDR PQ BT.2020   -> linear extended Rec.709 (GS_CS_709_EXTENDED)
+ *   4 = 10-bit HDR HLG BT.2020  -> linear extended Rec.709 (GS_CS_709_EXTENDED) */
+static const char *external_fragment_hdr =
+	"#version 300 es\n"
+	"#extension GL_OES_EGL_image_external_essl3 : require\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform samplerExternalOES image;\n"
+	"uniform int color_mode;\n"
+	"uniform float max_over_sdr_white_nits;\n"
+	"uniform float hlg_exponent;\n"
+	"uniform float hdr_lw;\n"
+	"uniform float hdr_lmax;\n"
+	"in vec2 uv;\n"
+	"out vec4 color;\n"
+	ENCODER_TRANSFER_FUNCTIONS
+	"vec3 st2084_to_linear(vec3 rgb) {\n"
+	"    return vec3(st2084_to_linear_channel(rgb.r), st2084_to_linear_channel(rgb.g),\n"
+	"                st2084_to_linear_channel(rgb.b));\n"
+	"}\n"
+	"vec3 maxRGB_eetf_pq_to_linear(vec3 rgb_pq, float Lw, float Lmax) {\n"
+	"    vec3 rgb_linear = st2084_to_linear(rgb_pq);\n"
+	"    float maxRGB1_linear = max(max(rgb_linear.r, rgb_linear.g), rgb_linear.b);\n"
+	"    float maxRGB1_pq = max(max(rgb_pq.r, rgb_pq.g), rgb_pq.b);\n"
+	"    return maxRGB_eetf_internal(rgb_linear, maxRGB1_linear, maxRGB1_pq, Lw, Lmax);\n"
+	"}\n"
+	"vec3 st2084_to_linear_eetf(vec3 rgb, float Lw, float Lmax) {\n"
+	"    return (Lw > Lmax) ? maxRGB_eetf_pq_to_linear(rgb, Lw, Lmax) : st2084_to_linear(rgb);\n"
+	"}\n"
+	"float hlg_to_linear_channel(float u) {\n"
+	"    float ln2_i = 1.0 / log(2.0);\n"
+	"    float m = ln2_i / 0.17883277;\n"
+	"    float a = -ln2_i * 0.55991073 / 0.17883277;\n"
+	"    return (u <= 0.5) ? ((u * u) / 3.0) : ((exp2(u * m + a) + 0.28466892) / 12.0);\n"
+	"}\n"
+	"vec3 hlg_to_linear(vec3 v, float exponent) {\n"
+	"    vec3 rgb = vec3(hlg_to_linear_channel(v.r), hlg_to_linear_channel(v.g), hlg_to_linear_channel(v.b));\n"
+	"    float Ys = dot(rgb, vec3(0.2627, 0.678, 0.0593));\n"
+	"    rgb *= pow(max(6.10352e-5, Ys), exponent);\n"
+	"    return rgb;\n"
+	"}\n"
+	"vec3 rec2020_to_rec709(vec3 v) {\n"
+	"    float r = dot(v, vec3(1.6604910021084345, -0.58764113878854951, -0.072849863319884883));\n"
+	"    float g = dot(v, vec3(-0.12455047452159074, 1.1328998971259603, -0.0083494226043694768));\n"
+	"    float b = dot(v, vec3(-0.018150763354905303, -0.10057889800800739, 1.1187296613629127));\n"
+	"    return vec3(r, g, b);\n"
+	"}\n"
+	"void main() {\n"
+	"    vec4 c = texture(image, uv);\n"
+	"    vec3 s = clamp(c.rgb, 0.0, 1.0);\n"
+	"    vec3 out_rgb;\n"
+	"    if (color_mode == 3) {\n"
+	"        vec3 hdr2020 = st2084_to_linear_eetf(s, hdr_lw, hdr_lmax) * max_over_sdr_white_nits;\n"
+	"        out_rgb = rec2020_to_rec709(hdr2020);\n"
+	"    } else if (color_mode == 4) {\n"
+	"        vec3 hdr2020 = hlg_to_linear(s, hlg_exponent) * max_over_sdr_white_nits;\n"
+	"        out_rgb = rec2020_to_rec709(hdr2020);\n"
+	"    } else {\n"
+	"        out_rgb = mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s));\n"
+	"        if (color_mode == 2)\n"
+	"            out_rgb = rec2020_to_rec709(out_rgb);\n"
+	"    }\n"
+	"    color = vec4(out_rgb, c.a);\n"
+	"}\n";
+
 static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
 static GLuint compile_shader(GLenum type, const char *source)
@@ -1028,6 +1098,13 @@ struct interop_log_throttle {
 struct external_texture {
 	GLuint external, program, vao, fbo;
 	GLint transform, image;
+	GLint u_color_mode, u_max_over_sdr, u_hlg_exponent, u_hdr_lw, u_hdr_lmax;
+	enum gs_color_format format;
+	enum gs_android_external_color_mode color_mode;
+	float max_over_sdr_white_nits;
+	float hlg_exponent;
+	float hdr_lw;
+	float hdr_lmax;
 	gs_texture_t *output;
 	uint32_t width, height;
 	/* Set only when frames arrive as AHardwareBuffers (reader mode). */
@@ -1273,9 +1350,11 @@ static int create_release_fence(struct external_texture *t)
 	return -1;
 }
 
-gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *device, uint32_t width,
-								      uint32_t height)
+gs_android_external_texture_t *device_android_external_texture_create_ex(gs_device_t *device, uint32_t width,
+									 uint32_t height, enum gs_color_format format)
 {
+	if (format != GS_RGBA && format != GS_RGBA16F)
+		format = GS_RGBA;
 	if (!gl_android_has_gl_extension("GL_OES_EGL_image_external_essl3")) {
 		blog(LOG_ERROR, "Android interop: external OES ESSL3 textures unavailable");
 		return NULL;
@@ -1296,6 +1375,17 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	struct external_texture *t = bzalloc(sizeof(*t));
 	t->width = width;
 	t->height = height;
+	t->format = format;
+	t->color_mode = (format == GS_RGBA16F) ? GS_ANDROID_EXT_COLOR_SDR_16F : GS_ANDROID_EXT_COLOR_SRGB;
+	t->max_over_sdr_white_nits = 1.0f;
+	t->hlg_exponent = 0.2f;
+	t->hdr_lw = 0.0f;
+	t->hdr_lmax = 1000.0f;
+	t->u_color_mode = -1;
+	t->u_max_over_sdr = -1;
+	t->u_hlg_exponent = -1;
+	t->u_hdr_lw = -1;
+	t->u_hdr_lmax = -1;
 	t->egl_display = egl_display;
 	t->create_image = create_image;
 	t->destroy_image = destroy_image;
@@ -1320,12 +1410,19 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	struct gl_state state;
 	save_state(&state);
 	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-	t->output = device_texture_create(device, width, height, GS_RGBA, 1, NULL, GS_RENDER_TARGET);
-	t->program = create_program(external_fragment);
+	t->output = device_texture_create(device, width, height, format, 1, NULL, GS_RENDER_TARGET);
+	t->program = create_program(format == GS_RGBA16F ? external_fragment_hdr : external_fragment);
 	if (!t->output || !t->program)
 		goto fail;
 	t->transform = glGetUniformLocation(t->program, "transform");
 	t->image = glGetUniformLocation(t->program, "image");
+	if (format == GS_RGBA16F) {
+		t->u_color_mode = glGetUniformLocation(t->program, "color_mode");
+		t->u_max_over_sdr = glGetUniformLocation(t->program, "max_over_sdr_white_nits");
+		t->u_hlg_exponent = glGetUniformLocation(t->program, "hlg_exponent");
+		t->u_hdr_lw = glGetUniformLocation(t->program, "hdr_lw");
+		t->u_hdr_lmax = glGetUniformLocation(t->program, "hdr_lmax");
+	}
 	glGenTextures(1, &t->external);
 	glBindTexture(GL_TEXTURE_EXTERNAL_OES, t->external);
 	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1342,8 +1439,8 @@ gs_android_external_texture_t *device_android_external_texture_create(gs_device_
 	restore_state(&state);
 	if (t->native_fence_sync) {
 		blog(LOG_INFO,
-		     "Android interop: external texture %ux%u sync using EGL_ANDROID_native_fence_sync (gpu_wait=%s)",
-		     t->width, t->height, t->wait_sync ? "yes" : "no");
+		     "Android interop: external texture %ux%u (%s) sync using EGL_ANDROID_native_fence_sync (gpu_wait=%s)",
+		     t->width, t->height, format == GS_RGBA16F ? "RGBA16F" : "RGBA", t->wait_sync ? "yes" : "no");
 	} else {
 		blog(LOG_WARNING,
 		     "Android interop: EGL_ANDROID_native_fence_sync unavailable; falling back to glFinish() sync");
@@ -1353,6 +1450,27 @@ fail:
 	device_android_external_texture_destroy(t);
 	restore_state(&state);
 	return NULL;
+}
+
+gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *device, uint32_t width,
+								      uint32_t height)
+{
+	return device_android_external_texture_create_ex(device, width, height, GS_RGBA);
+}
+
+void device_android_external_texture_set_color_params(gs_android_external_texture_t *texture,
+						      enum gs_android_external_color_mode mode,
+						      float max_over_sdr_white_nits, float hlg_exponent, float hdr_lw,
+						      float hdr_lmax)
+{
+	struct external_texture *t = texture;
+	if (!t)
+		return;
+	t->color_mode = mode;
+	t->max_over_sdr_white_nits = max_over_sdr_white_nits;
+	t->hlg_exponent = hlg_exponent;
+	t->hdr_lw = hdr_lw;
+	t->hdr_lmax = hdr_lmax;
 }
 
 uint32_t device_android_external_texture_get_id(gs_android_external_texture_t *texture)
@@ -1392,8 +1510,12 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_RASTERIZER_DISCARD);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	if (GLAD_GL_EXT_sRGB_write_control)
-		glEnable(GL_FRAMEBUFFER_SRGB_EXT);
+	if (GLAD_GL_EXT_sRGB_write_control) {
+		if (t->format == GS_RGBA16F)
+			glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+		else
+			glEnable(GL_FRAMEBUFFER_SRGB_EXT);
+	}
 	glUseProgram(t->program);
 	glBindVertexArray(t->vao);
 	glActiveTexture(GL_TEXTURE0);
@@ -1414,6 +1536,18 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	if (ok) {
 		glUniform1i(t->image, 0);
 		glUniformMatrix4fv(t->transform, 1, GL_FALSE, transform);
+		if (t->format == GS_RGBA16F) {
+			if (t->u_color_mode >= 0)
+				glUniform1i(t->u_color_mode, (GLint)t->color_mode);
+			if (t->u_max_over_sdr >= 0)
+				glUniform1f(t->u_max_over_sdr, t->max_over_sdr_white_nits);
+			if (t->u_hlg_exponent >= 0)
+				glUniform1f(t->u_hlg_exponent, t->hlg_exponent);
+			if (t->u_hdr_lw >= 0)
+				glUniform1f(t->u_hdr_lw, t->hdr_lw);
+			if (t->u_hdr_lmax >= 0)
+				glUniform1f(t->u_hdr_lmax, t->hdr_lmax);
+		}
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		const GLenum gl_err = glGetError();
 		ok = gl_err == GL_NO_ERROR;

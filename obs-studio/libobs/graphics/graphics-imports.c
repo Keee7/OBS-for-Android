@@ -51,6 +51,8 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	GRAPHICS_IMPORT(device_android_fence_destroy);
 	GRAPHICS_IMPORT(device_android_encoder_surface_set_submit_fences);
 	GRAPHICS_IMPORT(device_android_external_texture_create);
+	GRAPHICS_IMPORT(device_android_external_texture_create_ex);
+	GRAPHICS_IMPORT(device_android_external_texture_set_color_params);
 	GRAPHICS_IMPORT(device_android_external_texture_get_id);
 	GRAPHICS_IMPORT(device_android_external_texture_render);
 	GRAPHICS_IMPORT(device_android_external_texture_render_fenced);
