@@ -4517,8 +4517,18 @@ static struct obs_source_frame *get_closest_frame_bounded(obs_source_t *source, 
 	const uint64_t projected_play_ts = source->last_frame_ts + sys_offset;
 	const bool head_over_budget = (sys_time - head_ts) > budget;
 	const bool playhead_over_budget = (projected_play_ts < sys_time) && ((sys_time - projected_play_ts) > budget);
+	/* Hysteresis guard (0.5 ms): when head_ts barely crosses budget with only a
+	 * single borderline-due successor (within 0.5 ms of play_ts), jumping to that
+	 * successor immediately starves the next tick (no_frame_waiting) and oscillates.
+	 * Keep immediate catch-up for real backlogs (due_idx > 1), playhead drift, or
+	 * head age exceeding budget + 0.5 ms. */
+	const uint64_t catchup_hysteresis_ns = 500000ULL;
+	const bool borderline_single_catchup =
+		!playhead_over_budget && due_idx == 1 &&
+		(sys_time - head_ts) <= (budget + catchup_hysteresis_ns) &&
+		(play_ts - source->async_frames.array[1]->timestamp) < catchup_hysteresis_ns;
 
-	if (head_over_budget || playhead_over_budget) {
+	if ((head_over_budget && !borderline_single_catchup) || playhead_over_budget) {
 		for (ssize_t i = 0; i < due_idx; i++) {
 			struct obs_source_frame *stale = source->async_frames.array[0];
 			da_erase(source->async_frames, 0);
