@@ -490,14 +490,6 @@ struct gs_texture *uvc_surface_render_frame(struct uvc_surface_state *st, uint32
 		cleanup_gl(st);
 		return NULL;
 	}
-	if (!gs_android_external_texture_set_buffer(st->gl_ext, hb)) {
-		AImage_deleteAsync(img, acquire_fence_fd);
-		set_failure_locked(st, session, UVC_SURFACE_FAIL_IMPORT);
-		pthread_mutex_unlock(&st->mutex);
-		cleanup_gl(st);
-		return NULL;
-	}
-
 	const float u0 = (float)crop.left / (float)iw;
 	const float du = (float)vis_w / (float)iw;
 	const float v0 = (float)crop.top / (float)ih;
@@ -512,8 +504,8 @@ struct gs_texture *uvc_surface_render_frame(struct uvc_surface_state *st, uint32
 	const int in_fence = acquire_fence_fd;
 	acquire_fence_fd = -1;
 	int release_fence_fd = -1;
-	gs_texture_t *rendered =
-		gs_android_external_texture_render_fenced(st->gl_ext, matrix, in_fence, &release_fence_fd);
+	gs_texture_t *rendered = gs_android_external_texture_render_buffer_fenced(st->gl_ext, hb, matrix, in_fence,
+										  &release_fence_fd);
 	if (!rendered) {
 		AImage_deleteAsync(img, release_fence_fd);
 		set_failure_locked(st, session, UVC_SURFACE_FAIL_RENDER);

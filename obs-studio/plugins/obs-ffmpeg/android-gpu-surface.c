@@ -367,8 +367,7 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 					     hdr_peak);
 				}
 			}
-			if (!gpu_failed && g->external && gs_android_external_texture_set_buffer(g->external, hb)) {
-				g->counts.import_ok++;
+			if (!gpu_failed && g->external) {
 				const float u0 = (float)crop.left / (float)iw;
 				const float du = (float)vis_w / (float)iw;
 				const float v0 = (float)crop.top / (float)ih;
@@ -382,10 +381,11 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 				const int in_fence = acquire_fence_fd;
 				acquire_fence_fd = -1;
 				int release_fence_fd = -1;
-				gs_texture_t *rendered = gs_android_external_texture_render_fenced(
-					g->external, matrix, in_fence, &release_fence_fd);
+				gs_texture_t *rendered = gs_android_external_texture_render_buffer_fenced(
+					g->external, hb, matrix, in_fence, &release_fence_fd);
 				if (rendered) {
 					g->image = rendered;
+					g->counts.import_ok++;
 					g->counts.render_ok++;
 					android_surface_health_on_acquire(&g->health, now_ns, true);
 					out->rendered_new_frame = true;
@@ -402,16 +402,6 @@ void android_gpu_surface_render_latest_locked(struct android_gpu_surface *g, uin
 				}
 				AImage_deleteAsync(new_img, release_fence_fd);
 				new_img = NULL;
-			} else if (!gpu_failed) {
-				g->counts.import_fail++;
-				out->log_event = ANDROID_GPU_EVENT_IMPORT_FAIL;
-				out->iw = iw;
-				out->ih = ih;
-				out->vis_w = vis_w;
-				out->vis_h = vis_h;
-				out->crop = crop;
-				gpu_failed = true;
-				fail_reason = "import-fail";
 			}
 		} else {
 			g->counts.import_fail++;
