@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <EGL/egl.h>
+#include <glad/glad.h>
+
+struct android_vsync_presenter;
+struct android_vsync_swap;
+
+struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay display, EGLConfig config,
+							       EGLContext shared_context);
+void android_vsync_presenter_destroy(struct android_vsync_presenter *presenter);
+bool android_vsync_presenter_is_active(const struct android_vsync_presenter *presenter);
+
+struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presenter *presenter, EGLSurface surface,
+						     bool surface_is_srgb, uint32_t width, uint32_t height);
+void android_vsync_swap_destroy(struct android_vsync_swap *swap);
+
+/* Graphics-thread API: returns the offscreen FBO bound as the swapchain's
+ * default framebuffer for the current frame, resizing/rotating slots as needed. */
+GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *swap, uint32_t width, uint32_t height);
+GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *swap);
+
+/* Graphics-thread API: publishes the current write slot to the VSync presenter
+ * thread with a GPU fence and wakes the presenter. Returns false only if the
+ * underlying EGLSurface was lost on the presenter thread (caller should
+ * invalidate and retry the window surface). */
+bool android_vsync_swap_submit(struct android_vsync_swap *swap);
+bool android_vsync_swap_surface_lost(struct android_vsync_swap *swap);

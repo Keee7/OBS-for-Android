@@ -22,6 +22,7 @@
 #include "gl-subsystem.h"
 #include "android-egl-retry.h"
 #include "android-gpu-timer.h"
+#include "android-vsync-presenter.h"
 #include <util/platform.h>
 
 #include <glad/glad.h>
@@ -46,6 +47,8 @@ struct gl_windowinfo {
 	ANativeWindow *window;
 	struct android_egl_retry retry;
 	struct android_gpu_timer gpu_timer;
+	struct android_vsync_swap *vsync_swap;
+	bool surface_is_srgb;
 	int applied_swap_interval;
 };
 
@@ -54,6 +57,7 @@ struct gl_platform {
 	EGLConfig config;
 	EGLContext context;
 	EGLSurface pbuffer;
+	struct android_vsync_presenter *vsync_presenter;
 	bool has_gl_colorspace;
 	int last_present_status;
 	enum gs_android_gpu_stage timing_stage;
@@ -273,6 +277,8 @@ struct gl_platform *gl_platform_create(gs_device_t *device, uint32_t adapter)
 				  "context is %s",
 		     (const char *)glGetString(GL_VERSION));
 
+	plat->vsync_presenter = android_vsync_presenter_create(plat->display, plat->config, plat->context);
+
 	return plat;
 
 fail:
@@ -285,6 +291,11 @@ void gl_platform_destroy(struct gl_platform *plat)
 {
 	if (!plat)
 		return;
+
+	if (plat->vsync_presenter) {
+		android_vsync_presenter_destroy(plat->vsync_presenter);
+		plat->vsync_presenter = NULL;
+	}
 
 	if (plat->display != EGL_NO_DISPLAY) {
 		eglMakeCurrent(plat->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -357,13 +368,25 @@ bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 	/* 问的是**面**而不是 config：请求到了 sRGB config 也不保证驱动真把窗口面建成 sRGB，
 	 * 这一行才是"预览该不该变亮"的判据。措辞里**不再重复出现 0x3089 这个字面量**：
 	 * 上一版把 "(0x3089=sRGB)" 写在同一行，线性面也能被 grep 命中 ⇒ 判据假绿。 */
+	bool srgb = false;
 	if (eglQuerySurface(plat->display, swap->wi->surface, EGL_GL_COLORSPACE, &colorspace)) {
-		const bool srgb = (colorspace == EGL_GL_COLORSPACE_SRGB);
+		srgb = (colorspace == EGL_GL_COLORSPACE_SRGB);
 		blog(LOG_INFO, "Android 窗口表面色彩空间=0x%04x（%s）", (unsigned)colorspace,
 		     srgb ? "sRGB，默认帧缓冲将执行硬件编码"
 			  : "线性，GL_FRAMEBUFFER_SRGB 不生效，预览可能偏暗");
 	} else {
 		blog(LOG_INFO, "无法查询 Android 窗口表面色彩空间: %s", egl_error_str());
+	}
+	swap->wi->surface_is_srgb = srgb;
+
+	if (android_vsync_presenter_is_active(plat->vsync_presenter)) {
+		uint32_t w = swap->info.cx;
+		uint32_t h = swap->info.cy;
+		if ((!w || !h) && swap->wi->window) {
+			w = (uint32_t)ANativeWindow_getWidth(swap->wi->window);
+			h = (uint32_t)ANativeWindow_getHeight(swap->wi->window);
+		}
+		swap->wi->vsync_swap = android_vsync_swap_create(plat->vsync_presenter, swap->wi->surface, srgb, w, h);
 	}
 
 	return true;
@@ -373,6 +396,11 @@ void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 {
 	struct gl_platform *plat = swap->device->plat;
 
+	if (swap->wi->vsync_swap) {
+		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
+		android_vsync_swap_destroy(swap->wi->vsync_swap);
+		swap->wi->vsync_swap = NULL;
+	}
 	if (swap->wi->surface != EGL_NO_SURFACE) {
 		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
 		eglDestroySurface(plat->display, swap->wi->surface);
@@ -434,6 +462,10 @@ static void invalidate_swap_surface(gs_device_t *device, const char *caller)
 		android_egl_retry_invalidate(&swap->wi->retry, os_gettime_ns());
 		if (!eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context))
 			blog(LOG_ERROR, "fallback eglMakeCurrent(pbuffer) failed: %s", egl_error_str());
+		if (swap->wi->vsync_swap) {
+			android_vsync_swap_destroy(swap->wi->vsync_swap);
+			swap->wi->vsync_swap = NULL;
+		}
 		eglDestroySurface(plat->display, swap->wi->surface);
 		swap->wi->surface = EGL_NO_SURFACE;
 		swap->wi->applied_swap_interval = -1;
@@ -443,7 +475,8 @@ static void invalidate_swap_surface(gs_device_t *device, const char *caller)
 void device_enter_context(gs_device_t *device)
 {
 	struct gl_platform *plat = device->plat;
-	const bool using_swap = device->cur_swap && device->cur_swap->wi->surface != EGL_NO_SURFACE;
+	const bool using_swap = device->cur_swap && device->cur_swap->wi->surface != EGL_NO_SURFACE &&
+				!device->cur_swap->wi->vsync_swap;
 	EGLSurface surface = using_swap ? device->cur_swap->wi->surface : plat->pbuffer;
 
 	if (!eglMakeCurrent(plat->display, surface, surface, plat->context)) {
@@ -470,13 +503,38 @@ void *device_get_device_obj(gs_device_t *device)
 	return (void *)device->plat->context;
 }
 
+GLuint gl_android_default_fbo(const gs_device_t *device)
+{
+	if (device && device->cur_swap && device->cur_swap->wi && device->cur_swap->wi->vsync_swap)
+		return android_vsync_swap_current_fbo(device->cur_swap->wi->vsync_swap);
+	return 0;
+}
+
+void gl_android_begin_scene(gs_device_t *device)
+{
+	if (!device || !device->cur_swap || !device->cur_swap->wi || !device->cur_swap->wi->vsync_swap)
+		return;
+	const GLuint fbo = android_vsync_swap_prepare_fbo(device->cur_swap->wi->vsync_swap, device->cur_swap->info.cx,
+							  device->cur_swap->info.cy);
+	if (!device->cur_fbo)
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+}
+
 void device_load_swapchain(gs_device_t *device, gs_swapchain_t *swap)
 {
 	if (device->cur_swap == swap)
 		return;
 
+	struct gs_swap_chain *prev = device->cur_swap;
 	device->cur_swap = swap;
-	device_enter_context(device);
+
+	const bool prev_direct = prev && prev->wi && prev->wi->surface != EGL_NO_SURFACE && !prev->wi->vsync_swap;
+	const bool next_direct = swap && swap->wi && swap->wi->surface != EGL_NO_SURFACE && !swap->wi->vsync_swap;
+	if (prev_direct || next_direct || eglGetCurrentContext() != device->plat->context)
+		device_enter_context(device);
+
+	if (!device->cur_fbo)
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_android_default_fbo(device));
 }
 
 static bool retry_window_surface(void *opaque)
@@ -485,15 +543,17 @@ static bool retry_window_surface(void *opaque)
 	struct gl_platform *plat = swap->device->plat;
 	if (!gl_platform_init_swapchain(swap))
 		return false;
-	if (!eglMakeCurrent(plat->display, swap->wi->surface, swap->wi->surface, plat->context)) {
-		blog(LOG_WARNING, "重建窗口面后 eglMakeCurrent 失败: %s", egl_error_str());
-		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
-		eglDestroySurface(plat->display, swap->wi->surface);
-		swap->wi->surface = EGL_NO_SURFACE;
-		swap->wi->applied_swap_interval = -1;
-		return false;
+	if (!swap->wi->vsync_swap) {
+		if (!eglMakeCurrent(plat->display, swap->wi->surface, swap->wi->surface, plat->context)) {
+			blog(LOG_WARNING, "重建窗口面后 eglMakeCurrent 失败: %s", egl_error_str());
+			eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
+			eglDestroySurface(plat->display, swap->wi->surface);
+			swap->wi->surface = EGL_NO_SURFACE;
+			swap->wi->applied_swap_interval = -1;
+			return false;
+		}
+		android_apply_swap_interval_if_needed(plat, swap);
 	}
-	android_apply_swap_interval_if_needed(plat, swap);
 	blog(LOG_INFO, "Android EGL 窗口面已恢复");
 	return true;
 }
@@ -503,6 +563,8 @@ bool device_is_present_ready(gs_device_t *device)
 	struct gs_swap_chain *swap = device->cur_swap;
 	if (!swap)
 		return false;
+	if (swap->wi->vsync_swap && android_vsync_swap_surface_lost(swap->wi->vsync_swap))
+		invalidate_swap_surface(device, "vsync_present");
 	if (swap->wi->surface == EGL_NO_SURFACE)
 		android_egl_retry_run(&swap->wi->retry, os_gettime_ns(), retry_window_surface, swap);
 	return swap->wi->surface != EGL_NO_SURFACE;
@@ -515,6 +577,17 @@ void device_present(gs_device_t *device)
 	if (!device_is_present_ready(device)) {
 		plat->last_present_status = GS_ANDROID_PRESENT_NOT_READY;
 		blog(LOG_ERROR, "device_present: no usable swapchain surface");
+		return;
+	}
+
+	if (device->cur_swap->wi->vsync_swap) {
+		if (android_vsync_swap_submit(device->cur_swap->wi->vsync_swap)) {
+			plat->last_present_status = GS_ANDROID_PRESENT_SUCCESS;
+			android_egl_retry_succeeded(&device->cur_swap->wi->retry);
+			return;
+		}
+		plat->last_present_status = GS_ANDROID_PRESENT_FAILED;
+		invalidate_swap_surface(device, "vsync_present");
 		return;
 	}
 

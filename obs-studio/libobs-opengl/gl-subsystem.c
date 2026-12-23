@@ -856,7 +856,11 @@ static inline struct fbo_info *get_fbo_by_tex(gs_texture_t *tex)
 static bool set_current_fbo(gs_device_t *device, struct fbo_info *fbo)
 {
 	if (device->cur_fbo != fbo) {
+#ifdef __ANDROID__
+		GLuint fbo_obj = fbo ? fbo->fbo : gl_android_default_fbo(device);
+#else
 		GLuint fbo_obj = fbo ? fbo->fbo : 0;
+#endif
 		if (!gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, fbo_obj))
 			return false;
 
@@ -1104,6 +1108,9 @@ void device_begin_frame(gs_device_t *device)
 void device_begin_scene(gs_device_t *device)
 {
 	clear_textures(device);
+#ifdef __ANDROID__
+	gl_android_begin_scene(device);
+#endif
 }
 
 static inline bool can_render(const gs_device_t *device, uint32_t num_verts)

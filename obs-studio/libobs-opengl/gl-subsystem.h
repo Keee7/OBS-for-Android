@@ -834,4 +834,6 @@ extern void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, 
 #if defined(__ANDROID__)
 extern bool gl_android_has_gl_extension(const char *extension);
 extern bool gl_android_has_egl_extension(const char *extensions, const char *name);
+extern GLuint gl_android_default_fbo(const gs_device_t *device);
+extern void gl_android_begin_scene(gs_device_t *device);
 #endif
