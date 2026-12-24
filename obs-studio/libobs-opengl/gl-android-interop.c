@@ -2152,3 +2152,10 @@ void device_android_texture_disable_ahb(gs_texture_t *tex)
 	 * and release cached EGLImages/AHardwareBuffers immediately. */
 	ahb_tex2d_trip_circuit_breaker(tex2d, true);
 }
+
+bool device_android_texture_last_upload_failed(gs_texture_t *tex)
+{
+	if (!tex || tex->type != GS_TEXTURE_2D)
+		return false;
+	return ((struct gs_texture_2d *)tex)->last_upload_failed;
+}

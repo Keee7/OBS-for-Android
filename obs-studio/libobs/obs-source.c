@@ -2344,7 +2344,7 @@ static int upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_s
 			gs_texture_set_image(tex[0], (const uint8_t *)vaddr, frame->linesize[0], false);
 			AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-			return 0;
+			return gs_android_texture_last_upload_failed(tex[0]) ? -1 : 0;
 		}
 		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
 		return -1;
@@ -2372,15 +2372,27 @@ static int upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_s
 	case CONVERT_V210:
 	case CONVERT_R10L:
 		for (size_t c = 0; c < MAX_AV_PLANES; c++) {
-			if (tex[c])
+			if (tex[c]) {
 				gs_texture_set_image(tex[c], frame->data[c], frame->linesize[c], false);
+#ifdef __ANDROID__
+				if (gs_android_texture_last_upload_failed(tex[c])) {
+					gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+					return -1;
+				}
+#endif
+			}
 		}
 		break;
 
 	case CONVERT_NONE:
 #ifdef __ANDROID__
-		if (tex[0] && frame->data[0])
+		if (tex[0] && frame->data[0]) {
 			gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);
+			if (gs_android_texture_last_upload_failed(tex[0])) {
+				gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+				return -1;
+			}
+		}
 #else
 		assert(false && "No conversion requested");
 #endif
@@ -2389,7 +2401,7 @@ static int upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_s
 #ifdef __ANDROID__
 	gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
 #endif
-	return false;
+	return 0;
 }
 
 static const char *select_conversion_technique(enum video_format format, bool full_range, uint8_t trc)
@@ -2774,16 +2786,16 @@ bool update_async_textures(struct obs_source *source, const struct obs_source_fr
 		 * post-draw GPU release fence. Fall back to CPU-read upload into tex[0]. */
 		if (frame->android_ahb) {
 			void *vaddr = NULL;
-			bool locked = false;
+			bool ok = false;
 			if (AHardwareBuffer_lock((AHardwareBuffer *)frame->android_ahb,
 						 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &vaddr) == 0 &&
 			    vaddr) {
 				gs_texture_set_image(tex[0], (const uint8_t *)vaddr, frame->linesize[0], false);
 				AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
-				locked = true;
+				ok = !gs_android_texture_last_upload_failed(tex[0]);
 			}
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-			return locked;
+			return ok;
 		}
 #endif
 		gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);

@@ -2669,15 +2669,16 @@ static bool uvc_lock_or_alloc_frame_ahb(struct obs_source_frame *f, enum video_f
 		int fence = f->android_ahb_fence_fd;
 		f->android_ahb_fence_fd = -1;
 		if (fence >= 0) {
-			/* Bounded wait so GPU backpressure never stalls the USB receive thread. */
+			/* Non-blocking check so GPU backpressure never stalls the USB receive thread
+			 * (even at 120fps / 8.33ms per frame). */
 			struct pollfd pfd = {.fd = fence, .events = POLLIN};
 			int pret;
 			do {
-				pret = poll(&pfd, 1, 6);
+				pret = poll(&pfd, 1, 0);
 			} while (pret < 0 && errno == EINTR);
 			if (pret == 0) {
 				/* Slot is still being read by GPU: preserve fence and let caller
-				 * fall back to CPU storage for this frame without disabling AHB. */
+				 * try another ready slot or fall back to CPU storage for this frame. */
 				f->android_ahb_fence_fd = fence;
 				return false;
 			}
@@ -2773,6 +2774,27 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		st->frame_cap = raw_frame_bytes(m);
 		st->pooled_ahb_locked = true;
 		return true;
+	}
+	/* If the first AHB slot is still busy on GPU (0ms non-blocking check), hold it briefly
+	 * while probing one alternate slot from the pool so another ready AHB slot can be used
+	 * immediately with zero USB wait. */
+	if (f->android_ahb && !st->ahb_disabled && uvc_ahb_property_enabled()) {
+		struct obs_source_frame *alt = obs_source_acquire_async_frame(s->source, fmt, m->w, m->h);
+		obs_source_discard_async_frame(s->source, f);
+		f = alt;
+		if (!f) {
+			st->frame_buf = st->fallback_frame_buf;
+			st->frame_cap = st->fallback_frame_cap;
+			return false;
+		}
+		if (uvc_lock_or_alloc_frame_ahb(f, fmt, m->w, m->h, mode_kind_name(m->kind), &st->ahb_disabled, &vaddr,
+						NULL)) {
+			st->pooled_frame = f;
+			st->frame_buf = vaddr;
+			st->frame_cap = raw_frame_bytes(m);
+			st->pooled_ahb_locked = true;
+			return true;
+		}
 	}
 
 	if (!f->data[0] || f->linesize[0] != stride) {

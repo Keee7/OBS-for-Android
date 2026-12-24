@@ -1636,6 +1636,15 @@ bool gs_android_ahb_tex2d_is_disabled(void)
 {
 	return os_atomic_load_bool(&g_android_ahb_tex2d_disabled);
 }
+
+bool gs_android_texture_last_upload_failed(gs_texture_t *tex)
+{
+	if (!tex || !gs_valid("gs_android_texture_last_upload_failed"))
+		return false;
+	if (!thread_graphics->exports.device_android_texture_last_upload_failed)
+		return false;
+	return thread_graphics->exports.device_android_texture_last_upload_failed(tex);
+}
 #endif
 
 #ifdef __ANDROID__

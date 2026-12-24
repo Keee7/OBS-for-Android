@@ -56,6 +56,7 @@ struct gs_exports {
 	bool (*device_android_texture_bind_hardware_buffer)(gs_texture_t *, void *);
 	int (*device_android_create_native_fence_fd)(void);
 	void (*device_android_texture_disable_ahb)(gs_texture_t *);
+	bool (*device_android_texture_last_upload_failed)(gs_texture_t *);
 	int (*device_android_last_present_status)(gs_device_t *device);
 	void (*device_android_gpu_timer_begin)(gs_device_t *device);
 	void (*device_android_gpu_timer_end)(gs_device_t *device);

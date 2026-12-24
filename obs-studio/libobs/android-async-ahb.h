@@ -209,12 +209,16 @@ static inline bool android_async_ahb_upload_cpu_fallback(gs_texture_t *tex[MAX_A
 	linesizes[0] = frame->linesize[0];
 	android_async_ahb_populate_planes(frame->format, frame->width, frame->height, (uint8_t *)vaddr, planes,
 					  linesizes);
+	bool ok = true;
 	for (size_t c = 0; c < 3; c++) {
-		if (tex[c] && planes[c])
+		if (tex[c] && planes[c]) {
 			gs_texture_set_image(tex[c], planes[c], linesizes[c], false);
+			if (gs_android_texture_last_upload_failed(tex[c]))
+				ok = false;
+		}
 	}
 	AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
-	return true;
+	return ok;
 }
 
 #endif /* __ANDROID__ */

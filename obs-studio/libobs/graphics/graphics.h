@@ -386,6 +386,8 @@ EXPORT int gs_android_create_native_fence_fd(void);
 EXPORT void gs_android_texture_disable_ahb(gs_texture_t *tex);
 /* Returns true if the GL backend has tripped the AHB->GL_TEXTURE_2D circuit breaker. */
 EXPORT bool gs_android_ahb_tex2d_is_disabled(void);
+/* Returns true if the most recent gs_texture_set_image() on this 2D texture failed. */
+EXPORT bool gs_android_texture_last_upload_failed(gs_texture_t *tex);
 
 /* Result of the most recent gs_present() until the next one. */
 enum gs_android_present_status {

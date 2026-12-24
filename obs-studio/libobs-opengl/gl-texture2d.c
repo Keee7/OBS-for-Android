@@ -251,6 +251,10 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 	if (!is_texture_2d(tex, "gs_texture_map"))
 		goto fail;
 
+#if defined(__ANDROID__)
+	tex2d->last_upload_failed = false;
+#endif
+
 	if (!tex2d->base.is_dynamic) {
 		blog(LOG_ERROR, "Texture is not dynamic");
 		goto fail;
@@ -294,6 +298,10 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 	return true;
 
 fail:
+#if defined(__ANDROID__)
+	if (tex && tex->type == GS_TEXTURE_2D)
+		tex2d->last_upload_failed = true;
+#endif
 	blog(LOG_ERROR, "gs_texture_map (GL) failed");
 	return false;
 }
@@ -388,6 +396,10 @@ void gs_texture_unmap(gs_texture_t *tex)
 	return;
 
 failed:
+#if defined(__ANDROID__)
+	if (tex && tex->type == GS_TEXTURE_2D)
+		tex2d->last_upload_failed = true;
+#endif
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
 	gl_bind_texture(GL_TEXTURE_2D, 0);
 	blog(LOG_ERROR, "gs_texture_unmap (GL) failed");
