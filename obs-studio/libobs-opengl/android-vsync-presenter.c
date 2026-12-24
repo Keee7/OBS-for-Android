@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <EGL/eglext.h>
@@ -20,6 +21,7 @@
 
 #define VSYNC_SLOT_COUNT 3
 #define VSYNC_STATS_WINDOW_NS UINT64_C(5000000000)
+#define VSYNC_DETACH_TIMEOUT_NS UINT64_C(500000000)
 
 #ifndef EGL_NO_SYNC_KHR
 #define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
@@ -65,7 +67,9 @@ struct android_vsync_swap {
 	bool surface_lost;
 	bool detaching;
 	bool detached_ack;
+	bool deferred_free;
 	bool presenting;
+	uint64_t last_presented_vsync_gen;
 
 	struct vsync_slot slots[VSYNC_SLOT_COUNT];
 	int write_slot;
@@ -104,6 +108,7 @@ struct android_vsync_presenter {
 	bool active;
 	bool stopping;
 	bool vsync_armed;
+	uint64_t vsync_gen;
 
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
@@ -217,16 +222,46 @@ static GLuint create_blit_program(void)
 	return prog;
 }
 
-static void presenter_wait_sync(struct android_vsync_presenter *p, EGLSyncKHR sync)
+static bool presenter_wait_sync(struct android_vsync_presenter *p, EGLSyncKHR sync)
 {
 	if (sync == EGL_NO_SYNC_KHR)
-		return;
+		return true;
 	bool waited = false;
 	if (p->wait_sync && p->wait_sync(p->display, sync, 0) == EGL_TRUE)
 		waited = true;
-	if (!waited && p->client_wait_sync)
-		(void)p->client_wait_sync(p->display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 100000000ULL);
+	if (!waited && p->client_wait_sync) {
+		const EGLint status =
+			p->client_wait_sync(p->display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 100000000ULL);
+		if (status == EGL_CONDITION_SATISFIED_KHR)
+			waited = true;
+	}
 	p->destroy_sync(p->display, sync);
+	return waited;
+}
+
+static void presenter_free_deferred_swap(struct android_vsync_presenter *p, struct android_vsync_swap *s)
+{
+	/* Called on presenter thread (shared EGLContext) after s->presenting is false.
+	 * Per-context FBOs were already deleted on the graphics thread during timeout. */
+	for (int i = 0; i < VSYNC_SLOT_COUNT; i++) {
+		if (s->slots[i].produced_sync != EGL_NO_SYNC_KHR) {
+			p->destroy_sync(p->display, s->slots[i].produced_sync);
+			s->slots[i].produced_sync = EGL_NO_SYNC_KHR;
+		}
+		if (s->slots[i].consumed_sync != EGL_NO_SYNC_KHR) {
+			p->destroy_sync(p->display, s->slots[i].consumed_sync);
+			s->slots[i].consumed_sync = EGL_NO_SYNC_KHR;
+		}
+		if (s->slots[i].ds_rbo) {
+			glDeleteRenderbuffers(1, &s->slots[i].ds_rbo);
+			s->slots[i].ds_rbo = 0;
+		}
+		if (s->slots[i].tex) {
+			glDeleteTextures(1, &s->slots[i].tex);
+			s->slots[i].tex = 0;
+		}
+	}
+	bfree(s);
 }
 
 static void presenter_stats_maybe_flush(struct android_vsync_presenter *p, uint64_t now_ns)
@@ -276,13 +311,23 @@ static void presenter_release_surface_binding(struct android_vsync_presenter *p)
 static void presenter_ack_detaching_locked(struct android_vsync_presenter *p)
 {
 	bool any_acked = false;
-	for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
-		if (s->detaching && !s->detached_ack) {
+	struct android_vsync_swap **pp = &p->swaps;
+	while (*pp) {
+		struct android_vsync_swap *s = *pp;
+		if (s->detaching && !s->presenting) {
 			if (p->bound_surface == s->surface)
 				presenter_release_surface_binding(p);
-			s->detached_ack = true;
-			any_acked = true;
+			if (s->deferred_free) {
+				*pp = s->next;
+				presenter_free_deferred_swap(p, s);
+				continue;
+			}
+			if (!s->detached_ack) {
+				s->detached_ack = true;
+				any_acked = true;
+			}
 		}
+		pp = &s->next;
 	}
 	if (any_acked)
 		pthread_cond_broadcast(&p->cond);
@@ -299,9 +344,11 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		pthread_mutex_unlock(&p->mutex);
 		return;
 	}
+	const uint64_t gen = ++p->vsync_gen;
 	p->stats.vsyncs++;
 
-	/* Snapshot dirty swapchains one by one while keeping the lock short. */
+	/* Present at most one snapshot per swapchain per VSync callback; newly arriving
+	 * frames are deferred to the next VSync so no single window can starve others. */
 	for (;;) {
 		struct android_vsync_swap *target = NULL;
 		int slot_idx = -1;
@@ -314,9 +361,10 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
 			if (s->detaching || s->surface_lost || s->surface == EGL_NO_SURFACE)
 				continue;
-			if (s->pending_slot < 0)
+			if (s->pending_slot < 0 || s->last_presented_vsync_gen == gen)
 				continue;
 			target = s;
+			target->last_presented_vsync_gen = gen;
 			slot_idx = s->pending_slot;
 			s->pending_slot = -1;
 			s->presenting_slot = slot_idx;
@@ -351,9 +399,13 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 			if (need_swap_interval)
 				eglSwapInterval(p->display, 0);
 
-			presenter_wait_sync(p, prod_sync);
+			if (!presenter_wait_sync(p, prod_sync)) {
+				ok = false;
+			}
 			prod_sync = EGL_NO_SYNC_KHR;
+		}
 
+		if (ok) {
 			EGLint sw = 0, sh = 0;
 			eglQuerySurface(p->display, surf, EGL_WIDTH, &sw);
 			eglQuerySurface(p->display, surf, EGL_HEIGHT, &sh);
@@ -381,6 +433,8 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 				glDrawArrays(GL_TRIANGLES, 0, 3);
 				glBindTexture(GL_TEXTURE_2D, 0);
 				cons_sync = p->create_sync(p->display, EGL_SYNC_FENCE_KHR, NULL);
+				if (cons_sync == EGL_NO_SYNC_KHR)
+					glFinish();
 				if (!eglSwapBuffers(p->display, surf)) {
 					ok = false;
 					surface_lost = true;
@@ -409,10 +463,7 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		target->presenting_slot = -1;
 		target->presenting = false;
 		if (target->detaching) {
-			if (p->bound_surface == target->surface)
-				presenter_release_surface_binding(p);
-			target->detached_ack = true;
-			pthread_cond_broadcast(&p->cond);
+			presenter_ack_detaching_locked(p);
 		}
 
 		if (ok) {
@@ -531,7 +582,10 @@ static void *presenter_thread_main(void *arg)
 	}
 
 	if (ok) {
-		ALooper_addFd(looper, p->wake_fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_wake_fd, p);
+		if (ALooper_addFd(looper, p->wake_fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_wake_fd, p) != 1) {
+			blog(LOG_ERROR, "Android VSync presenter: ALooper_addFd failed; falling back to sync present");
+			ok = false;
+		}
 	}
 
 	pthread_mutex_lock(&p->mutex);
@@ -560,6 +614,9 @@ static void *presenter_thread_main(void *arg)
 
 	if (p->context != EGL_NO_CONTEXT && p->pbuffer != EGL_NO_SURFACE &&
 	    eglMakeCurrent(p->display, p->pbuffer, p->pbuffer, p->context)) {
+		pthread_mutex_lock(&p->mutex);
+		presenter_ack_detaching_locked(p);
+		pthread_mutex_unlock(&p->mutex);
 		if (p->sampler)
 			glDeleteSamplers(1, &p->sampler);
 		if (p->vao)
@@ -629,7 +686,11 @@ struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay displa
 	p->choreo_post_cb = choreo_post32;
 	p->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	pthread_mutex_init(&p->mutex, NULL);
-	pthread_cond_init(&p->cond, NULL);
+	pthread_condattr_t cond_attr;
+	pthread_condattr_init(&cond_attr);
+	pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&p->cond, &cond_attr);
+	pthread_condattr_destroy(&cond_attr);
 
 	if (p->wake_fd < 0 || pthread_create(&p->thread, NULL, presenter_thread_main, p) != 0) {
 		android_vsync_presenter_destroy(p);
@@ -777,13 +838,44 @@ void android_vsync_swap_destroy(struct android_vsync_swap *s)
 		return;
 	struct android_vsync_presenter *p = s->presenter;
 
+	bool detached = true;
 	pthread_mutex_lock(&p->mutex);
 	s->detaching = true;
 	s->pending_slot = -1;
 	if (p->thread_started && !p->stopping) {
 		wake_presenter(p);
-		while ((s->presenting || !s->detached_ack) && !p->stopping)
-			pthread_cond_wait(&p->cond, &p->mutex);
+		struct timespec deadline;
+		clock_gettime(CLOCK_MONOTONIC, &deadline);
+		deadline.tv_nsec += (long)VSYNC_DETACH_TIMEOUT_NS;
+		if (deadline.tv_nsec >= 1000000000L) {
+			deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+			deadline.tv_nsec %= 1000000000L;
+		}
+		while ((s->presenting || !s->detached_ack) && !p->stopping) {
+			if (pthread_cond_timedwait(&p->cond, &p->mutex, &deadline) == ETIMEDOUT) {
+				detached = !(s->presenting || !s->detached_ack);
+				break;
+			}
+		}
+	}
+
+	if (!detached) {
+		/* Presenter is still blocked (e.g. eglSwapBuffers stall). Delete per-context
+		 * FBOs now on the graphics thread (presenter never touches FBOs) and let the
+		 * presenter thread free shared textures, renderbuffers, syncs, and the struct
+		 * once presenting finishes, avoiding both deadlock and UAF. */
+		blog(LOG_WARNING,
+		     "Android VSync presenter: swap detach timed out after %llums; deferring shared resource cleanup",
+		     (unsigned long long)(VSYNC_DETACH_TIMEOUT_NS / UINT64_C(1000000)));
+		for (int i = 0; i < VSYNC_SLOT_COUNT; i++) {
+			if (s->slots[i].fbo) {
+				glDeleteFramebuffers(1, &s->slots[i].fbo);
+				s->slots[i].fbo = 0;
+			}
+		}
+		s->deferred_free = true;
+		pthread_mutex_unlock(&p->mutex);
+		return;
 	}
 
 	struct android_vsync_swap **pp = &p->swaps;
@@ -817,24 +909,56 @@ GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *s, uint32_t wid
 	struct android_vsync_presenter *p = s->presenter;
 
 	int chosen = -1;
-	EGLSyncKHR cons_sync = EGL_NO_SYNC_KHR;
+	int candidates[VSYNC_SLOT_COUNT];
+	EGLSyncKHR cand_syncs[VSYNC_SLOT_COUNT];
+	int cand_count = 0;
+
 	pthread_mutex_lock(&p->mutex);
+	const int start = (s->write_slot >= 0 && s->write_slot < VSYNC_SLOT_COUNT) ? s->write_slot : 0;
 	for (int i = 0; i < VSYNC_SLOT_COUNT; i++) {
-		const int idx = (s->write_slot + i) % VSYNC_SLOT_COUNT;
+		const int idx = (start + i) % VSYNC_SLOT_COUNT;
 		if (idx != s->presenting_slot && idx != s->pending_slot) {
-			chosen = idx;
-			cons_sync = s->slots[idx].consumed_sync;
+			candidates[cand_count] = idx;
+			cand_syncs[cand_count] = s->slots[idx].consumed_sync;
 			s->slots[idx].consumed_sync = EGL_NO_SYNC_KHR;
-			break;
+			cand_count++;
 		}
 	}
-	if (chosen < 0)
-		chosen = 0;
-	s->write_slot = chosen;
 	pthread_mutex_unlock(&p->mutex);
 
-	if (cons_sync != EGL_NO_SYNC_KHR)
-		presenter_wait_sync(p, cons_sync);
+	for (int i = 0; i < cand_count; i++) {
+		if (presenter_wait_sync(p, cand_syncs[i])) {
+			cand_syncs[i] = EGL_NO_SYNC_KHR;
+			chosen = candidates[i];
+			/* Restore any unexamined candidates' consumed_syncs so they are not leaked. */
+			if (i + 1 < cand_count) {
+				pthread_mutex_lock(&p->mutex);
+				for (int j = i + 1; j < cand_count; j++) {
+					if (cand_syncs[j] != EGL_NO_SYNC_KHR) {
+						const int ridx = candidates[j];
+						if (s->slots[ridx].consumed_sync == EGL_NO_SYNC_KHR)
+							s->slots[ridx].consumed_sync = cand_syncs[j];
+						else
+							p->destroy_sync(p->display, cand_syncs[j]);
+					}
+				}
+				pthread_mutex_unlock(&p->mutex);
+			}
+			break;
+		}
+		cand_syncs[i] = EGL_NO_SYNC_KHR;
+	}
+
+	if (chosen < 0) {
+		pthread_mutex_lock(&p->mutex);
+		s->write_slot = -1;
+		pthread_mutex_unlock(&p->mutex);
+		return 0;
+	}
+
+	pthread_mutex_lock(&p->mutex);
+	s->write_slot = chosen;
+	pthread_mutex_unlock(&p->mutex);
 
 	if (!ensure_slot_gl(&s->slots[chosen], width, height, s->surface_is_srgb))
 		return 0;
@@ -858,7 +982,10 @@ bool android_vsync_swap_submit(struct android_vsync_swap *s)
 		return false;
 
 	EGLSyncKHR sync = p->create_sync(p->display, EGL_SYNC_FENCE_KHR, NULL);
-	glFlush();
+	if (sync != EGL_NO_SYNC_KHR)
+		glFlush();
+	else
+		glFinish();
 
 	bool lost = false;
 	bool need_wake = false;
