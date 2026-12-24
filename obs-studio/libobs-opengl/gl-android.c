@@ -292,18 +292,30 @@ void gl_platform_destroy(struct gl_platform *plat)
 	if (!plat)
 		return;
 
+	bool presenter_clean = true;
 	if (plat->vsync_presenter) {
-		android_vsync_presenter_destroy(plat->vsync_presenter);
+		presenter_clean = android_vsync_presenter_destroy(plat->vsync_presenter);
 		plat->vsync_presenter = NULL;
 	}
 
 	if (plat->display != EGL_NO_DISPLAY) {
 		eglMakeCurrent(plat->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-		if (plat->context != EGL_NO_CONTEXT)
-			eglDestroyContext(plat->display, plat->context);
-		if (plat->pbuffer != EGL_NO_SURFACE)
-			eglDestroySurface(plat->display, plat->pbuffer);
-		eglTerminate(plat->display);
+		if (presenter_clean) {
+			if (plat->context != EGL_NO_CONTEXT)
+				eglDestroyContext(plat->display, plat->context);
+			if (plat->pbuffer != EGL_NO_SURFACE)
+				eglDestroySurface(plat->display, plat->pbuffer);
+			eglTerminate(plat->display);
+		} else {
+			/* Presenter thread timed out and was detached: keep EGLDisplay/shared context
+			 * alive and pin this module in memory so gs_destroy()'s dlclose() cannot unmap
+			 * code while the detached thread is still unwinding. */
+			Dl_info dli = {0};
+			if (dladdr((const void *)gl_platform_destroy, &dli) && dli.dli_fname)
+				(void)dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_NOW);
+			blog(LOG_WARNING,
+			     "gl_platform_destroy: skipped eglTerminate and pinned backend module after presenter detach");
+		}
 	}
 
 	bfree(plat);

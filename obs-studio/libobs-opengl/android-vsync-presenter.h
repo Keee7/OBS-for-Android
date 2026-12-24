@@ -11,7 +11,8 @@ struct android_vsync_swap;
 
 struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay display, EGLConfig config,
 							       EGLContext shared_context);
-void android_vsync_presenter_destroy(struct android_vsync_presenter *presenter);
+/* Returns true if the presenter thread exited cleanly; false if shutdown timed out and detached. */
+bool android_vsync_presenter_destroy(struct android_vsync_presenter *presenter);
 bool android_vsync_presenter_is_active(const struct android_vsync_presenter *presenter);
 
 struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presenter *presenter, EGLSurface surface,

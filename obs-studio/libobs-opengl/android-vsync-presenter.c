@@ -326,27 +326,51 @@ static void presenter_release_surface_binding(struct android_vsync_presenter *p)
 
 static void presenter_ack_detaching_locked(struct android_vsync_presenter *p)
 {
-	bool any_acked = false;
-	struct android_vsync_swap **pp = &p->swaps;
-	while (*pp) {
-		struct android_vsync_swap *s = *pp;
-		if (s->detaching && !s->presenting) {
-			if (p->bound_surface == s->surface)
-				presenter_release_surface_binding(p);
-			if (s->deferred_free) {
-				*pp = s->next;
-				presenter_free_deferred_swap(p, s);
-				continue;
+	/* Never hold p->mutex across eglMakeCurrent / GL cleanup so callers waiting in
+	 * pthread_cond_timedwait() are guaranteed to wake within their deadline. */
+	for (;;) {
+		bool need_release_binding = false;
+		struct android_vsync_swap *deferred_list = NULL;
+		bool any_acked = false;
+
+		struct android_vsync_swap **pp = &p->swaps;
+		while (*pp) {
+			struct android_vsync_swap *s = *pp;
+			if (s->detaching && !s->presenting) {
+				if (p->bound_surface == s->surface) {
+					need_release_binding = true;
+					break;
+				}
+				if (s->deferred_free) {
+					*pp = s->next;
+					s->next = deferred_list;
+					deferred_list = s;
+					continue;
+				}
+				if (!s->detached_ack) {
+					s->detached_ack = true;
+					any_acked = true;
+				}
 			}
-			if (!s->detached_ack) {
-				s->detached_ack = true;
-				any_acked = true;
-			}
+			pp = &s->next;
 		}
-		pp = &s->next;
+
+		if (any_acked)
+			pthread_cond_broadcast(&p->cond);
+
+		if (!need_release_binding && !deferred_list)
+			break;
+
+		pthread_mutex_unlock(&p->mutex);
+		if (need_release_binding)
+			presenter_release_surface_binding(p);
+		while (deferred_list) {
+			struct android_vsync_swap *next = deferred_list->next;
+			presenter_free_deferred_swap(p, deferred_list);
+			deferred_list = next;
+		}
+		pthread_mutex_lock(&p->mutex);
 	}
-	if (any_acked)
-		pthread_cond_broadcast(&p->cond);
 }
 
 static void presenter_arm_vsync_locked(struct android_vsync_presenter *p);
@@ -735,10 +759,10 @@ struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay displa
 	return p;
 }
 
-void android_vsync_presenter_destroy(struct android_vsync_presenter *p)
+bool android_vsync_presenter_destroy(struct android_vsync_presenter *p)
 {
 	if (!p)
-		return;
+		return true;
 	if (p->thread_started) {
 		bool exited = false;
 		pthread_mutex_lock(&p->mutex);
@@ -760,12 +784,13 @@ void android_vsync_presenter_destroy(struct android_vsync_presenter *p)
 		p->thread_started = false;
 		if (!exited) {
 			/* Presenter thread is wedged (e.g. blocked in eglSwapBuffers). Detach and
-			 * intentionally leak p rather than deadlocking graphics shutdown or UAF. */
+			 * intentionally leak p rather than deadlocking graphics shutdown or UAF.
+			 * Caller must also keep EGLDisplay and libobs-opengl pinned. */
 			blog(LOG_ERROR,
 			     "Android VSync presenter: shutdown timed out after %llums; detaching presenter thread",
 			     (unsigned long long)(VSYNC_SHUTDOWN_TIMEOUT_NS / UINT64_C(1000000)));
 			pthread_detach(p->thread);
-			return;
+			return false;
 		}
 		pthread_join(p->thread, NULL);
 	}
@@ -776,6 +801,7 @@ void android_vsync_presenter_destroy(struct android_vsync_presenter *p)
 	pthread_cond_destroy(&p->cond);
 	pthread_mutex_destroy(&p->mutex);
 	bfree(p);
+	return true;
 }
 
 bool android_vsync_presenter_is_active(const struct android_vsync_presenter *p)
