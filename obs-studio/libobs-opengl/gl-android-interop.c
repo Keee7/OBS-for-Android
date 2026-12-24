@@ -1248,8 +1248,17 @@ static bool should_log_throttled(struct interop_log_throttle *log)
 	return false;
 }
 
-static bool wait_and_close_fence_fd(struct external_texture *t, int fence_fd)
+static inline void return_unconsumed_acquire_fence(int acquire_fence_fd, int *release_fence_fd)
 {
+	if (release_fence_fd)
+		*release_fence_fd = acquire_fence_fd;
+	else if (acquire_fence_fd >= 0)
+		close(acquire_fence_fd);
+}
+
+static bool wait_fence_fd_cpu(struct external_texture *t, int *fence_fd_io)
+{
+	const int fence_fd = fence_fd_io ? *fence_fd_io : -1;
 	if (fence_fd < 0)
 		return true;
 	struct pollfd pfd = {
@@ -1261,9 +1270,11 @@ static bool wait_and_close_fence_fd(struct external_texture *t, int fence_fd)
 		ret = poll(&pfd, 1, 1000);
 	} while (ret < 0 && errno == EINTR);
 	const int err = (ret < 0) ? errno : 0;
-	close(fence_fd);
-	if (ret > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL)))
+	if (ret > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL))) {
+		close(fence_fd);
+		*fence_fd_io = -1;
 		return true;
+	}
 	if (should_log_throttled(&t->fence_poll_log)) {
 		if (ret == 0) {
 			blog(LOG_WARNING,
@@ -1280,8 +1291,9 @@ static bool wait_and_close_fence_fd(struct external_texture *t, int fence_fd)
 	return false;
 }
 
-static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
+static bool wait_acquire_fence(struct external_texture *t, int *acquire_fence_fd_io)
 {
+	const int acquire_fence_fd = acquire_fence_fd_io ? *acquire_fence_fd_io : -1;
 	if (acquire_fence_fd < 0)
 		return true;
 	if (t->native_fence_sync && (t->wait_sync || t->client_wait_sync)) {
@@ -1290,7 +1302,8 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 		 * transfers to EGL upon calling eglCreateSyncKHR regardless of whether
 		 * it succeeds or fails. Do NOT close egl_fd on failure (closing a fd
 		 * already closed by the driver risks closing a reused fd in another
-		 * thread); we still hold our untouched acquire_fence_fd for poll(). */
+		 * thread); keep *acquire_fence_fd_io open until wait succeeds so
+		 * callers can return it as release fence if wait fails. */
 		const int egl_fd = dup(acquire_fence_fd);
 		if (egl_fd >= 0) {
 			const EGLint attribs[] = {
@@ -1300,8 +1313,6 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 			};
 			EGLSyncKHR sync = t->create_sync(t->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs);
 			if (sync != EGL_NO_SYNC_KHR) {
-				/* eglCreateSyncKHR took ownership of egl_fd; close our copy now. */
-				close(acquire_fence_fd);
 				bool ready = false;
 				if (t->wait_sync) {
 					if (t->wait_sync(t->egl_display, sync, 0) == EGL_TRUE) {
@@ -1333,6 +1344,10 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 					}
 				}
 				t->destroy_sync(t->egl_display, sync);
+				if (ready) {
+					close(acquire_fence_fd);
+					*acquire_fence_fd_io = -1;
+				}
 				return ready;
 			}
 			const EGLint create_err = eglGetError();
@@ -1350,7 +1365,7 @@ static bool wait_acquire_fence(struct external_texture *t, int acquire_fence_fd)
 			}
 		}
 	}
-	return wait_and_close_fence_fd(t, acquire_fence_fd);
+	return wait_fence_fd_cpu(t, acquire_fence_fd_io);
 }
 
 static int create_release_fence(struct external_texture *t)
@@ -1507,12 +1522,13 @@ static gs_texture_t *render_external_texture(struct external_texture *t, const f
 	const uint64_t t0 = os_gettime_ns();
 	if (release_fence_fd)
 		*release_fence_fd = -1;
-	if (!wait_acquire_fence(t, acquire_fence_fd)) {
+	if (!wait_acquire_fence(t, &acquire_fence_fd)) {
 		if (should_log_throttled(&t->render_skip_log)) {
 			blog(LOG_WARNING,
 			     "Android interop: skipping OES->2D render (%ux%u) because acquire fence wait failed (count=%u)",
 			     t->width, t->height, t->render_skip_log.count);
 		}
+		return_unconsumed_acquire_fence(acquire_fence_fd, release_fence_fd);
 		t->ext_stats.renders_fail++;
 		if (allow_flush)
 			ext_stats_maybe_flush(t, os_gettime_ns());
@@ -1614,13 +1630,12 @@ gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_
 							    const float *transform, int acquire_fence_fd,
 							    int *release_fence_fd)
 {
-	if (release_fence_fd)
-		*release_fence_fd = -1;
 	if (!texture || !transform) {
-		if (acquire_fence_fd >= 0)
-			close(acquire_fence_fd);
+		return_unconsumed_acquire_fence(acquire_fence_fd, release_fence_fd);
 		return NULL;
 	}
+	if (release_fence_fd)
+		*release_fence_fd = -1;
 	return render_external_texture((struct external_texture *)texture, transform, acquire_fence_fd,
 				       release_fence_fd, EGL_NO_IMAGE_KHR, true);
 }
@@ -1812,20 +1827,18 @@ gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_android_ex
 								   void *hardware_buffer, const float *transform,
 								   int acquire_fence_fd, int *release_fence_fd)
 {
-	if (release_fence_fd)
-		*release_fence_fd = -1;
 	struct external_texture *t = texture;
 	if (!t || !t->external || !hardware_buffer || !transform) {
-		if (acquire_fence_fd >= 0)
-			close(acquire_fence_fd);
+		return_unconsumed_acquire_fence(acquire_fence_fd, release_fence_fd);
 		return NULL;
 	}
+	if (release_fence_fd)
+		*release_fence_fd = -1;
 	const uint64_t op_t0 = os_gettime_ns();
 	gs_texture_t *result = NULL;
 	if (!p1a_merged_enabled()) {
 		if (!set_buffer_internal(t, hardware_buffer, false)) {
-			if (acquire_fence_fd >= 0)
-				close(acquire_fence_fd);
+			return_unconsumed_acquire_fence(acquire_fence_fd, release_fence_fd);
 		} else {
 			result = render_external_texture(t, transform, acquire_fence_fd, release_fence_fd,
 							 EGL_NO_IMAGE_KHR, false);
@@ -1836,8 +1849,7 @@ gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_android_ex
 		t->ext_stats.buffers_bound++;
 		t->ext_stats.bind_us_sum += (t_res > op_t0 ? (t_res - op_t0) : 0) / 1000ULL;
 		if (image == EGL_NO_IMAGE_KHR) {
-			if (acquire_fence_fd >= 0)
-				close(acquire_fence_fd);
+			return_unconsumed_acquire_fence(acquire_fence_fd, release_fence_fd);
 		} else {
 			result = render_external_texture(t, transform, acquire_fence_fd, release_fence_fd, image,
 							 false);

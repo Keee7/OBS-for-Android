@@ -1571,13 +1571,18 @@ gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android_extern
 							       void *ahardware_buffer, const float transform[16],
 							       int acquire_fence_fd, int *release_fence_fd)
 {
-	if (release_fence_fd)
-		*release_fence_fd = -1;
-	if (!texture || !ahardware_buffer || !transform || !gs_valid("gs_android_external_texture_render_buffer_fenced")) {
-		if (acquire_fence_fd >= 0)
+	if (!texture || !ahardware_buffer || !transform ||
+	    !gs_valid("gs_android_external_texture_render_buffer_fenced")) {
+		/* Buffer was not accessed by GPU: preserve acquire_fence_fd as release fence
+		 * so the producer retains its write-completion barrier when recycling the buffer. */
+		if (release_fence_fd)
+			*release_fence_fd = acquire_fence_fd;
+		else if (acquire_fence_fd >= 0)
 			close(acquire_fence_fd);
 		return NULL;
 	}
+	if (release_fence_fd)
+		*release_fence_fd = -1;
 	return thread_graphics->exports.device_android_external_texture_render_buffer_fenced(
 		texture, ahardware_buffer, transform, acquire_fence_fd, release_fence_fd);
 }
