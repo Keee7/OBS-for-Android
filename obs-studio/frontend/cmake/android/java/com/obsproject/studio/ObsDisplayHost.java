@@ -131,7 +131,7 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         return enabled;
     }
 
-    private static String readSystemProperty(final String key) {
+    static String readSystemProperty(final String key) {
         try {
             Class<?> cls = Class.forName("android.os.SystemProperties");
             java.lang.reflect.Method get = cls.getMethod("get", String.class, String.class);
