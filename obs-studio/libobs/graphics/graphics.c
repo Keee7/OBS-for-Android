@@ -1600,13 +1600,18 @@ void gs_android_external_texture_destroy(gs_android_external_texture_t *texture)
 		thread_graphics->exports.device_android_external_texture_destroy(texture);
 }
 
+static volatile bool g_android_ahb_tex2d_disabled = false;
+
 bool gs_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *ahardware_buffer)
 {
 	if (!tex || !ahardware_buffer || !gs_valid("gs_android_texture_bind_hardware_buffer"))
 		return false;
 	if (!thread_graphics->exports.device_android_texture_bind_hardware_buffer)
 		return false;
-	return thread_graphics->exports.device_android_texture_bind_hardware_buffer(tex, ahardware_buffer);
+	const bool ok = thread_graphics->exports.device_android_texture_bind_hardware_buffer(tex, ahardware_buffer);
+	if (!ok)
+		os_atomic_set_bool(&g_android_ahb_tex2d_disabled, true);
+	return ok;
 }
 
 int gs_android_create_native_fence_fd(void)
@@ -1620,10 +1625,16 @@ int gs_android_create_native_fence_fd(void)
 
 void gs_android_texture_disable_ahb(gs_texture_t *tex)
 {
+	os_atomic_set_bool(&g_android_ahb_tex2d_disabled, true);
 	if (!tex || !gs_valid("gs_android_texture_disable_ahb"))
 		return;
 	if (thread_graphics->exports.device_android_texture_disable_ahb)
 		thread_graphics->exports.device_android_texture_disable_ahb(tex);
+}
+
+bool gs_android_ahb_tex2d_is_disabled(void)
+{
+	return os_atomic_load_bool(&g_android_ahb_tex2d_disabled);
 }
 #endif
 

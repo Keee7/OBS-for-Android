@@ -384,6 +384,8 @@ EXPORT bool gs_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *aha
 EXPORT int gs_android_create_native_fence_fd(void);
 /* Emergency sync + circuit breaker when native fence creation fails on an AHB-bound texture. */
 EXPORT void gs_android_texture_disable_ahb(gs_texture_t *tex);
+/* Returns true if the GL backend has tripped the AHB->GL_TEXTURE_2D circuit breaker. */
+EXPORT bool gs_android_ahb_tex2d_is_disabled(void);
 
 /* Result of the most recent gs_present() until the next one. */
 enum gs_android_present_status {

@@ -911,18 +911,39 @@ float raw_rgba_p010_u10(float lo, float hi)
 	return float((hi8 << 2u) | (lo8 >> 6u)) / 1023.0;
 }
 
+float2 raw_rgba_nv12_uv(int cx, int cy, int w, int h)
+{
+	int uv_byte = (cy & 1) * w + cx * 2;
+	float4 uv4 = image.Load(int3(uv_byte >> 2, (h >> 1) + (cy >> 1), 0));
+	return ((uv_byte & 2) == 0) ? uv4.xy : uv4.zw;
+}
+
+float2 raw_rgba_p010_uv(int cx, int cy, int w, int h)
+{
+	int uv_tx = (cy & 1) * (w >> 1) + cx;
+	float4 uv4 = image.Load(int3(uv_tx, (h >> 1) + (cy >> 1), 0));
+	return float2(raw_rgba_p010_u10(uv4.x, uv4.y), raw_rgba_p010_u10(uv4.z, uv4.w));
+}
+
 float3 sample_p010_raw_rgba(int px, int py, int w, int h)
 {
 	int y_tx = (py & 1) * (w >> 1) + (px >> 1);
 	float4 y4 = image.Load(int3(y_tx, py >> 1, 0));
 	float y = ((px & 1) == 0) ? raw_rgba_p010_u10(y4.x, y4.y) : raw_rgba_p010_u10(y4.z, y4.w);
 
-	int uv_y = py >> 1;
-	int uv_tx = (uv_y & 1) * (w >> 1) + (px >> 1);
-	float4 uv4 = image.Load(int3(uv_tx, (h >> 1) + (uv_y >> 1), 0));
-	float u = raw_rgba_p010_u10(uv4.x, uv4.y);
-	float v = raw_rgba_p010_u10(uv4.z, uv4.w);
-	return float3(y, u, v);
+	int cx0 = max((px - 1) >> 1, 0);
+	int cx1 = min((px + 1) >> 1, (w >> 1) - 1);
+	int cy0 = max((py - 1) >> 1, 0);
+	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
+	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
+
+	float2 uv00 = raw_rgba_p010_uv(cx0, cy0, w, h);
+	float2 uv10 = raw_rgba_p010_uv(cx1, cy0, w, h);
+	float2 uv01 = raw_rgba_p010_uv(cx0, cy1, w, h);
+	float2 uv11 = raw_rgba_p010_uv(cx1, cy1, w, h);
+	float2 cbcr = lerp(lerp(uv00, uv10, fx), lerp(uv01, uv11, fx), fy);
+	return float3(y, cbcr);
 }
 
 float3 sample_bgr3_raw_rgba(int px, int py, int w)
@@ -941,7 +962,8 @@ float3 sample_bgr3_raw_rgba(int px, int py, int w)
 
 /* Raw-byte RGBA8 NV12 shader for Android AHardwareBuffer zero-copy:
  * AHB is R8G8B8A8_UNORM of size (W/2) x (H*3/4) so each AHB row holds
- * 2*W bytes (= 2 contiguous NV12 rows), keeping W/2 64-pixel aligned. */
+ * 2*W bytes (= 2 contiguous NV12 rows), keeping W/2 64-pixel aligned.
+ * Chroma uses exact GL_LINEAR bilinear interpolation matching NV12_Reverse. */
 float4 PSNV12_Reverse_RawRGBA(FragPos frag_in) : TARGET
 {
 	int px = int(frag_in.pos.x);
@@ -953,10 +975,18 @@ float4 PSNV12_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	float4 y4 = image.Load(int3(y_byte >> 2, py >> 1, 0));
 	float y = raw_rgba_pick(y4, y_byte & 3);
 
-	int uv_y = py >> 1;
-	int uv_byte = (uv_y & 1) * w + ((px >> 1) * 2);
-	float4 uv4 = image.Load(int3(uv_byte >> 2, (h >> 1) + (uv_y >> 1), 0));
-	float2 cbcr = ((uv_byte & 2) == 0) ? uv4.xy : uv4.zw;
+	int cx0 = max((px - 1) >> 1, 0);
+	int cx1 = min((px + 1) >> 1, (w >> 1) - 1);
+	int cy0 = max((py - 1) >> 1, 0);
+	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
+	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
+
+	float2 uv00 = raw_rgba_nv12_uv(cx0, cy0, w, h);
+	float2 uv10 = raw_rgba_nv12_uv(cx1, cy0, w, h);
+	float2 uv01 = raw_rgba_nv12_uv(cx0, cy1, w, h);
+	float2 uv11 = raw_rgba_nv12_uv(cx1, cy1, w, h);
+	float2 cbcr = lerp(lerp(uv00, uv10, fx), lerp(uv01, uv11, fx), fy);
 
 	float3 rgb = YUV_to_RGB(float3(y, cbcr));
 	return float4(rgb, 1.);
@@ -968,13 +998,26 @@ float4 PSI420_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	int py = int(frag_in.pos.y);
 	int w = int(width);
 	int h = int(height);
+	int cw = w >> 1;
 	int rb = w * 2;
 	int y_sz = w * h;
-	int uv_off = (py >> 1) * (w >> 1) + (px >> 1);
+	int u_base = y_sz;
+	int v_base = y_sz + (y_sz >> 2);
+
 	float y = raw_rgba_byte(py * w + px, rb);
-	float u = raw_rgba_byte(y_sz + uv_off, rb);
-	float v = raw_rgba_byte(y_sz + (y_sz >> 2) + uv_off, rb);
-	return float4(YUV_to_RGB(float3(y, u, v)), 1.);
+
+	int cx0 = max((px - 1) >> 1, 0);
+	int cx1 = min((px + 1) >> 1, cw - 1);
+	int cy0 = max((py - 1) >> 1, 0);
+	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
+	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
+
+	float u0 = lerp(raw_rgba_byte(u_base + cy0 * cw + cx0, rb), raw_rgba_byte(u_base + cy0 * cw + cx1, rb), fx);
+	float u1 = lerp(raw_rgba_byte(u_base + cy1 * cw + cx0, rb), raw_rgba_byte(u_base + cy1 * cw + cx1, rb), fx);
+	float v0 = lerp(raw_rgba_byte(v_base + cy0 * cw + cx0, rb), raw_rgba_byte(v_base + cy0 * cw + cx1, rb), fx);
+	float v1 = lerp(raw_rgba_byte(v_base + cy1 * cw + cx0, rb), raw_rgba_byte(v_base + cy1 * cw + cx1, rb), fx);
+	return float4(YUV_to_RGB(float3(y, lerp(u0, u1, fy), lerp(v0, v1, fy))), 1.);
 }
 
 float4 PSI422_Reverse_RawRGBA(FragPos frag_in) : TARGET
@@ -983,12 +1026,19 @@ float4 PSI422_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	int py = int(frag_in.pos.y);
 	int w = int(width);
 	int h = int(height);
+	int cw = w >> 1;
 	int rb = w * 2;
 	int y_sz = w * h;
-	int uv_off = py * (w >> 1) + (px >> 1);
+	int u_row = y_sz + py * cw;
+	int v_row = y_sz + (y_sz >> 1) + py * cw;
+
 	float y = raw_rgba_byte(py * w + px, rb);
-	float u = raw_rgba_byte(y_sz + uv_off, rb);
-	float v = raw_rgba_byte(y_sz + (y_sz >> 1) + uv_off, rb);
+	int cx0 = max((px - 1) >> 1, 0);
+	int cx1 = min((px + 1) >> 1, cw - 1);
+	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+
+	float u = lerp(raw_rgba_byte(u_row + cx0, rb), raw_rgba_byte(u_row + cx1, rb), fx);
+	float v = lerp(raw_rgba_byte(v_row + cx0, rb), raw_rgba_byte(v_row + cx1, rb), fx);
 	return float4(YUV_to_RGB(float3(y, u, v)), 1.);
 }
 

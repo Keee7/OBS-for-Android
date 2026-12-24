@@ -54,6 +54,8 @@
 #include <time.h>
 
 #include <obs-module.h>
+#include <poll.h>
+#include <unistd.h>
 #include <graphics/graphics.h>
 #include <android/hardware_buffer.h>
 #include <sys/system_properties.h>
@@ -2636,6 +2638,8 @@ static void uvc_populate_ahb_frame_planes(struct obs_source_frame *f, uint8_t *b
 
 static bool uvc_ahb_property_enabled(void)
 {
+	if (gs_android_ahb_tex2d_is_disabled())
+		return false;
 	char val[PROP_VALUE_MAX] = {0};
 	if (__system_property_get("debug.obs.uvc.ahb", val) > 0 && val[0] == '0' && val[1] == '\0')
 		return false;
@@ -2652,7 +2656,8 @@ static bool uvc_lock_or_alloc_frame_ahb(struct obs_source_frame *f, enum video_f
 			      uvc_ahb_property_enabled();
 	if (!want_ahb) {
 		if (f->android_ahb) {
-			/* AHB was disabled dynamically (e.g. debug.obs.uvc.ahb=0); restore CPU storage. */
+			/* AHB was disabled dynamically (e.g. debug.obs.uvc.ahb=0 or GL circuit breaker);
+			 * restore CPU storage on cached slot. */
 			obs_source_frame_free_android_ahb(f);
 			obs_source_frame_init(f, fmt, w, h);
 		}
@@ -2661,11 +2666,30 @@ static bool uvc_lock_or_alloc_frame_ahb(struct obs_source_frame *f, enum video_f
 
 	const size_t ahb_bytes = (size_t)ahb_w * (size_t)ahb_h * 4U;
 	if (f->android_ahb) {
-		void *vaddr = NULL;
-		const int fence = f->android_ahb_fence_fd;
+		int fence = f->android_ahb_fence_fd;
 		f->android_ahb_fence_fd = -1;
-		if (AHardwareBuffer_lock((AHardwareBuffer *)f->android_ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
-					 fence, NULL, &vaddr) == 0 &&
+		if (fence >= 0) {
+			/* Bounded wait so GPU backpressure never stalls the USB receive thread. */
+			struct pollfd pfd = {.fd = fence, .events = POLLIN};
+			int pret;
+			do {
+				pret = poll(&pfd, 1, 6);
+			} while (pret < 0 && errno == EINTR);
+			if (pret == 0) {
+				/* Slot is still being read by GPU: preserve fence and let caller
+				 * fall back to CPU storage for this frame without disabling AHB. */
+				f->android_ahb_fence_fd = fence;
+				return false;
+			}
+			close(fence);
+			fence = -1;
+			if (pret < 0 || (pfd.revents & (POLLERR | POLLNVAL))) {
+				return false;
+			}
+		}
+		void *vaddr = NULL;
+		if (AHardwareBuffer_lock((AHardwareBuffer *)f->android_ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
+					 NULL, &vaddr) == 0 &&
 		    vaddr) {
 			uvc_populate_ahb_frame_planes(f, (uint8_t *)vaddr);
 			if (vaddr_out)

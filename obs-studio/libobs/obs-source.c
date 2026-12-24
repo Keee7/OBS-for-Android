@@ -3699,8 +3699,14 @@ struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_sou
 
 		if (filter->context.data && filter->info.filter_video) {
 #ifdef __ANDROID__
-			/* Async video filters expect CPU-readable data[0]. Lock AHB-backed
-			 * frames on demand (zero overhead when no async filter is enabled). */
+			/* Async video filters expect CPU-readable data[0], and filters like
+			 * async-delay-filter can return a different cached AHB frame. Track
+			 * lock ownership per actual frame entering each filter. */
+			if (ahb_locked_frame && ahb_locked_frame != in) {
+				AHardwareBuffer_unlock((AHardwareBuffer *)ahb_locked_frame->android_ahb, NULL);
+				android_async_ahb_clear_planes(ahb_locked_frame);
+				ahb_locked_frame = NULL;
+			}
 			if (in && in->android_ahb && !in->data[0] && !ahb_locked_frame) {
 				void *vaddr = NULL;
 				const int fence = in->android_ahb_fence_fd;
