@@ -23,6 +23,24 @@ static inline bool android_p2b_enabled(void)
 	return true;
 }
 
+/* Called with mixes_mutex held. Returns true when output_frames() and
+ * render_displays() can share a single gs_enter_context() on the graphics
+ * thread without holding graphics->mutex across raw CPU video delivery. */
+static inline bool android_can_batch_display_context(bool any_display_active)
+{
+	if (!any_display_active || !obs->data.valid || !obs->video.mixes.num)
+		return false;
+	char val[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.gles.batch_display_ctx", val) > 0 && val[0] == '0' && val[1] == '\0')
+		return false;
+	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
+		const struct obs_core_video_mix *mix = obs->video.mixes.array[i];
+		if (mix && mix->raw_was_active)
+			return false;
+	}
+	return true;
+}
+
 static inline const char *android_mix_fmt_name(const struct obs_core_video_mix *mix)
 {
 	if (mix->using_rgb_tex)

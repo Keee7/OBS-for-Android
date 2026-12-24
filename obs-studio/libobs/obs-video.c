@@ -1036,7 +1036,7 @@ static inline void output_frame(struct obs_core_video_mix *video)
 		video->cur_texture = 0;
 }
 
-static inline void output_frames(void)
+static inline bool output_frames(void)
 {
 #ifdef __ANDROID__
 	const bool any_display_active = android_has_active_display();
@@ -1046,9 +1046,10 @@ static inline void output_frames(void)
 #endif
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 #ifdef __ANDROID__
-	const bool batch_canvas = !any_callbacks_active && android_can_batch_canvas_output();
+	const bool batch_display = android_can_batch_display_context(any_display_active);
+	const bool batch_canvas = !batch_display && !any_callbacks_active && android_can_batch_canvas_output();
 	obs->video.android_surface_active = false;
-	if (batch_canvas)
+	if (batch_display || batch_canvas)
 		gs_enter_context(obs->video.graphics);
 #endif
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
@@ -1083,6 +1084,11 @@ static inline void output_frames(void)
 		gs_leave_context();
 #endif
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
+#ifdef __ANDROID__
+	return batch_display;
+#else
+	return false;
+#endif
 }
 
 #define NBSP "\xC2\xA0"
@@ -1277,12 +1283,14 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 
 	source_profiler_render_begin();
 	profile_start(output_frame_name);
-	output_frames();
+	const bool held_graphics = output_frames();
 	profile_end(output_frame_name);
 
 	profile_start(render_displays_name);
 	render_displays();
 	profile_end(render_displays_name);
+	if (held_graphics)
+		gs_leave_context();
 	source_profiler_render_end();
 
 	execute_graphics_tasks();
