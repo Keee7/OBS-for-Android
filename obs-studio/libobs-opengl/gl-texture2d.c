@@ -344,17 +344,28 @@ void gs_texture_unmap(gs_texture_t *tex)
 		GLuint fresh = 0;
 		if (!gl_gen_textures(1, &fresh))
 			goto failed;
+		if (!gl_bind_texture(GL_TEXTURE_2D, fresh)) {
+			gl_delete_textures(1, &fresh);
+			goto failed;
+		}
+		glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0,
+			     tex->gl_format, tex->gl_type, 0);
+		if (!gl_success("glTexImage2D")) {
+			gl_bind_texture(GL_TEXTURE_2D, 0);
+			gl_delete_textures(1, &fresh);
+			goto failed;
+		}
+		uint32_t num_levels = tex->levels ? tex->levels : gs_get_total_levels(tex2d->width, tex2d->height, 1);
+		gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, num_levels - 1);
 		gl_delete_textures(1, &tex2d->base.texture);
 		tex2d->base.texture = fresh;
 		tex2d->ahb_bound = false;
-		if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
-			goto failed;
-		glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0,
-			     tex->gl_format, tex->gl_type, 0);
-		if (!gl_success("glTexImage2D"))
-			goto failed;
-		uint32_t num_levels = tex->levels ? tex->levels : gs_get_total_levels(tex2d->width, tex2d->height, 1);
-		gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, num_levels - 1);
+		/* Reset cached sampler state so load_texture_sampler() re-applies wrap/filter
+		 * parameters (e.g. CLAMP_TO_EDGE) onto the fresh GL texture object. */
+		if (tex->cur_sampler) {
+			gs_samplerstate_destroy(tex->cur_sampler);
+			tex->cur_sampler = NULL;
+		}
 	} else {
 		if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
 			goto failed;

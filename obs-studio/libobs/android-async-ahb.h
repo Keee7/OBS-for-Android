@@ -173,6 +173,21 @@ static inline void android_async_ahb_populate_planes(enum video_format format, u
 	}
 }
 
+static inline enum gs_color_format android_async_ahb_unorm_format(enum video_format format,
+								  enum gs_color_format fallback)
+{
+	switch (format) {
+	case VIDEO_FORMAT_RGBA:
+		return GS_RGBA_UNORM;
+	case VIDEO_FORMAT_BGRA:
+		return GS_BGRA_UNORM;
+	case VIDEO_FORMAT_BGRX:
+		return GS_BGRX_UNORM;
+	default:
+		return fallback;
+	}
+}
+
 static inline void android_async_ahb_clear_planes(struct obs_source_frame *frame)
 {
 	frame->data[0] = NULL;
@@ -180,14 +195,14 @@ static inline void android_async_ahb_clear_planes(struct obs_source_frame *frame
 	frame->data[2] = NULL;
 }
 
-static inline void android_async_ahb_upload_cpu_fallback(gs_texture_t *tex[MAX_AV_PLANES],
+static inline bool android_async_ahb_upload_cpu_fallback(gs_texture_t *tex[MAX_AV_PLANES],
 							 const struct obs_source_frame *frame)
 {
 	void *vaddr = NULL;
 	if (AHardwareBuffer_lock((AHardwareBuffer *)frame->android_ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
 				 &vaddr) != 0 ||
 	    !vaddr)
-		return;
+		return false;
 
 	uint8_t *planes[MAX_AV_PLANES] = {0};
 	uint32_t linesizes[MAX_AV_PLANES] = {0};
@@ -199,6 +214,7 @@ static inline void android_async_ahb_upload_cpu_fallback(gs_texture_t *tex[MAX_A
 			gs_texture_set_image(tex[c], planes[c], linesizes[c], false);
 	}
 	AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
+	return true;
 }
 
 #endif /* __ANDROID__ */

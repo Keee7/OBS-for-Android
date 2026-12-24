@@ -1976,6 +1976,17 @@ void gl_android_texture_destroy_ahb_cache(void *ptr)
 	bfree(c);
 }
 
+static void ahb_tex2d_trip_circuit_breaker(struct gs_texture_2d *tex2d, bool sync_gpu)
+{
+	tex2d->ahb_unsupported = true;
+	if (sync_gpu || tex2d->ahb_bound)
+		glFinish();
+	if (tex2d->ahb_cache) {
+		gl_android_texture_destroy_ahb_cache(tex2d->ahb_cache);
+		tex2d->ahb_cache = NULL;
+	}
+}
+
 bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardware_buffer)
 {
 	if (!tex || tex->type != GS_TEXTURE_2D || !hardware_buffer)
@@ -2038,7 +2049,7 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		if (image == EGL_NO_IMAGE_KHR) {
 			blog(LOG_WARNING, "Android interop: AHB->GL_TEXTURE_2D eglCreateImageKHR failed (0x%x)",
 			     eglGetError());
-			tex2d->ahb_unsupported = true;
+			ahb_tex2d_trip_circuit_breaker(tex2d, false);
 			return false;
 		}
 		size_t slot = 0;
@@ -2074,7 +2085,7 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		blog(LOG_WARNING,
 		     "Android interop: glEGLImageTargetTexture2DOES(GL_TEXTURE_2D) failed (0x%x); falling back to PBO",
 		     err);
-		tex2d->ahb_unsupported = true;
+		ahb_tex2d_trip_circuit_breaker(tex2d, false);
 		return false;
 	}
 	tex2d->ahb_bound = true;
@@ -2136,8 +2147,8 @@ void device_android_texture_disable_ahb(gs_texture_t *tex)
 		blog(LOG_WARNING,
 		     "Android interop: native fence unavailable for AHB->GL_TEXTURE_2D; synchronizing once and "
 		     "falling back to PBO");
-		tex2d->ahb_unsupported = true;
 	}
-	/* Ensure GPU sampling of the current AHB has finished before CPU re-lock. */
-	glFinish();
+	/* Ensure GPU sampling of the current AHB has finished before CPU re-lock,
+	 * and release cached EGLImages/AHardwareBuffers immediately. */
+	ahb_tex2d_trip_circuit_breaker(tex2d, true);
 }

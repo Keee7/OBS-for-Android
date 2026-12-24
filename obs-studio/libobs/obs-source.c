@@ -2113,7 +2113,12 @@ static inline bool set_rgb_limited_sizes(struct obs_source *source, const struct
 {
 	source->async_convert_width[0] = frame->width;
 	source->async_convert_height[0] = frame->height;
+#ifdef __ANDROID__
+	source->async_texture_formats[0] =
+		android_async_ahb_unorm_format(frame->format, convert_video_format(frame->format, frame->trc));
+#else
 	source->async_texture_formats[0] = convert_video_format(frame->format, frame->trc);
+#endif
 	source->async_channel_count = 1;
 	return true;
 }
@@ -2296,7 +2301,9 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	if (!async_gpu_conversion && cur == CONVERT_NONE && frame->android_ahb != NULL) {
 		source->async_convert_width[0] = frame->width;
 		source->async_convert_height[0] = frame->height;
-		source->async_texture_formats[0] = format;
+		/* Use UNORM for the CPU fallback upload texture so texelFetch() (image.Load)
+		 * matches the R8G8B8A8_UNORM AHB import without sRGB decode divergence. */
+		source->async_texture_formats[0] = android_async_ahb_unorm_format(frame->format, format);
 		source->async_channel_count = 1;
 		async_gpu_conversion = true;
 	}
@@ -2321,14 +2328,14 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	return source->async_textures[0] != NULL;
 }
 
-static bool upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_source_frame *frame)
+static int upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_source_frame *frame)
 {
 #ifdef __ANDROID__
 	gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
 	if (frame->android_ahb && tex[0] && !tex[1]) {
 		if (gs_android_texture_bind_hardware_buffer(tex[0], frame->android_ahb)) {
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-			return true;
+			return 1;
 		}
 		void *vaddr = NULL;
 		if (AHardwareBuffer_lock((AHardwareBuffer *)frame->android_ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
@@ -2336,9 +2343,11 @@ static bool upload_raw_frame(gs_texture_t *tex[MAX_AV_PLANES], const struct obs_
 		    vaddr) {
 			gs_texture_set_image(tex[0], (const uint8_t *)vaddr, frame->linesize[0], false);
 			AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
+			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+			return 0;
 		}
 		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-		return false;
+		return -1;
 	}
 #endif
 	switch (get_convert_type(frame->format, frame->full_range, frame->trc)) {
@@ -2533,8 +2542,23 @@ static const char *select_conversion_technique(enum video_format format, bool fu
 		}
 	}
 
-	case VIDEO_FORMAT_BGRA:
 	case VIDEO_FORMAT_BGRX:
+		if (full_range) {
+#ifdef __ANDROID__
+			return "RGBX_Full_RawRGBA";
+#else
+			assert(false && "No conversion requested");
+#endif
+		} else {
+#ifdef __ANDROID__
+			return "RGBX_Limited_RawRGBA";
+#else
+			return "RGB_Limited";
+#endif
+		}
+		break;
+
+	case VIDEO_FORMAT_BGRA:
 	case VIDEO_FORMAT_RGBA:
 	case VIDEO_FORMAT_NONE:
 		if (full_range) {
@@ -2583,13 +2607,17 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 	bool used_ahb_bind = false;
 
 #ifdef __ANDROID__
+	if (source->android_ahb_tex && gs_android_ahb_tex2d_is_disabled()) {
+		gs_texture_destroy(source->android_ahb_tex);
+		source->android_ahb_tex = NULL;
+	}
 	uint32_t ahb_w = 0, ahb_h = 0;
 	const char *ahb_tech = NULL;
 	if (frame->android_ahb &&
 	    android_async_ahb_layout(frame->format, frame->full_range, frame->trc, cx, cy, &ahb_w, &ahb_h,
 				     &ahb_tech)) {
 		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
-		if (!source->android_ahb_tex)
+		if (!gs_android_ahb_tex2d_is_disabled() && !source->android_ahb_tex)
 			source->android_ahb_tex = gs_texture_create(ahb_w, ahb_h, GS_RGBA, 1, NULL, GS_GL_DUMMYTEX);
 		if (source->android_ahb_tex &&
 		    gs_android_texture_bind_hardware_buffer(source->android_ahb_tex, frame->android_ahb)) {
@@ -2597,16 +2625,29 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			ahb_bound_tex = source->android_ahb_tex;
 			tech_name = ahb_tech;
 		} else {
-			android_async_ahb_upload_cpu_fallback(tex, frame);
+			if (source->android_ahb_tex && gs_android_ahb_tex2d_is_disabled()) {
+				gs_texture_destroy(source->android_ahb_tex);
+				source->android_ahb_tex = NULL;
+			}
+			if (!android_async_ahb_upload_cpu_fallback(tex, frame)) {
+				gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+				GS_DEBUG_MARKER_END();
+				return false;
+			}
 		}
 		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
 	} else {
-		used_ahb_bind = upload_raw_frame(tex, frame);
+		const int upload_rc = upload_raw_frame(tex, frame);
+		if (upload_rc < 0) {
+			GS_DEBUG_MARKER_END();
+			return false;
+		}
+		used_ahb_bind = (upload_rc > 0);
 		if (used_ahb_bind)
 			ahb_bound_tex = tex[0];
 	}
 #else
-	used_ahb_bind = upload_raw_frame(tex, frame);
+	(void)upload_raw_frame(tex, frame);
 	UNUSED_PARAMETER(ahb_bound_tex);
 	UNUSED_PARAMETER(used_ahb_bind);
 #endif
@@ -2733,14 +2774,16 @@ bool update_async_textures(struct obs_source *source, const struct obs_source_fr
 		 * post-draw GPU release fence. Fall back to CPU-read upload into tex[0]. */
 		if (frame->android_ahb) {
 			void *vaddr = NULL;
+			bool locked = false;
 			if (AHardwareBuffer_lock((AHardwareBuffer *)frame->android_ahb,
 						 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &vaddr) == 0 &&
 			    vaddr) {
 				gs_texture_set_image(tex[0], (const uint8_t *)vaddr, frame->linesize[0], false);
 				AHardwareBuffer_unlock((AHardwareBuffer *)frame->android_ahb, NULL);
+				locked = true;
 			}
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
-			return true;
+			return locked;
 		}
 #endif
 		gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);

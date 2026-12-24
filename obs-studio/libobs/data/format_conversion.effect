@@ -1114,6 +1114,18 @@ float4 PSRGBA_Full_RawRGBA(FragPos frag_in) : TARGET
 	return image.Load(int3(frag_in.pos.xy, 0));
 }
 
+float4 PSRGBX_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	return float4(image.Load(int3(frag_in.pos.xy, 0)).rgb, 1.);
+}
+
+float4 PSRGBX_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 rgb = image.Load(int3(frag_in.pos.xy, 0)).rgb;
+	rgb = (255.0 / 219.0) * rgb - (16.0 / 219.0);
+	return float4(rgb, 1.);
+}
+
 float4 PSRGBA_Limited_RawRGBA(FragPos frag_in) : TARGET
 {
 	float4 c = image.Load(int3(frag_in.pos.xy, 0));
@@ -2247,6 +2259,16 @@ technique BGR3_Limited_RawRGBA
 technique RGBA_Full_RawRGBA
 {
 	pass { vertex_shader = VSPos(id); pixel_shader = PSRGBA_Full_RawRGBA(frag_in); }
+}
+
+technique RGBX_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSRGBX_Full_RawRGBA(frag_in); }
+}
+
+technique RGBX_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSRGBX_Limited_RawRGBA(frag_in); }
 }
 
 technique RGBA_Limited_RawRGBA
