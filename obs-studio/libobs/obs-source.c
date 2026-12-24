@@ -3687,6 +3687,7 @@ struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_sou
 	size_t i;
 #ifdef __ANDROID__
 	struct obs_source_frame *ahb_locked_frame = NULL;
+	struct obs_source_frame *ahb_failed_frame = NULL;
 #endif
 
 	pthread_mutex_lock(&source->filter_mutex);
@@ -3720,6 +3721,7 @@ struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_sou
 									  (uint8_t *)vaddr, in->data, in->linesize);
 					ahb_locked_frame = in;
 				} else {
+					ahb_failed_frame = in;
 					in = NULL;
 					break;
 				}
@@ -3738,6 +3740,8 @@ struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_sou
 		AHardwareBuffer_unlock((AHardwareBuffer *)ahb_locked_frame->android_ahb, NULL);
 		android_async_ahb_clear_planes(ahb_locked_frame);
 	}
+	if (ahb_failed_frame)
+		obs_source_release_frame(source, ahb_failed_frame);
 #endif
 
 	return in;
