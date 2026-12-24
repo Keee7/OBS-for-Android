@@ -1912,7 +1912,55 @@ struct ahb_tex2d_cache {
 	} entries[AHB_TEX2D_CACHE_CAP];
 	uint64_t tick;
 	bool logged_active;
+	struct {
+		uint64_t win_start_ns;
+		uint64_t binds;
+		uint64_t hits;
+		uint64_t misses;
+		uint64_t bind_us_sum;
+		uint32_t bind_us_max;
+		uint32_t gate_counter;
+		bool enabled;
+	} stats;
 };
+
+static bool ahb_tex2d_stats_enabled(void)
+{
+	char val[PROP_VALUE_MAX] = {0};
+	return __system_property_get("debug.obs.display_stats", val) > 0 && strcmp(val, "1") == 0;
+}
+
+static void ahb_tex2d_stats_maybe_flush(struct ahb_tex2d_cache *c, uint32_t width, uint32_t height, uint64_t now_ns)
+{
+	if (++c->stats.gate_counter >= 60) {
+		c->stats.gate_counter = 0;
+		const bool en = ahb_tex2d_stats_enabled();
+		if (en != c->stats.enabled) {
+			memset(&c->stats, 0, sizeof(c->stats));
+			c->stats.enabled = en;
+		}
+	}
+	if (!c->stats.enabled)
+		return;
+	if (!c->stats.win_start_ns) {
+		c->stats.win_start_ns = now_ns;
+		return;
+	}
+	if (now_ns <= c->stats.win_start_ns || (now_ns - c->stats.win_start_ns) < EXT_STATS_WINDOW_NS)
+		return;
+	const uint64_t elapsed_ms = (now_ns - c->stats.win_start_ns) / UINT64_C(1000000);
+	const uint32_t avg_us = c->stats.binds ? (uint32_t)(c->stats.bind_us_sum / c->stats.binds) : 0;
+	blog(LOG_INFO,
+	     "Android AHB tex2d stats (%ux%u, win=%llums): binds=%llu(hit=%llu miss=%llu avg=%uus max=%uus)",
+	     width, height, (unsigned long long)elapsed_ms, (unsigned long long)c->stats.binds,
+	     (unsigned long long)c->stats.hits, (unsigned long long)c->stats.misses, avg_us, c->stats.bind_us_max);
+	c->stats.win_start_ns = now_ns;
+	c->stats.binds = 0;
+	c->stats.hits = 0;
+	c->stats.misses = 0;
+	c->stats.bind_us_sum = 0;
+	c->stats.bind_us_max = 0;
+}
 
 void gl_android_texture_destroy_ahb_cache(void *ptr)
 {
@@ -1963,10 +2011,12 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		tex2d->ahb_cache = c;
 	}
 
+	const uint64_t t0 = os_gettime_ns();
 	AHardwareBuffer *hb = (AHardwareBuffer *)hardware_buffer;
 	uint64_t hb_id = 0;
 	const bool has_id = (c->get_buffer_id && c->get_buffer_id(hb, &hb_id) == 0);
 	EGLImageKHR image = EGL_NO_IMAGE_KHR;
+	bool cache_hit = false;
 	for (size_t i = 0; i < AHB_TEX2D_CACHE_CAP; i++) {
 		if (c->entries[i].image == EGL_NO_IMAGE_KHR || !c->entries[i].buffer)
 			continue;
@@ -1975,6 +2025,7 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		if (match) {
 			image = c->entries[i].image;
 			c->entries[i].last_use = ++c->tick;
+			cache_hit = true;
 			break;
 		}
 	}
@@ -2027,6 +2078,17 @@ bool device_android_texture_bind_hardware_buffer(gs_texture_t *tex, void *hardwa
 		return false;
 	}
 	tex2d->ahb_bound = true;
+	const uint64_t t1 = os_gettime_ns();
+	const uint32_t bind_us = (uint32_t)((t1 > t0 ? (t1 - t0) : 0) / 1000ULL);
+	c->stats.binds++;
+	if (cache_hit)
+		c->stats.hits++;
+	else
+		c->stats.misses++;
+	c->stats.bind_us_sum += bind_us;
+	if (bind_us > c->stats.bind_us_max)
+		c->stats.bind_us_max = bind_us;
+	ahb_tex2d_stats_maybe_flush(c, tex2d->width, tex2d->height, t1);
 	if (!c->logged_active) {
 		c->logged_active = true;
 		blog(LOG_INFO, "Android interop: AHardwareBuffer->GL_TEXTURE_2D zero-copy active (%ux%u)",

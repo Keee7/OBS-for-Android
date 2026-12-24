@@ -1033,6 +1033,9 @@ struct obs_source {
 	struct obs_source_frame *prev_async_frame;
 	gs_texture_t *async_prev_textures[MAX_AV_PLANES];
 	gs_texrender_t *async_prev_texrender;
+#ifdef __ANDROID__
+	gs_texture_t *android_ahb_nv12_tex;
+#endif
 	uint32_t deinterlace_half_duration;
 	enum obs_deinterlace_mode deinterlace_mode;
 	bool deinterlace_top_first;

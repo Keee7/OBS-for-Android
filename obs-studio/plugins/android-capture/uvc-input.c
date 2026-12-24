@@ -56,6 +56,7 @@
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <android/hardware_buffer.h>
+#include <sys/system_properties.h>
 #include "../android-common/android-locale.h"
 #include "../android-common/android-mjpeg-decode.h"
 #include "../android-common/android-usb-wait.h"
@@ -365,6 +366,7 @@ struct uvc_stream {
 	size_t fallback_frame_cap;            /* fallback_frame_buf 的实际堆容量 */
 	struct obs_source_frame *pooled_frame; /* 从 libobs async_cache 借出的共享引用计数帧 */
 	bool pooled_ahb_locked;                /* pooled_frame->android_ahb 当前是否处于 CPU lock 状态 */
+	bool ahb_disabled;                     /* 本会话 AHB 分配/stride 不兼容或被属性关闭，避免逐帧重试 */
 	uint8_t *rgba_buf; /* Used for RGB-ordered pixels only. */
 	size_t frame_cap;
 	size_t frame_len;
@@ -2472,9 +2474,29 @@ static bool uvc_mode_pooled_video_format(const struct uvc_mode *m, enum video_fo
 	}
 }
 
-static bool uvc_mode_supports_ahb_packed422(enum uvc_mode_kind kind)
+static bool uvc_mode_ahb_dims(const struct uvc_mode *m, uint32_t *ahb_w_out, uint32_t *ahb_h_out)
 {
-	return kind == MODE_YUYV || kind == MODE_UYVY || kind == MODE_YVYU || kind == MODE_HDYC;
+	if (!m || !m->w || !m->h)
+		return false;
+	if (m->kind == MODE_YUYV || m->kind == MODE_UYVY || m->kind == MODE_YVYU || m->kind == MODE_HDYC) {
+		*ahb_w_out = (uint32_t)((m->w + 1U) / 2U);
+		*ahb_h_out = (uint32_t)m->h;
+		return true;
+	}
+	if (m->kind == MODE_NV12 && (m->w % 8U) == 0 && (m->h % 4U) == 0) {
+		*ahb_w_out = (uint32_t)(m->w / 2U);
+		*ahb_h_out = (uint32_t)((m->h * 3U) / 4U);
+		return true;
+	}
+	return false;
+}
+
+static bool uvc_ahb_property_enabled(void)
+{
+	char val[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.uvc.ahb", val) > 0 && val[0] == '0' && val[1] == '\0')
+		return false;
+	return true;
 }
 
 static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st)
@@ -2498,11 +2520,12 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		return false;
 	}
 
-	/* Zero-copy AHardwareBuffer path for packed 4:2:2 (YUYV/UYVY/YVYU/HDYC):
-	 * USB payloads assemble directly into CPU-locked R8G8B8A8_UNORM AHB, then
-	 * bind to GL_TEXTURE_2D via cached EGLImage with zero PBO/glTexSubImage2D. */
-	if (uvc_mode_supports_ahb_packed422(m->kind)) {
-		const uint32_t half_w = (uint32_t)((m->w + 1U) / 2U);
+	/* Zero-copy AHardwareBuffer path for packed 4:2:2 (YUYV/UYVY/YVYU/HDYC) and
+	 * NV12 (W%8==0, H%4==0): USB payloads assemble directly into CPU-locked
+	 * R8G8B8A8_UNORM AHB, then bind to GL_TEXTURE_2D via cached EGLImage. */
+	uint32_t ahb_w = 0, ahb_h = 0;
+	const bool want_ahb = uvc_mode_ahb_dims(m, &ahb_w, &ahb_h) && !st->ahb_disabled && uvc_ahb_property_enabled();
+	if (want_ahb) {
 		if (f->android_ahb) {
 			void *vaddr = NULL;
 			const int fence = f->android_ahb_fence_fd;
@@ -2511,47 +2534,72 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 						 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, NULL, &vaddr) == 0 &&
 			    vaddr) {
 				f->data[0] = (uint8_t *)vaddr;
-				f->linesize[0] = half_w * 4U;
+				f->linesize[0] = stride;
+				if (two_plane) {
+					f->data[1] = (uint8_t *)vaddr + (size_t)stride * (size_t)m->h;
+					f->linesize[1] = stride;
+				}
 				st->pooled_frame = f;
 				st->frame_buf = (uint8_t *)vaddr;
 				st->frame_cap = raw_frame_bytes(m);
 				st->pooled_ahb_locked = true;
 				return true;
 			}
-			obs_source_discard_async_frame(s->source, f);
-			st->frame_buf = st->fallback_frame_buf;
-			st->frame_cap = st->fallback_frame_cap;
-			return false;
-		}
-		AHardwareBuffer_Desc desc = {
-			.width = half_w,
-			.height = (uint32_t)m->h,
-			.layers = 1,
-			.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
-			.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-				 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-		};
-		AHardwareBuffer *ahb = NULL;
-		if (AHardwareBuffer_allocate(&desc, &ahb) == 0 && ahb) {
-			AHardwareBuffer_Desc actual = {0};
-			AHardwareBuffer_describe(ahb, &actual);
-			void *vaddr = NULL;
-			if (actual.stride == half_w &&
-			    AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 &&
-			    vaddr) {
-				bfree(f->data[0]);
-				f->android_ahb = ahb;
-				f->android_ahb_fence_fd = -1;
-				f->data[0] = (uint8_t *)vaddr;
-				f->linesize[0] = actual.stride * 4U;
-				st->pooled_frame = f;
-				st->frame_buf = (uint8_t *)vaddr;
-				st->frame_cap = raw_frame_bytes(m);
-				st->pooled_ahb_locked = true;
-				return true;
+			blog(LOG_WARNING, "uvc: AHardwareBuffer_lock failed on cached %ux%u frame; falling back to PBO",
+			     (unsigned)m->w, (unsigned)m->h);
+			st->ahb_disabled = true;
+			obs_source_frame_free_android_ahb(f);
+			obs_source_frame_init(f, fmt, m->w, m->h);
+		} else {
+			AHardwareBuffer_Desc desc = {
+				.width = ahb_w,
+				.height = ahb_h,
+				.layers = 1,
+				.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+				.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+					 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+			};
+			AHardwareBuffer *ahb = NULL;
+			const int alloc_rc = AHardwareBuffer_allocate(&desc, &ahb);
+			if (alloc_rc == 0 && ahb) {
+				AHardwareBuffer_Desc actual = {0};
+				AHardwareBuffer_describe(ahb, &actual);
+				void *vaddr = NULL;
+				if (actual.stride == ahb_w &&
+				    AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL,
+							 &vaddr) == 0 &&
+				    vaddr) {
+					bfree(f->data[0]);
+					f->android_ahb = ahb;
+					f->android_ahb_fence_fd = -1;
+					f->data[0] = (uint8_t *)vaddr;
+					f->linesize[0] = stride;
+					if (two_plane) {
+						f->data[1] = (uint8_t *)vaddr + (size_t)stride * (size_t)m->h;
+						f->linesize[1] = stride;
+					}
+					st->pooled_frame = f;
+					st->frame_buf = (uint8_t *)vaddr;
+					st->frame_cap = raw_frame_bytes(m);
+					st->pooled_ahb_locked = true;
+					return true;
+				}
+				blog(LOG_INFO,
+				     "uvc: AHB disabled for %ux%u %s (actual_stride=%u expected=%u); using PBO pool",
+				     (unsigned)m->w, (unsigned)m->h, mode_kind_name(m->kind),
+				     (unsigned)actual.stride, (unsigned)ahb_w);
+				st->ahb_disabled = true;
+				AHardwareBuffer_release(ahb);
+			} else {
+				blog(LOG_INFO, "uvc: AHardwareBuffer_allocate(%ux%u) failed (%d); using PBO pool",
+				     (unsigned)ahb_w, (unsigned)ahb_h, alloc_rc);
+				st->ahb_disabled = true;
 			}
-			AHardwareBuffer_release(ahb);
 		}
+	} else if (f->android_ahb) {
+		/* AHB was disabled dynamically (e.g. debug.obs.uvc.ahb=0); convert cached slot back to CPU storage. */
+		obs_source_frame_free_android_ahb(f);
+		obs_source_frame_init(f, fmt, m->w, m->h);
 	}
 
 	if (!f->data[0] || f->linesize[0] != stride) {
@@ -2582,6 +2630,7 @@ static void uvc_release_pooled_frame(struct uvc_source *s, struct uvc_stream *st
 		if (st->pooled_frame->android_ahb && st->pooled_ahb_locked) {
 			AHardwareBuffer_unlock((AHardwareBuffer *)st->pooled_frame->android_ahb, NULL);
 			st->pooled_frame->data[0] = NULL;
+			st->pooled_frame->data[1] = NULL;
 			st->pooled_ahb_locked = false;
 		}
 		obs_source_discard_async_frame(s ? s->source : NULL, st->pooled_frame);
@@ -2713,6 +2762,7 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		if (f->android_ahb && st->pooled_ahb_locked) {
 			AHardwareBuffer_unlock((AHardwareBuffer *)f->android_ahb, NULL);
 			f->data[0] = NULL;
+			f->data[1] = NULL;
 			st->pooled_ahb_locked = false;
 		}
 		f->timestamp = ts;
