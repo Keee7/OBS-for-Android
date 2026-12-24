@@ -890,6 +890,55 @@ float4 PSNV12_Reverse(VertTexPos frag_in) : TARGET
 	return float4(rgb, 1.);
 }
 
+/* Android unified single-AHB R8G8B8A8_UNORM helpers. */
+float raw_rgba_pick(float4 v, int ch)
+{
+	return (ch == 0) ? v.x : ((ch == 1) ? v.y : ((ch == 2) ? v.z : v.w));
+}
+
+float raw_rgba_byte(int boff, int row_bytes)
+{
+	int row = boff / row_bytes;
+	int in_row = boff - row * row_bytes;
+	float4 t = image.Load(int3(in_row >> 2, row, 0));
+	return raw_rgba_pick(t, in_row & 3);
+}
+
+float raw_rgba_p010_u10(float lo, float hi)
+{
+	uint lo8 = uint(floor(lo * 255.0 + 0.5));
+	uint hi8 = uint(floor(hi * 255.0 + 0.5));
+	return float((hi8 << 2u) | (lo8 >> 6u)) / 1023.0;
+}
+
+float3 sample_p010_raw_rgba(int px, int py, int w, int h)
+{
+	int y_tx = (py & 1) * (w >> 1) + (px >> 1);
+	float4 y4 = image.Load(int3(y_tx, py >> 1, 0));
+	float y = ((px & 1) == 0) ? raw_rgba_p010_u10(y4.x, y4.y) : raw_rgba_p010_u10(y4.z, y4.w);
+
+	int uv_y = py >> 1;
+	int uv_tx = (uv_y & 1) * (w >> 1) + (px >> 1);
+	float4 uv4 = image.Load(int3(uv_tx, (h >> 1) + (uv_y >> 1), 0));
+	float u = raw_rgba_p010_u10(uv4.x, uv4.y);
+	float v = raw_rgba_p010_u10(uv4.z, uv4.w);
+	return float3(y, u, v);
+}
+
+float3 sample_bgr3_raw_rgba(int px, int py, int w)
+{
+	int row = py >> 1;
+	int boff = (py & 1) * (w * 3) + px * 3;
+	int tx = boff >> 2;
+	int rem = boff & 3;
+	float4 t0 = image.Load(int3(tx, row, 0));
+	float4 t1 = image.Load(int3(tx + 1, row, 0));
+	float b = (rem == 0) ? t0.x : ((rem == 1) ? t0.y : ((rem == 2) ? t0.z : t0.w));
+	float g = (rem == 0) ? t0.y : ((rem == 1) ? t0.z : ((rem == 2) ? t0.w : t1.x));
+	float r = (rem == 0) ? t0.z : ((rem == 1) ? t0.w : ((rem == 2) ? t1.x : t1.y));
+	return float3(r, g, b);
+}
+
 /* Raw-byte RGBA8 NV12 shader for Android AHardwareBuffer zero-copy:
  * AHB is R8G8B8A8_UNORM of size (W/2) x (H*3/4) so each AHB row holds
  * 2*W bytes (= 2 contiguous NV12 rows), keeping W/2 64-pixel aligned. */
@@ -902,8 +951,7 @@ float4 PSNV12_Reverse_RawRGBA(FragPos frag_in) : TARGET
 
 	int y_byte = (py & 1) * w + px;
 	float4 y4 = image.Load(int3(y_byte >> 2, py >> 1, 0));
-	int y_ch = y_byte & 3;
-	float y = (y_ch == 0) ? y4.x : ((y_ch == 1) ? y4.y : ((y_ch == 2) ? y4.z : y4.w));
+	float y = raw_rgba_pick(y4, y_byte & 3);
 
 	int uv_y = py >> 1;
 	int uv_byte = (uv_y & 1) * w + ((px >> 1) * 2);
@@ -911,6 +959,139 @@ float4 PSNV12_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	float2 cbcr = ((uv_byte & 2) == 0) ? uv4.xy : uv4.zw;
 
 	float3 rgb = YUV_to_RGB(float3(y, cbcr));
+	return float4(rgb, 1.);
+}
+
+float4 PSI420_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	int px = int(frag_in.pos.x);
+	int py = int(frag_in.pos.y);
+	int w = int(width);
+	int h = int(height);
+	int rb = w * 2;
+	int y_sz = w * h;
+	int uv_off = (py >> 1) * (w >> 1) + (px >> 1);
+	float y = raw_rgba_byte(py * w + px, rb);
+	float u = raw_rgba_byte(y_sz + uv_off, rb);
+	float v = raw_rgba_byte(y_sz + (y_sz >> 2) + uv_off, rb);
+	return float4(YUV_to_RGB(float3(y, u, v)), 1.);
+}
+
+float4 PSI422_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	int px = int(frag_in.pos.x);
+	int py = int(frag_in.pos.y);
+	int w = int(width);
+	int h = int(height);
+	int rb = w * 2;
+	int y_sz = w * h;
+	int uv_off = py * (w >> 1) + (px >> 1);
+	float y = raw_rgba_byte(py * w + px, rb);
+	float u = raw_rgba_byte(y_sz + uv_off, rb);
+	float v = raw_rgba_byte(y_sz + (y_sz >> 1) + uv_off, rb);
+	return float4(YUV_to_RGB(float3(y, u, v)), 1.);
+}
+
+float4 PSI444_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	int px = int(frag_in.pos.x);
+	int py = int(frag_in.pos.y);
+	int w = int(width);
+	int h = int(height);
+	int rb = w * 4;
+	int y_sz = w * h;
+	int off = py * w + px;
+	float y = raw_rgba_byte(off, rb);
+	float u = raw_rgba_byte(y_sz + off, rb);
+	float v = raw_rgba_byte(y_sz * 2 + off, rb);
+	return float4(YUV_to_RGB(float3(y, u, v)), 1.);
+}
+
+float4 PSP010_SRGB_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 rgb = srgb_nonlinear_to_linear(YUV_to_RGB(yuv));
+	return float4(rgb, 1.);
+}
+
+float4 PSP010_PQ_2020_709_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 pq = YUV_to_RGB(yuv);
+	float3 hdr2020 = st2084_to_linear_eetf(pq, hdr_lw, hdr_lmax) * maximum_over_sdr_white_nits;
+	return float4(rec2020_to_rec709(hdr2020), 1.);
+}
+
+float4 PSP010_HLG_2020_709_Reverse_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 hlg = YUV_to_RGB(yuv);
+	float3 hdr2020 = hlg_to_linear(hlg, hlg_exponent) * maximum_over_sdr_white_nits;
+	return float4(rec2020_to_rec709(hdr2020), 1.);
+}
+
+float4 PSY800_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	int px = int(frag_in.pos.x);
+	int py = int(frag_in.pos.y);
+	float y = raw_rgba_byte(py * int(width) + px, int(width) * 2);
+	return float4(y, y, y, 1.);
+}
+
+float4 PSY800_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	int px = int(frag_in.pos.x);
+	int py = int(frag_in.pos.y);
+	float limited = raw_rgba_byte(py * int(width) + px, int(width) * 2);
+	float full = (255.0 / 219.0) * limited - (16.0 / 219.0);
+	return float4(full, full, full, 1.);
+}
+
+float4 PSBGR3_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	return float4(sample_bgr3_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width)), 1.);
+}
+
+float4 PSBGR3_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 rgb = sample_bgr3_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width));
+	rgb = (255.0 / 219.0) * rgb - (16.0 / 219.0);
+	return float4(rgb, 1.);
+}
+
+float4 PSRGBA_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	return image.Load(int3(frag_in.pos.xy, 0));
+}
+
+float4 PSRGBA_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	float4 c = image.Load(int3(frag_in.pos.xy, 0));
+	c.rgb = (255.0 / 219.0) * c.rgb - (16.0 / 219.0);
+	return c;
+}
+
+float4 PSBGRA_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	return image.Load(int3(frag_in.pos.xy, 0)).bgra;
+}
+
+float4 PSBGRA_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	float4 c = image.Load(int3(frag_in.pos.xy, 0)).bgra;
+	c.rgb = (255.0 / 219.0) * c.rgb - (16.0 / 219.0);
+	return c;
+}
+
+float4 PSBGRX_Full_RawRGBA(FragPos frag_in) : TARGET
+{
+	return float4(image.Load(int3(frag_in.pos.xy, 0)).bgr, 1.);
+}
+
+float4 PSBGRX_Limited_RawRGBA(FragPos frag_in) : TARGET
+{
+	float3 rgb = image.Load(int3(frag_in.pos.xy, 0)).bgr;
+	rgb = (255.0 / 219.0) * rgb - (16.0 / 219.0);
 	return float4(rgb, 1.);
 }
 
@@ -1961,4 +2142,84 @@ technique R10L_HLG_2020_709_Limited_Reverse
 		vertex_shader = VSPos(id);
 		pixel_shader  = PSR10L_HLG_2020_709_Limited_Reverse(frag_in);
 	}
+}
+
+technique I420_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSI420_Reverse_RawRGBA(frag_in); }
+}
+
+technique I422_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSI422_Reverse_RawRGBA(frag_in); }
+}
+
+technique I444_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSI444_Reverse_RawRGBA(frag_in); }
+}
+
+technique P010_SRGB_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSP010_SRGB_Reverse_RawRGBA(frag_in); }
+}
+
+technique P010_PQ_2020_709_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSP010_PQ_2020_709_Reverse_RawRGBA(frag_in); }
+}
+
+technique P010_HLG_2020_709_Reverse_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSP010_HLG_2020_709_Reverse_RawRGBA(frag_in); }
+}
+
+technique Y800_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSY800_Full_RawRGBA(frag_in); }
+}
+
+technique Y800_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSY800_Limited_RawRGBA(frag_in); }
+}
+
+technique BGR3_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGR3_Full_RawRGBA(frag_in); }
+}
+
+technique BGR3_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGR3_Limited_RawRGBA(frag_in); }
+}
+
+technique RGBA_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSRGBA_Full_RawRGBA(frag_in); }
+}
+
+technique RGBA_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSRGBA_Limited_RawRGBA(frag_in); }
+}
+
+technique BGRA_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGRA_Full_RawRGBA(frag_in); }
+}
+
+technique BGRA_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGRA_Limited_RawRGBA(frag_in); }
+}
+
+technique BGRX_Full_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGRX_Full_RawRGBA(frag_in); }
+}
+
+technique BGRX_Limited_RawRGBA
+{
+	pass { vertex_shader = VSPos(id); pixel_shader = PSBGRX_Limited_RawRGBA(frag_in); }
 }

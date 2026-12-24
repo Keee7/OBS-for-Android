@@ -234,3 +234,109 @@ static inline enum android_mjpeg_status android_mjpeg_decode(tjhandle tj, const 
 	out->yuv_fallback_to_bgra = tried_yuv;
 	return ANDROID_MJPEG_OK;
 }
+
+/* Parse JPEG header and select target OBS format (YUV or BGRA fallback) without decoding. */
+static inline enum android_mjpeg_status android_mjpeg_probe_header(tjhandle tj, const uint8_t *jpeg,
+								   unsigned long jpeg_len, int max_dim,
+								   size_t max_bytes, struct android_mjpeg_frame *out)
+{
+	if (!tj || !jpeg || jpeg_len == 0 || !out)
+		return ANDROID_MJPEG_ERR_HEADER;
+
+	memset(out, 0, sizeof(*out));
+	if (max_dim <= 0)
+		max_dim = 8192;
+	if (max_bytes == 0)
+		max_bytes = (size_t)8192 * 8192 * 4;
+
+	int jw = 0, jh = 0, jsub = 0, jcs = 0;
+	if (tjDecompressHeader3(tj, jpeg, jpeg_len, &jw, &jh, &jsub, &jcs) != 0 || jw <= 0 || jh <= 0)
+		return ANDROID_MJPEG_ERR_HEADER;
+
+	out->width = jw;
+	out->height = jh;
+	out->subsamp = jsub;
+	out->colorspace = jcs;
+
+	if (jw > max_dim || jh > max_dim)
+		return ANDROID_MJPEG_ERR_DIMS;
+
+	const size_t bgra_need = (size_t)jw * (size_t)jh * 4u;
+	if (bgra_need == 0 || bgra_need > max_bytes)
+		return ANDROID_MJPEG_ERR_DIMS;
+
+	const enum video_format yuv_fmt = android_mjpeg_select_yuv_format(jcs, jsub);
+	out->format = (yuv_fmt != VIDEO_FORMAT_NONE) ? yuv_fmt : VIDEO_FORMAT_BGRA;
+	out->used_yuv = (yuv_fmt != VIDEO_FORMAT_NONE);
+	return ANDROID_MJPEG_OK;
+}
+
+/* Decode JPEG directly into a caller-supplied contiguous buffer (e.g. locked AHardwareBuffer)
+ * with zero inter-plane padding, matching out->format chosen by android_mjpeg_probe_header(). */
+static inline enum android_mjpeg_status android_mjpeg_decode_contiguous(tjhandle tj, const uint8_t *jpeg,
+									unsigned long jpeg_len, uint8_t *dst,
+									size_t dst_cap, struct android_mjpeg_frame *out)
+{
+	if (!tj || !jpeg || jpeg_len == 0 || !dst || !out || out->width <= 0 || out->height <= 0)
+		return ANDROID_MJPEG_ERR_DECODE;
+
+	const int jw = out->width;
+	const int jh = out->height;
+	const size_t y_sz = (size_t)jw * (size_t)jh;
+
+	if (out->used_yuv) {
+		const int nplanes = (out->format == VIDEO_FORMAT_Y800) ? 1 : 3;
+		int strides[3] = {jw, 0, 0};
+		size_t pbytes[3] = {y_sz, 0, 0};
+		size_t total = y_sz;
+
+		if (nplanes == 3) {
+			if (out->format == VIDEO_FORMAT_I420) {
+				strides[1] = strides[2] = jw / 2;
+				pbytes[1] = pbytes[2] = y_sz / 4;
+			} else if (out->format == VIDEO_FORMAT_I422) {
+				strides[1] = strides[2] = jw / 2;
+				pbytes[1] = pbytes[2] = y_sz / 2;
+			} else if (out->format == VIDEO_FORMAT_I444) {
+				strides[1] = strides[2] = jw;
+				pbytes[1] = pbytes[2] = y_sz;
+			} else {
+				return ANDROID_MJPEG_ERR_DECODE;
+			}
+			total = y_sz + pbytes[1] + pbytes[2];
+		}
+		if (total == 0 || total > dst_cap)
+			return ANDROID_MJPEG_ERR_OOM;
+
+		unsigned char *dst_planes[3] = {dst, NULL, NULL};
+		if (nplanes == 3) {
+			dst_planes[1] = dst + y_sz;
+			dst_planes[2] = dst + y_sz + pbytes[1];
+		}
+		if (tjDecompressToYUVPlanes(tj, jpeg, jpeg_len, dst_planes, jw, strides, jh, 0) != 0)
+			return ANDROID_MJPEG_ERR_DECODE;
+
+		out->planes = nplanes;
+		for (int i = 0; i < nplanes; i++) {
+			out->data[i] = dst_planes[i];
+			out->linesize[i] = (uint32_t)strides[i];
+			out->plane_bytes[i] = pbytes[i];
+		}
+		out->total_bytes = total;
+		return ANDROID_MJPEG_OK;
+	}
+
+	const size_t bgra_need = y_sz * 4u;
+	if (bgra_need == 0 || bgra_need > dst_cap)
+		return ANDROID_MJPEG_ERR_OOM;
+	if (tjDecompress2(tj, jpeg, jpeg_len, dst, jw, jw * 4, jh, TJPF_BGRA, 0) != 0)
+		return ANDROID_MJPEG_ERR_DECODE;
+
+	out->format = VIDEO_FORMAT_BGRA;
+	out->planes = 1;
+	out->data[0] = dst;
+	out->linesize[0] = (uint32_t)jw * 4u;
+	out->plane_bytes[0] = bgra_need;
+	out->total_bytes = bgra_need;
+	return ANDROID_MJPEG_OK;
+}

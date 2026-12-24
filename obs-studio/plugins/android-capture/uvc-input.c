@@ -2256,12 +2256,23 @@ static bool mjpeg_frame_is_black(const struct android_mjpeg_frame *f)
 static bool frame_timestamp(struct uvc_source *s, uint64_t received_ns, bool has_pts, uint32_t pts,
 			    uint32_t clock_freq, bool same_batch_hint, uint64_t *out_ts);
 
-static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_frame *f, uint64_t received_ns,
-			     bool has_pts, uint32_t pts, uint32_t clock_freq, bool same_batch_hint)
+static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_frame *f,
+			     struct obs_source_frame *ahb_frame, uint64_t received_ns, bool has_pts, uint32_t pts,
+			     uint32_t clock_freq, bool same_batch_hint)
 {
 	uint64_t ts = 0;
-	if (!frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, &ts))
+	if (!frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, &ts)) {
+		if (ahb_frame) {
+			if (ahb_frame->android_ahb) {
+				AHardwareBuffer_unlock((AHardwareBuffer *)ahb_frame->android_ahb, NULL);
+				ahb_frame->data[0] = NULL;
+				ahb_frame->data[1] = NULL;
+				ahb_frame->data[2] = NULL;
+			}
+			obs_source_discard_async_frame(s->source, ahb_frame);
+		}
 		return false;
+	}
 	const int w = f->width;
 	const int h = f->height;
 	struct obs_source_frame out = {0};
@@ -2280,7 +2291,8 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 					       f->format, out.color_matrix, out.color_range_min, out.color_range_max);
 	atomic_store_explicit(&s->cur_w, (uint32_t)w, memory_order_relaxed);
 	atomic_store_explicit(&s->cur_h, (uint32_t)h, memory_order_relaxed);
-	obs_source_output_video(s->source, &out);
+	if (!ahb_frame)
+		obs_source_output_video(s->source, &out);
 
 	/* 像素探针：前 3 帧及每 300 帧统计中心与全帧均值/峰值，便于区分采集卡黑场与渲染问题。 */
 	if (s->frames_out < 3 || (s->frames_out + 1) % 300 == 0) {
@@ -2365,6 +2377,24 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 			     obs_source_showing(s->source) ? 1 : 0, obs_source_active(s->source) ? 1 : 0);
 		}
 	}
+	if (ahb_frame) {
+		if (ahb_frame->android_ahb) {
+			AHardwareBuffer_unlock((AHardwareBuffer *)ahb_frame->android_ahb, NULL);
+			ahb_frame->data[0] = NULL;
+			ahb_frame->data[1] = NULL;
+			ahb_frame->data[2] = NULL;
+		}
+		ahb_frame->timestamp = ts;
+		ahb_frame->full_range = true;
+		ahb_frame->max_luminance = 0;
+		ahb_frame->flip = false;
+		ahb_frame->flags = 0;
+		ahb_frame->trc = VIDEO_TRC_SRGB;
+		memcpy(ahb_frame->color_matrix, out.color_matrix, sizeof(ahb_frame->color_matrix));
+		memcpy(ahb_frame->color_range_min, out.color_range_min, sizeof(ahb_frame->color_range_min));
+		memcpy(ahb_frame->color_range_max, out.color_range_max, sizeof(ahb_frame->color_range_max));
+		obs_source_submit_async_frame(s->source, ahb_frame);
+	}
 	return true;
 }
 
@@ -2444,6 +2474,11 @@ static bool uvc_mode_pooled_video_format(const struct uvc_mode *m, enum video_fo
 		*stride_out = (uint32_t)m->w;
 		*two_plane_out = true;
 		return true;
+	case MODE_I420:
+		*fmt_out = VIDEO_FORMAT_I420;
+		*stride_out = (uint32_t)m->w;
+		*two_plane_out = false;
+		return true;
 	case MODE_P010:
 		*fmt_out = VIDEO_FORMAT_P010;
 		*stride_out = (uint32_t)m->w * 2U;
@@ -2474,21 +2509,129 @@ static bool uvc_mode_pooled_video_format(const struct uvc_mode *m, enum video_fo
 	}
 }
 
-static bool uvc_mode_ahb_dims(const struct uvc_mode *m, uint32_t *ahb_w_out, uint32_t *ahb_h_out)
+/* Unified single-AHB (R8G8B8A8_UNORM) layout matching libobs/android-async-ahb.h. */
+static bool uvc_video_format_ahb_dims(enum video_format fmt, uint32_t w, uint32_t h, uint32_t *ahb_w_out,
+				      uint32_t *ahb_h_out)
 {
-	if (!m || !m->w || !m->h)
+	if (!w || !h)
 		return false;
-	if (m->kind == MODE_YUYV || m->kind == MODE_UYVY || m->kind == MODE_YVYU || m->kind == MODE_HDYC) {
-		*ahb_w_out = (uint32_t)((m->w + 1U) / 2U);
-		*ahb_h_out = (uint32_t)m->h;
+	switch (fmt) {
+	case VIDEO_FORMAT_YUY2:
+	case VIDEO_FORMAT_UYVY:
+	case VIDEO_FORMAT_YVYU:
+		*ahb_w_out = (w + 1U) / 2U;
+		*ahb_h_out = h;
 		return true;
-	}
-	if (m->kind == MODE_NV12 && (m->w % 8U) == 0 && (m->h % 4U) == 0) {
-		*ahb_w_out = (uint32_t)(m->w / 2U);
-		*ahb_h_out = (uint32_t)((m->h * 3U) / 4U);
+	case VIDEO_FORMAT_NV12:
+	case VIDEO_FORMAT_I420:
+		if ((w % 8U) != 0 || (h % 4U) != 0)
+			return false;
+		*ahb_w_out = w / 2U;
+		*ahb_h_out = (h * 3U) / 4U;
 		return true;
+	case VIDEO_FORMAT_I422:
+		if ((w % 8U) != 0 || (h % 2U) != 0)
+			return false;
+		*ahb_w_out = w / 2U;
+		*ahb_h_out = h;
+		return true;
+	case VIDEO_FORMAT_I444:
+		if ((w % 4U) != 0 || (h % 4U) != 0)
+			return false;
+		*ahb_w_out = w;
+		*ahb_h_out = (h * 3U) / 4U;
+		return true;
+	case VIDEO_FORMAT_P010:
+		if ((w % 4U) != 0 || (h % 4U) != 0)
+			return false;
+		*ahb_w_out = w;
+		*ahb_h_out = (h * 3U) / 4U;
+		return true;
+	case VIDEO_FORMAT_Y800:
+		if ((w % 8U) != 0 || (h % 2U) != 0)
+			return false;
+		*ahb_w_out = w / 2U;
+		*ahb_h_out = h / 2U;
+		return true;
+	case VIDEO_FORMAT_BGR3:
+		if ((w % 4U) != 0 || (h % 2U) != 0)
+			return false;
+		*ahb_w_out = (w * 3U) / 2U;
+		*ahb_h_out = h / 2U;
+		return true;
+	case VIDEO_FORMAT_RGBA:
+	case VIDEO_FORMAT_BGRA:
+	case VIDEO_FORMAT_BGRX:
+		if ((w % 4U) != 0)
+			return false;
+		*ahb_w_out = w;
+		*ahb_h_out = h;
+		return true;
+	default:
+		return false;
 	}
-	return false;
+}
+
+static void uvc_populate_ahb_frame_planes(struct obs_source_frame *f, uint8_t *base)
+{
+	const size_t y_sz = (size_t)f->width * (size_t)f->height;
+	f->data[0] = base;
+	f->data[1] = NULL;
+	f->data[2] = NULL;
+	f->linesize[1] = 0;
+	f->linesize[2] = 0;
+
+	switch (f->format) {
+	case VIDEO_FORMAT_YUY2:
+	case VIDEO_FORMAT_UYVY:
+	case VIDEO_FORMAT_YVYU:
+		f->linesize[0] = f->width * 2U;
+		break;
+	case VIDEO_FORMAT_NV12:
+		f->linesize[0] = f->width;
+		f->linesize[1] = f->width;
+		f->data[1] = base + y_sz;
+		break;
+	case VIDEO_FORMAT_P010:
+		f->linesize[0] = f->width * 2U;
+		f->linesize[1] = f->width * 2U;
+		f->data[1] = base + y_sz * 2U;
+		break;
+	case VIDEO_FORMAT_I420:
+		f->linesize[0] = f->width;
+		f->linesize[1] = f->width / 2U;
+		f->linesize[2] = f->width / 2U;
+		f->data[1] = base + y_sz;
+		f->data[2] = base + y_sz + (y_sz / 4U);
+		break;
+	case VIDEO_FORMAT_I422:
+		f->linesize[0] = f->width;
+		f->linesize[1] = f->width / 2U;
+		f->linesize[2] = f->width / 2U;
+		f->data[1] = base + y_sz;
+		f->data[2] = base + y_sz + (y_sz / 2U);
+		break;
+	case VIDEO_FORMAT_I444:
+		f->linesize[0] = f->width;
+		f->linesize[1] = f->width;
+		f->linesize[2] = f->width;
+		f->data[1] = base + y_sz;
+		f->data[2] = base + y_sz * 2U;
+		break;
+	case VIDEO_FORMAT_Y800:
+		f->linesize[0] = f->width;
+		break;
+	case VIDEO_FORMAT_BGR3:
+		f->linesize[0] = f->width * 3U;
+		break;
+	case VIDEO_FORMAT_RGBA:
+	case VIDEO_FORMAT_BGRA:
+	case VIDEO_FORMAT_BGRX:
+		f->linesize[0] = f->width * 4U;
+		break;
+	default:
+		break;
+	}
 }
 
 static bool uvc_ahb_property_enabled(void)
@@ -2497,6 +2640,84 @@ static bool uvc_ahb_property_enabled(void)
 	if (__system_property_get("debug.obs.uvc.ahb", val) > 0 && val[0] == '0' && val[1] == '\0')
 		return false;
 	return true;
+}
+
+/* Lock or allocate a single R8G8B8A8_UNORM AHardwareBuffer on an acquired obs_source_frame.
+ * Returns true if f->android_ahb is locked for CPU writing (vaddr written to *vaddr_out). */
+static bool uvc_lock_or_alloc_frame_ahb(struct obs_source_frame *f, enum video_format fmt, uint32_t w, uint32_t h,
+					const char *label, bool *ahb_disabled, uint8_t **vaddr_out, size_t *cap_out)
+{
+	uint32_t ahb_w = 0, ahb_h = 0;
+	const bool want_ahb = uvc_video_format_ahb_dims(fmt, w, h, &ahb_w, &ahb_h) && ahb_disabled && !*ahb_disabled &&
+			      uvc_ahb_property_enabled();
+	if (!want_ahb) {
+		if (f->android_ahb) {
+			/* AHB was disabled dynamically (e.g. debug.obs.uvc.ahb=0); restore CPU storage. */
+			obs_source_frame_free_android_ahb(f);
+			obs_source_frame_init(f, fmt, w, h);
+		}
+		return false;
+	}
+
+	const size_t ahb_bytes = (size_t)ahb_w * (size_t)ahb_h * 4U;
+	if (f->android_ahb) {
+		void *vaddr = NULL;
+		const int fence = f->android_ahb_fence_fd;
+		f->android_ahb_fence_fd = -1;
+		if (AHardwareBuffer_lock((AHardwareBuffer *)f->android_ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+					 fence, NULL, &vaddr) == 0 &&
+		    vaddr) {
+			uvc_populate_ahb_frame_planes(f, (uint8_t *)vaddr);
+			if (vaddr_out)
+				*vaddr_out = (uint8_t *)vaddr;
+			if (cap_out)
+				*cap_out = ahb_bytes;
+			return true;
+		}
+		blog(LOG_WARNING, "uvc: AHardwareBuffer_lock failed on cached %ux%u %s frame; falling back to CPU",
+		     (unsigned)w, (unsigned)h, label ? label : "raw");
+		*ahb_disabled = true;
+		obs_source_frame_free_android_ahb(f);
+		obs_source_frame_init(f, fmt, w, h);
+		return false;
+	}
+
+	AHardwareBuffer_Desc desc = {
+		.width = ahb_w,
+		.height = ahb_h,
+		.layers = 1,
+		.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+		.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+			 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+	};
+	AHardwareBuffer *ahb = NULL;
+	const int alloc_rc = AHardwareBuffer_allocate(&desc, &ahb);
+	if (alloc_rc == 0 && ahb) {
+		AHardwareBuffer_Desc actual = {0};
+		AHardwareBuffer_describe(ahb, &actual);
+		void *vaddr = NULL;
+		if (actual.stride == ahb_w &&
+		    AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 && vaddr) {
+			bfree(f->data[0]);
+			f->android_ahb = ahb;
+			f->android_ahb_fence_fd = -1;
+			uvc_populate_ahb_frame_planes(f, (uint8_t *)vaddr);
+			if (vaddr_out)
+				*vaddr_out = (uint8_t *)vaddr;
+			if (cap_out)
+				*cap_out = ahb_bytes;
+			return true;
+		}
+		blog(LOG_INFO, "uvc: AHB disabled for %ux%u %s (actual_stride=%u expected=%u); using CPU pool",
+		     (unsigned)w, (unsigned)h, label ? label : "raw", (unsigned)actual.stride, (unsigned)ahb_w);
+		*ahb_disabled = true;
+		AHardwareBuffer_release(ahb);
+	} else {
+		blog(LOG_INFO, "uvc: AHardwareBuffer_allocate(%ux%u) failed (%d) for %s; using CPU pool",
+		     (unsigned)ahb_w, (unsigned)ahb_h, alloc_rc, label ? label : "raw");
+		*ahb_disabled = true;
+	}
+	return false;
 }
 
 static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode *m, struct uvc_stream *st)
@@ -2520,86 +2741,14 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		return false;
 	}
 
-	/* Zero-copy AHardwareBuffer path for packed 4:2:2 (YUYV/UYVY/YVYU/HDYC) and
-	 * NV12 (W%8==0, H%4==0): USB payloads assemble directly into CPU-locked
-	 * R8G8B8A8_UNORM AHB, then bind to GL_TEXTURE_2D via cached EGLImage. */
-	uint32_t ahb_w = 0, ahb_h = 0;
-	const bool want_ahb = uvc_mode_ahb_dims(m, &ahb_w, &ahb_h) && !st->ahb_disabled && uvc_ahb_property_enabled();
-	if (want_ahb) {
-		if (f->android_ahb) {
-			void *vaddr = NULL;
-			const int fence = f->android_ahb_fence_fd;
-			f->android_ahb_fence_fd = -1;
-			if (AHardwareBuffer_lock((AHardwareBuffer *)f->android_ahb,
-						 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, fence, NULL, &vaddr) == 0 &&
-			    vaddr) {
-				f->data[0] = (uint8_t *)vaddr;
-				f->linesize[0] = stride;
-				if (two_plane) {
-					f->data[1] = (uint8_t *)vaddr + (size_t)stride * (size_t)m->h;
-					f->linesize[1] = stride;
-				}
-				st->pooled_frame = f;
-				st->frame_buf = (uint8_t *)vaddr;
-				st->frame_cap = raw_frame_bytes(m);
-				st->pooled_ahb_locked = true;
-				return true;
-			}
-			blog(LOG_WARNING, "uvc: AHardwareBuffer_lock failed on cached %ux%u frame; falling back to PBO",
-			     (unsigned)m->w, (unsigned)m->h);
-			st->ahb_disabled = true;
-			obs_source_frame_free_android_ahb(f);
-			obs_source_frame_init(f, fmt, m->w, m->h);
-		} else {
-			AHardwareBuffer_Desc desc = {
-				.width = ahb_w,
-				.height = ahb_h,
-				.layers = 1,
-				.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
-				.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
-					 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-			};
-			AHardwareBuffer *ahb = NULL;
-			const int alloc_rc = AHardwareBuffer_allocate(&desc, &ahb);
-			if (alloc_rc == 0 && ahb) {
-				AHardwareBuffer_Desc actual = {0};
-				AHardwareBuffer_describe(ahb, &actual);
-				void *vaddr = NULL;
-				if (actual.stride == ahb_w &&
-				    AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL,
-							 &vaddr) == 0 &&
-				    vaddr) {
-					bfree(f->data[0]);
-					f->android_ahb = ahb;
-					f->android_ahb_fence_fd = -1;
-					f->data[0] = (uint8_t *)vaddr;
-					f->linesize[0] = stride;
-					if (two_plane) {
-						f->data[1] = (uint8_t *)vaddr + (size_t)stride * (size_t)m->h;
-						f->linesize[1] = stride;
-					}
-					st->pooled_frame = f;
-					st->frame_buf = (uint8_t *)vaddr;
-					st->frame_cap = raw_frame_bytes(m);
-					st->pooled_ahb_locked = true;
-					return true;
-				}
-				blog(LOG_INFO,
-				     "uvc: AHB disabled for %ux%u %s (actual_stride=%u expected=%u); using PBO pool",
-				     (unsigned)m->w, (unsigned)m->h, mode_kind_name(m->kind),
-				     (unsigned)actual.stride, (unsigned)ahb_w);
-				st->ahb_disabled = true;
-				AHardwareBuffer_release(ahb);
-			} else {
-				blog(LOG_INFO, "uvc: AHardwareBuffer_allocate(%ux%u) failed (%d); using PBO pool",
-				     (unsigned)ahb_w, (unsigned)ahb_h, alloc_rc);
-				st->ahb_disabled = true;
-			}
-		}
-	} else if (f->android_ahb) {
-		/* AHB was disabled dynamically (e.g. debug.obs.uvc.ahb=0); convert cached slot back to CPU storage. */
-		obs_source_frame_free_android_ahb(f);
-		obs_source_frame_init(f, fmt, m->w, m->h);
+	uint8_t *vaddr = NULL;
+	if (uvc_lock_or_alloc_frame_ahb(f, fmt, m->w, m->h, mode_kind_name(m->kind), &st->ahb_disabled, &vaddr,
+					NULL)) {
+		st->pooled_frame = f;
+		st->frame_buf = vaddr;
+		st->frame_cap = raw_frame_bytes(m);
+		st->pooled_ahb_locked = true;
+		return true;
 	}
 
 	if (!f->data[0] || f->linesize[0] != stride) {
@@ -2614,6 +2763,16 @@ static bool uvc_acquire_pooled_frame(struct uvc_source *s, const struct uvc_mode
 		st->frame_buf = st->fallback_frame_buf;
 		st->frame_cap = st->fallback_frame_cap;
 		return false;
+	}
+	if (fmt == VIDEO_FORMAT_I420) {
+		const size_t y_sz = (size_t)m->w * (size_t)m->h;
+		if (!f->data[1] || !f->data[2] || f->linesize[1] != m->w / 2U || f->linesize[2] != m->w / 2U ||
+		    f->data[1] != f->data[0] + y_sz || f->data[2] != f->data[1] + y_sz / 4U) {
+			obs_source_discard_async_frame(s->source, f);
+			st->frame_buf = st->fallback_frame_buf;
+			st->frame_cap = st->fallback_frame_cap;
+			return false;
+		}
 	}
 	st->pooled_frame = f;
 	st->frame_buf = f->data[0];
@@ -2631,6 +2790,7 @@ static void uvc_release_pooled_frame(struct uvc_source *s, struct uvc_stream *st
 			AHardwareBuffer_unlock((AHardwareBuffer *)st->pooled_frame->android_ahb, NULL);
 			st->pooled_frame->data[0] = NULL;
 			st->pooled_frame->data[1] = NULL;
+			st->pooled_frame->data[2] = NULL;
 			st->pooled_ahb_locked = false;
 		}
 		obs_source_discard_async_frame(s ? s->source : NULL, st->pooled_frame);
@@ -2763,6 +2923,7 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 			AHardwareBuffer_unlock((AHardwareBuffer *)f->android_ahb, NULL);
 			f->data[0] = NULL;
 			f->data[1] = NULL;
+			f->data[2] = NULL;
 			st->pooled_ahb_locked = false;
 		}
 		f->timestamp = ts;
@@ -2778,6 +2939,42 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		if (submitted_pooled)
 			*submitted_pooled = true;
 		return true;
+	}
+	/* Formats requiring per-frame transform (RGB24 -> RGBA expand, YV12 -> I420 U/V swap)
+	 * can still write directly into a pooled AHB frame to avoid GPU upload copies. */
+	if ((m->kind == MODE_RGB24 || m->kind == MODE_YV12) && !st->ahb_disabled && uvc_ahb_property_enabled()) {
+		struct obs_source_frame *f = obs_source_acquire_async_frame(s->source, format, m->w, m->h);
+		uint8_t *vaddr = NULL;
+		if (f) {
+			if (uvc_lock_or_alloc_frame_ahb(f, format, m->w, m->h, mode_kind_name(m->kind),
+							&st->ahb_disabled, &vaddr, NULL)) {
+				if (m->kind == MODE_RGB24) {
+					expand_rgb24(st->frame_buf, vaddr, m->w, m->h, rgb24_stride(m));
+				} else {
+					const size_t y_sz = (size_t)m->w * (size_t)m->h;
+					const size_t uv_sz = y_sz / 4U;
+					memcpy(vaddr, st->frame_buf, y_sz);
+					memcpy(vaddr + y_sz, st->frame_buf + y_sz + uv_sz, uv_sz);
+					memcpy(vaddr + y_sz + uv_sz, st->frame_buf + y_sz, uv_sz);
+				}
+				AHardwareBuffer_unlock((AHardwareBuffer *)f->android_ahb, NULL);
+				f->data[0] = NULL;
+				f->data[1] = NULL;
+				f->data[2] = NULL;
+				f->timestamp = ts;
+				f->full_range = (range == VIDEO_RANGE_FULL);
+				f->max_luminance = 0;
+				f->flip = false;
+				f->flags = 0;
+				f->trc = out->trc;
+				memcpy(f->color_matrix, out->color_matrix, sizeof(f->color_matrix));
+				memcpy(f->color_range_min, out->color_range_min, sizeof(f->color_range_min));
+				memcpy(f->color_range_max, out->color_range_max, sizeof(f->color_range_max));
+				obs_source_submit_async_frame(s->source, f);
+				return true;
+			}
+			obs_source_discard_async_frame(s->source, f);
+		}
 	}
 	/* The legacy output API forces full range on RGB frames. */
 	obs_source_output_video2(s->source, out);
@@ -4277,9 +4474,51 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 	const bool same_batch_hint = (ctx->batch_id != 0 && ctx->batch_id == ctx->last_delivered_batch_id);
 	const uint64_t submit_started = os_gettime_ns();
 	if (mode->kind == MODE_MJPEG) {
-		const enum android_mjpeg_status mst =
-			android_mjpeg_decode(ctx->tj, st->frame_buf, flen, &ctx->mjpeg_buf, 8192,
-					     (size_t)MAX_FRAME_BYTES * 4u, &ctx->mjpeg_frame);
+		struct obs_source_frame *mjpeg_ahb_frame = NULL;
+		enum android_mjpeg_status mst = ANDROID_MJPEG_ERR_DECODE;
+		if (!st->ahb_disabled && uvc_ahb_property_enabled()) {
+			const enum android_mjpeg_status pst =
+				android_mjpeg_probe_header(ctx->tj, st->frame_buf, flen, 8192,
+							   (size_t)MAX_FRAME_BYTES * 4u, &ctx->mjpeg_frame);
+			if (pst == ANDROID_MJPEG_OK) {
+				const uint32_t jw = (uint32_t)ctx->mjpeg_frame.width;
+				const uint32_t jh = (uint32_t)ctx->mjpeg_frame.height;
+				uint32_t ahb_w = 0, ahb_h = 0;
+				if (uvc_video_format_ahb_dims(ctx->mjpeg_frame.format, jw, jh, &ahb_w, &ahb_h)) {
+					struct obs_source_frame *f = obs_source_acquire_async_frame(
+						s->source, ctx->mjpeg_frame.format, jw, jh);
+					uint8_t *vaddr = NULL;
+					size_t vcap = 0;
+					if (f) {
+						if (uvc_lock_or_alloc_frame_ahb(f, ctx->mjpeg_frame.format, jw, jh,
+										"MJPEG", &st->ahb_disabled, &vaddr,
+										&vcap)) {
+							mst = android_mjpeg_decode_contiguous(ctx->tj, st->frame_buf,
+											      flen, vaddr, vcap,
+											      &ctx->mjpeg_frame);
+							if (mst == ANDROID_MJPEG_OK) {
+								mjpeg_ahb_frame = f;
+							} else {
+								AHardwareBuffer_unlock(
+									(AHardwareBuffer *)f->android_ahb, NULL);
+								f->data[0] = NULL;
+								f->data[1] = NULL;
+								f->data[2] = NULL;
+								obs_source_discard_async_frame(s->source, f);
+							}
+						} else {
+							obs_source_discard_async_frame(s->source, f);
+						}
+					}
+				}
+			} else {
+				mst = pst;
+			}
+		}
+		if (!mjpeg_ahb_frame && mst != ANDROID_MJPEG_ERR_HEADER && mst != ANDROID_MJPEG_ERR_DIMS) {
+			mst = android_mjpeg_decode(ctx->tj, st->frame_buf, flen, &ctx->mjpeg_buf, 8192,
+						   (size_t)MAX_FRAME_BYTES * 4u, &ctx->mjpeg_frame);
+		}
 		if (mst != ANDROID_MJPEG_OK) {
 			s->frames_dropped++;
 			if (s->frames_dropped <= 5 || s->frames_dropped % 300 == 0) {
@@ -4303,15 +4542,16 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 			blog(LOG_INFO, "uvc: JPEG 头 %dx%d subsamp=%s(%d) colorspace=%s(%d)，载荷 %u 字节", jw,
 			     jh, tj_subsamp_name(ctx->mjpeg_frame.subsamp), ctx->mjpeg_frame.subsamp,
 			     tj_cs_name(ctx->mjpeg_frame.colorspace), ctx->mjpeg_frame.colorspace, (unsigned)flen);
-			blog(LOG_INFO, "uvc: 首帧 JPEG 解码成功（%dx%d -> %s，%zu 字节%s）", jw, jh,
+			blog(LOG_INFO, "uvc: 首帧 JPEG 解码成功（%dx%d -> %s，%zu 字节%s%s）", jw, jh,
 			     android_mjpeg_format_name(ctx->mjpeg_frame.format), ctx->mjpeg_frame.total_bytes,
 			     ctx->mjpeg_frame.yuv_fallback_to_bgra ? "，YUV 平面解码失败已回退 BGRA"
-								   : (ctx->mjpeg_frame.used_yuv ? "，YUV 直出" : ""));
+								   : (ctx->mjpeg_frame.used_yuv ? "，YUV 直出" : ""),
+			     mjpeg_ahb_frame ? "，AHB 零拷贝" : "");
 		}
 		const uint32_t prev_w = s->cur_w;
 		const uint32_t prev_h = s->cur_h;
 		ctx->last_delivered_batch_id = ctx->batch_id;
-		if (!push_frame_mjpeg(s, &ctx->mjpeg_frame, received_ns, st->has_pts, st->frame_pts,
+		if (!push_frame_mjpeg(s, &ctx->mjpeg_frame, mjpeg_ahb_frame, received_ns, st->has_pts, st->frame_pts,
 				      d->clock_frequency, same_batch_hint))
 			return UVC_DELIVER_CONTINUE;
 		s->cur_w = (uint32_t)jw;
