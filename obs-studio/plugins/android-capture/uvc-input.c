@@ -2901,11 +2901,6 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 	out->linesize[2] = 0;
 	if (is_rgb24(m->kind)) {
 		out->linesize[0] = rgb24_stride(m);
-		if (m->kind == MODE_RGB24) {
-			expand_rgb24(st->frame_buf, st->rgba_buf, m->w, m->h, out->linesize[0]);
-			out->data[0] = st->rgba_buf;
-			out->linesize[0] = (uint32_t)m->w * 4;
-		}
 	} else if (is_rgb32(m->kind)) {
 		out->linesize[0] = (uint32_t)m->w * 4;
 	} else if (m->kind == MODE_I420 || m->kind == MODE_YV12) {
@@ -3001,6 +2996,11 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		}
 	}
 	/* The legacy output API forces full range on RGB frames. */
+	if (m->kind == MODE_RGB24) {
+		expand_rgb24(st->frame_buf, st->rgba_buf, m->w, m->h, rgb24_stride(m));
+		out->data[0] = st->rgba_buf;
+		out->linesize[0] = (uint32_t)m->w * 4;
+	}
 	obs_source_output_video2(s->source, out);
 	return true;
 }
@@ -4660,7 +4660,7 @@ static enum uvc_deliver_result deliver_assembled_frame(struct uvc_frame_delivery
 		if (!push_frame_raw(s, mode, st, flen, received_ns, d->clock_frequency, same_batch_hint,
 				    &submitted_pooled))
 			return UVC_DELIVER_CONTINUE;
-		if (submitted_pooled) {
+		if (submitted_pooled || !st->pooled_frame) {
 			uvc_acquire_pooled_frame(s, mode, st);
 			if (ctx->raw_asm)
 				ctx->raw_asm->frame = st->frame_buf;

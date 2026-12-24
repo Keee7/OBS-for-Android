@@ -2293,24 +2293,22 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	const enum gs_color_format format = convert_video_format(frame->format, frame->trc);
 	bool async_gpu_conversion = (cur != CONVERT_NONE) && init_gpu_conversion(source, frame);
 #ifdef __ANDROID__
-	const bool android_ahb_direct_rgb = !async_gpu_conversion && cur == CONVERT_NONE && frame->android_ahb != NULL;
-	if (android_ahb_direct_rgb)
+	if (!async_gpu_conversion && cur == CONVERT_NONE && frame->android_ahb != NULL) {
+		source->async_convert_width[0] = frame->width;
+		source->async_convert_height[0] = frame->height;
+		source->async_texture_formats[0] = format;
+		source->async_channel_count = 1;
 		async_gpu_conversion = true;
+	}
 #endif
 	source->async_gpu_conversion = async_gpu_conversion;
 	if (async_gpu_conversion) {
 		source->async_texrender = gs_texrender_create(format, GS_ZS_NONE);
 
-#ifdef __ANDROID__
-		if (android_ahb_direct_rgb) {
-			source->async_textures[0] =
-				gs_texture_create(frame->width, frame->height, format, 1, NULL, GS_DYNAMIC);
-		} else
-#endif
-			for (int c = 0; c < source->async_channel_count; ++c)
-				source->async_textures[c] = gs_texture_create(
-					source->async_convert_width[c], source->async_convert_height[c],
-					source->async_texture_formats[c], 1, NULL, GS_DYNAMIC);
+		for (int c = 0; c < source->async_channel_count; ++c)
+			source->async_textures[c] = gs_texture_create(
+				source->async_convert_width[c], source->async_convert_height[c],
+				source->async_texture_formats[c], 1, NULL, GS_DYNAMIC);
 	} else {
 		source->async_textures[0] = gs_texture_create(frame->width, frame->height, format, 1, NULL, GS_DYNAMIC);
 	}
@@ -2592,7 +2590,7 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 				     &ahb_tech)) {
 		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
 		if (!source->android_ahb_tex)
-			source->android_ahb_tex = gs_texture_create(ahb_w, ahb_h, GS_RGBA, 1, NULL, GS_DYNAMIC);
+			source->android_ahb_tex = gs_texture_create(ahb_w, ahb_h, GS_RGBA, 1, NULL, GS_GL_DUMMYTEX);
 		if (source->android_ahb_tex &&
 		    gs_android_texture_bind_hardware_buffer(source->android_ahb_tex, frame->android_ahb)) {
 			used_ahb_bind = true;

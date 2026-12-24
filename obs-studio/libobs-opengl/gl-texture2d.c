@@ -191,10 +191,6 @@ void gs_texture_destroy(gs_texture_t *tex)
 				tex2d->rb_swap_buf = NULL;
 				tex2d->rb_swap_size = 0;
 			}
-			if (tex2d->ahb_cache) {
-				gl_android_texture_destroy_ahb_cache(tex2d->ahb_cache);
-				tex2d->ahb_cache = NULL;
-			}
 #else
 			if (tex2d->unpack_buffer)
 				gl_delete_buffers(1, &tex2d->unpack_buffer);
@@ -205,6 +201,16 @@ void gs_texture_destroy(gs_texture_t *tex)
 				gl_delete_buffers(1, &tex3d->unpack_buffer);
 		}
 	}
+
+#if defined(__ANDROID__)
+	if (tex->type == GS_TEXTURE_2D) {
+		struct gs_texture_2d *tex2d = (struct gs_texture_2d *)tex;
+		if (tex2d->ahb_cache) {
+			gl_android_texture_destroy_ahb_cache(tex2d->ahb_cache);
+			tex2d->ahb_cache = NULL;
+		}
+	}
+#endif
 
 	if (tex->texture)
 		gl_delete_textures(1, &tex->texture);
