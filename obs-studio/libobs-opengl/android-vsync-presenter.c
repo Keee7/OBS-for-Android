@@ -222,21 +222,35 @@ static GLuint create_blit_program(void)
 	return prog;
 }
 
-static bool presenter_wait_sync(struct android_vsync_presenter *p, EGLSyncKHR sync)
+static bool presenter_wait_sync(struct android_vsync_presenter *p, EGLSyncKHR *sync_io, uint64_t cpu_timeout_ns)
 {
-	if (sync == EGL_NO_SYNC_KHR)
+	if (!sync_io || *sync_io == EGL_NO_SYNC_KHR)
 		return true;
-	bool waited = false;
-	if (p->wait_sync && p->wait_sync(p->display, sync, 0) == EGL_TRUE)
-		waited = true;
-	if (!waited && p->client_wait_sync) {
-		const EGLint status =
-			p->client_wait_sync(p->display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 100000000ULL);
-		if (status == EGL_CONDITION_SATISFIED_KHR)
-			waited = true;
+	EGLSyncKHR sync = *sync_io;
+	if (p->wait_sync && p->wait_sync(p->display, sync, 0) == EGL_TRUE) {
+		p->destroy_sync(p->display, sync);
+		*sync_io = EGL_NO_SYNC_KHR;
+		return true;
 	}
-	p->destroy_sync(p->display, sync);
-	return waited;
+	if (p->client_wait_sync) {
+		const EGLint status =
+			p->client_wait_sync(p->display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, cpu_timeout_ns);
+		if (status == EGL_CONDITION_SATISFIED_KHR) {
+			p->destroy_sync(p->display, sync);
+			*sync_io = EGL_NO_SYNC_KHR;
+			return true;
+		}
+		if (status == EGL_TIMEOUT_EXPIRED_KHR) {
+			/* Keep sync intact so caller retains the barrier for future checks. */
+			return false;
+		}
+		/* EGL_FALSE: sync object is invalid/errored; destroy it to avoid leaking. */
+		p->destroy_sync(p->display, sync);
+		*sync_io = EGL_NO_SYNC_KHR;
+		return false;
+	}
+	/* GPU wait failed and no client_wait_sync is available: retain sync. */
+	return false;
 }
 
 static void presenter_free_deferred_swap(struct android_vsync_presenter *p, struct android_vsync_swap *s)
@@ -399,10 +413,13 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 			if (need_swap_interval)
 				eglSwapInterval(p->display, 0);
 
-			if (!presenter_wait_sync(p, prod_sync)) {
+			if (!presenter_wait_sync(p, &prod_sync, 16000000ULL)) {
 				ok = false;
+				/* If prod_sync timed out, retain it as consumed_sync on this slot so
+				 * the producer will not overwrite the texture before GPU work finishes. */
+				cons_sync = prod_sync;
+				prod_sync = EGL_NO_SYNC_KHR;
 			}
-			prod_sync = EGL_NO_SYNC_KHR;
 		}
 
 		if (ok) {
@@ -927,26 +944,35 @@ GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *s, uint32_t wid
 	pthread_mutex_unlock(&p->mutex);
 
 	for (int i = 0; i < cand_count; i++) {
-		if (presenter_wait_sync(p, cand_syncs[i])) {
-			cand_syncs[i] = EGL_NO_SYNC_KHR;
+		/* Non-blocking CPU fallback (0ns) on the graphics thread: if GPU wait_sync
+		 * fails and the fence has not signaled yet, retain it and try another slot. */
+		if (presenter_wait_sync(p, &cand_syncs[i], 0)) {
 			chosen = candidates[i];
-			/* Restore any unexamined candidates' consumed_syncs so they are not leaked. */
-			if (i + 1 < cand_count) {
-				pthread_mutex_lock(&p->mutex);
-				for (int j = i + 1; j < cand_count; j++) {
-					if (cand_syncs[j] != EGL_NO_SYNC_KHR) {
-						const int ridx = candidates[j];
-						if (s->slots[ridx].consumed_sync == EGL_NO_SYNC_KHR)
-							s->slots[ridx].consumed_sync = cand_syncs[j];
-						else
-							p->destroy_sync(p->display, cand_syncs[j]);
-					}
-				}
-				pthread_mutex_unlock(&p->mutex);
-			}
 			break;
 		}
-		cand_syncs[i] = EGL_NO_SYNC_KHR;
+	}
+
+	/* Restore any unconsumed or timed-out fences back onto their slots so the
+	 * barrier is never lost on subsequent frames. */
+	bool any_restore = false;
+	for (int j = 0; j < cand_count; j++) {
+		if (cand_syncs[j] != EGL_NO_SYNC_KHR) {
+			any_restore = true;
+			break;
+		}
+	}
+	if (any_restore) {
+		pthread_mutex_lock(&p->mutex);
+		for (int j = 0; j < cand_count; j++) {
+			if (cand_syncs[j] != EGL_NO_SYNC_KHR) {
+				const int ridx = candidates[j];
+				if (s->slots[ridx].consumed_sync == EGL_NO_SYNC_KHR)
+					s->slots[ridx].consumed_sync = cand_syncs[j];
+				else
+					p->destroy_sync(p->display, cand_syncs[j]);
+			}
+		}
+		pthread_mutex_unlock(&p->mutex);
 	}
 
 	if (chosen < 0) {
