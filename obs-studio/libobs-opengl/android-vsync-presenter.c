@@ -22,6 +22,7 @@
 #define VSYNC_SLOT_COUNT 3
 #define VSYNC_STATS_WINDOW_NS UINT64_C(5000000000)
 #define VSYNC_DETACH_TIMEOUT_NS UINT64_C(500000000)
+#define VSYNC_SHUTDOWN_TIMEOUT_NS UINT64_C(1000000000)
 
 #ifndef EGL_NO_SYNC_KHR
 #define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
@@ -107,6 +108,7 @@ struct android_vsync_presenter {
 	bool init_done;
 	bool active;
 	bool stopping;
+	bool thread_exited;
 	bool vsync_armed;
 	uint64_t vsync_gen;
 
@@ -653,6 +655,11 @@ static void *presenter_thread_main(void *arg)
 		p->pbuffer = EGL_NO_SURFACE;
 	}
 	eglReleaseThread();
+
+	pthread_mutex_lock(&p->mutex);
+	p->thread_exited = true;
+	pthread_cond_broadcast(&p->cond);
+	pthread_mutex_unlock(&p->mutex);
 	return NULL;
 }
 
@@ -733,12 +740,34 @@ void android_vsync_presenter_destroy(struct android_vsync_presenter *p)
 	if (!p)
 		return;
 	if (p->thread_started) {
+		bool exited = false;
 		pthread_mutex_lock(&p->mutex);
 		p->stopping = true;
-		pthread_mutex_unlock(&p->mutex);
 		wake_presenter(p);
-		pthread_join(p->thread, NULL);
+		struct timespec deadline;
+		clock_gettime(CLOCK_MONOTONIC, &deadline);
+		deadline.tv_nsec += (long)VSYNC_SHUTDOWN_TIMEOUT_NS;
+		if (deadline.tv_nsec >= 1000000000L) {
+			deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+			deadline.tv_nsec %= 1000000000L;
+		}
+		while (!p->thread_exited) {
+			if (pthread_cond_timedwait(&p->cond, &p->mutex, &deadline) == ETIMEDOUT)
+				break;
+		}
+		exited = p->thread_exited;
+		pthread_mutex_unlock(&p->mutex);
 		p->thread_started = false;
+		if (!exited) {
+			/* Presenter thread is wedged (e.g. blocked in eglSwapBuffers). Detach and
+			 * intentionally leak p rather than deadlocking graphics shutdown or UAF. */
+			blog(LOG_ERROR,
+			     "Android VSync presenter: shutdown timed out after %llums; detaching presenter thread",
+			     (unsigned long long)(VSYNC_SHUTDOWN_TIMEOUT_NS / UINT64_C(1000000)));
+			pthread_detach(p->thread);
+			return;
+		}
+		pthread_join(p->thread, NULL);
 	}
 	if (p->wake_fd >= 0) {
 		close(p->wake_fd);
