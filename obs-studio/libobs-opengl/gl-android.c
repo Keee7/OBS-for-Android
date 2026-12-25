@@ -168,11 +168,11 @@ static const EGLint config_attribs[] = {
 
 static const EGLint pbuffer_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
 
-/* sRGB 编码要在**建窗口面时**要（EGL_KHR_gl_colorspace 把 EGL_GL_COLORSPACE 定义为
- * eglCreateWindowSurface 的 surface attrib），不是 config 选择属性 —— 把它塞进
- * eglChooseConfig 会被驱动以 EGL_BAD_ATTRIBUTE 整体拒绝（真机实测：88 档 config 的
- * EGL_GL_COLORSPACE 查询全部"属性不支持"，sRGB 请求筛到 0 个，100% 落空）。
- * 所以这里只在 init 时探一次扩展存在性，真正的请求在 gl_platform_init_swapchain。 */
+/* Request sRGB encoding when creating the window surface: EGL_KHR_gl_colorspace
+ * defines EGL_GL_COLORSPACE as an eglCreateWindowSurface attribute rather than an
+ * eglChooseConfig attribute (passing it to eglChooseConfig causes drivers to reject
+ * the config request with EGL_BAD_ATTRIBUTE). Probe extension availability here at
+ * init time; request sRGB on the surface in gl_platform_init_swapchain(). */
 
 /* 请求 OpenGL ES 3.1 上下文（着色器生成 #version 310 es，且 gl_init_extensions 要求
  * GLAD_GL_ES_VERSION_3_1）。少数驱动不支持 EGL_KHR_create_context 的 minor 属性时会报
@@ -223,9 +223,10 @@ static bool gl_init_platform_egl(struct gl_platform *plat)
 
 	blog(LOG_INFO, "EGL %d.%d initialized", major, minor);
 
-	/* EGL_KHR_gl_colorspace 存在与否决定建窗口面时能不能要 sRGB 编码（请求动作在
-	 * gl_platform_init_swapchain）。不支持不是失败：预览会偏暗（实测 #d1d1d1 画成 R162），
-	 * 但离屏链路（录制/推流走 internal format 为 sRGB 的附件）不受影响。 */
+	/* EGL_KHR_gl_colorspace determines whether window surfaces can request sRGB
+	 * encoding in gl_platform_init_swapchain(). Its absence is non-fatal: preview
+	 * output appears darkened without sRGB window encoding, while offscreen paths
+	 * (recording/streaming using sRGB-formatted attachments) are unaffected. */
 	const char *exts = eglQueryString(plat->display, EGL_EXTENSIONS);
 	plat->has_gl_colorspace = gl_android_has_egl_extension(exts, "EGL_KHR_gl_colorspace");
 	blog(LOG_INFO, "EGL_KHR_gl_colorspace：%s",
@@ -377,9 +378,9 @@ bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 	}
 	swap->wi->applied_swap_interval = -1;
 
-	/* 问的是**面**而不是 config：请求到了 sRGB config 也不保证驱动真把窗口面建成 sRGB，
-	 * 这一行才是"预览该不该变亮"的判据。措辞里**不再重复出现 0x3089 这个字面量**：
-	 * 上一版把 "(0x3089=sRGB)" 写在同一行，线性面也能被 grep 命中 ⇒ 判据假绿。 */
+	/* Query the created surface directly rather than relying on the requested
+	 * attribute, and log the resolved colorspace so the log line reflects the
+	 * actual surface encoding. */
 	bool srgb = false;
 	if (eglQuerySurface(plat->display, swap->wi->surface, EGL_GL_COLORSPACE, &colorspace)) {
 		srgb = (colorspace == EGL_GL_COLORSPACE_SRGB);
@@ -611,21 +612,18 @@ void device_present(gs_device_t *device)
 
 	plat->last_present_status = GS_ANDROID_PRESENT_FAILED;
 
-	/* 交换失败 = 这块面已经不能用了（Android 上最典型的是 SurfaceView 的 buffer queue
-	 * 被 abandon ⇒ EGL_BAD_SURFACE）。**关键是要把面就地作废**：
-	 * 只打一行日志就 return 的话，wi->surface 仍是个非 EGL_NO_SURFACE 的死句柄，
-	 * device_is_present_ready() 继续返回 true，obs_display 的渲染循环就会
-	 * **全速对着死面 present**（不再等 vsync）——实测（小米平板 25053RP5CC /
-	 * Android 16，2026-11-08）日志里 34 秒刷了 299 次 "eglSwapBuffers failed"，
-	 * qtMainLoopThrea 占 85% CPU，整机被拖慢。
+	/* A failed eglSwapBuffers indicates the surface is no longer usable (typically
+	 * EGL_BAD_SURFACE when a SurfaceView buffer queue is abandoned). Invalidate the
+	 * surface immediately; leaving wi->surface non-null would keep
+	 * device_is_present_ready() returning true and cause the render loop to spin
+	 * against a dead handle without waiting for vsync.
 	 *
-	 * 作废方式与 gl_platform_cleanup_swapchain 保持一致：先切回 pbuffer，再 destroy，
-	 * 否则可能把后续绘制打到一个已销毁的面上。置成 EGL_NO_SURFACE 之后：
-	 *   * device_is_present_ready() 变 false ⇒ render_display_begin 直接不渲染，
-	 *     循环不再空转（CPU 立刻回落）；
-	 *   * gl_platform_cleanup_swapchain 看到 EGL_NO_SURFACE 会跳过，不会二次销毁。
-	 * 就绪检查按间隔尝试使用仍持有引用的窗口重建；真正销毁窗口时，原有生命周期
-	 * 回调会销毁整个 swapchain，终止重试。 */
+	 * Mirror gl_platform_cleanup_swapchain(): switch back to the pbuffer before
+	 * destroying the window surface, then reset wi->surface to EGL_NO_SURFACE so
+	 * device_is_present_ready() returns false and cleanup will not double-destroy it.
+	 * Readiness checks periodically attempt to recreate the surface while the window
+	 * reference remains valid; full window teardown destroys the swapchain and stops
+	 * retries. */
 	invalidate_swap_surface(device, "eglSwapBuffers");
 }
 

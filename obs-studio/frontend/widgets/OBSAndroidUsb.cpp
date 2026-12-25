@@ -127,9 +127,9 @@ static obs_android_usb_presence jbGetPresence(void *, const char *name)
 	}
 }
 
-/* 生命周期约定与相机总线（kCameraHost）相同：文件级 const、退出时不注销。四条腿里拿不到
- * Java 对象/类时全部按失败值返回（-1 / 空表），不会在拆链途中抛 JNI 异常 —— 这就是
- * 这张表可以不为退出专门注销的原因。 */
+/* Same lifetime contract as kCameraHost: static const table, not unregistered on exit.
+ * Missing Java classes or methods return failure values (-1 / empty list) without throwing
+ * JNI exceptions during teardown. */
 static const struct obs_android_usb_host kUsbHost = {
 	nullptr,
 	jbGetDevices,
@@ -179,9 +179,7 @@ bool obsAndroidUsbRegisterBus(QString *detail)
 		blog(LOG_WARNING, "OBSAndroidUsb: USB events unavailable; capture sources will check device snapshots");
 	}
 
-	/* 现调探针（与屏幕总线注册处同一个思路）：这一轮还没有任何采集源来问，所以
-	 * "native → libobs 总线 → JNI → Java snapshot 走得通"这件事只有靠这一发有一手证据。
-	 * 打出 ready=1 且设备数 >=0 就说明总线指针对了、JNI 方法名签名对了、类真在 APK 里。 */
+	/* Startup probe to verify native -> libobs -> JNI -> Java snapshot wiring and log bus readiness. */
 	struct obs_android_usb_device devs[8];
 	const int n = obs_android_usb_enum_devices(devs, 8);
 	QStringList lines;

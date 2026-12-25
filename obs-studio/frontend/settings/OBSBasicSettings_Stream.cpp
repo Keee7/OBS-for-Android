@@ -11,7 +11,7 @@
 #include <utility/YoutubeApiWrappers.hpp>
 #endif
 #include <widgets/OBSBasic.hpp>
-#include <widgets/OBSAndroidDisplay.hpp> // P-2 服务列表探针（logcat tag OBS-display）
+#include <widgets/OBSAndroidDisplay.hpp> // Service-list diagnostic logging via the display log tag
 
 #include <qt-wrappers.hpp>
 

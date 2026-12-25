@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// P-18 屏幕采集源（MediaProjection + AImageReader）。
+// 屏幕采集源（MediaProjection + AImageReader）。
 //
 // 与相机那一路最根本的不同：
 //   1) 不套相机的 capture_allowed：OBS 退到后台继续录别的应用是屏幕采集的核心场景，

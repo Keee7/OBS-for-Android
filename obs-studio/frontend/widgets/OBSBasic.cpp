@@ -30,16 +30,16 @@
 #include <utility/AndroidJniContext.hpp>
 #include "OBSAndroidAudio.hpp"
 #include "OBSAndroidPath.hpp"
-#include "OBSAndroidDisplay.hpp" // 3-4 校形探针日志（logcat tag OBS-display）
+#include "OBSAndroidDisplay.hpp" // Display diagnostic log (logcat tag OBS-display)
 #include "OBSAndroidKeepAlive.hpp"
 #include "OBSAndroidPermissions.hpp"
-#include "OBSAndroidUsb.hpp" // USB host 总线注册（logcat tag OBS-usb）
-#include "OBSAndroidNdi.hpp" // NDI 输出与运行时安装菜单
+#include "OBSAndroidUsb.hpp" // USB host bridge registration (logcat tag OBS-usb)
+#include "OBSAndroidNdi.hpp" // NDI output and runtime install menu
 #include <QDir>
 #include <QJniEnvironment>
-#include <QListView> // 3-4 命中区：列表行高
+#include <QListView> // Touch target sizing: list row height
 #include <QStandardPaths>
-#include <QToolBar> // 3-4 命中区：场景/源两排工具按钮
+#include <QToolBar> // Touch target sizing: scene/source toolbars
 #include <QToolButton>
 #include <algorithm>
 #include <cmath>
@@ -328,16 +328,15 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	/* 显式注册全局 JavaVM 与 ApplicationContext 给 libobs，供所有 Android 插件使用。 */
 	obsAndroidRegisterLibobsJniContext();
 
-	/* P-17：先把相机权限总线接进 libobs，再弹首启那一批申请框 —— 采集源插件只链 libobs，
-	 * 没有这一句它就问不到 CAMERA（obs_android_camera_ready() 恒 false）。 */
+	/* Register camera permission and capture-state callbacks into libobs before
+	 * requesting startup permissions so capture plugins can query CAMERA state. */
 	obsAndroidPermissionsRegisterCameraBus();
 
 	/* 注册屏幕采集的 Activity 入口，弹窗由采集源按需发起。 */
 	obsAndroidPermissionsRegisterScreenBus();
 
-	/* USB host 总线同一批接线（obs_android_usb_* 的四格，自 android-shell 移植）。不弹框，
-	 * 只是把"枚举/授权/open_fd/close_fd"插进 libobs，等 android-capture 的 UVC 源来问；
-	 * Java 那边对应 ObsUsbHost。USB 授权框是后来属性页按需弹的（异步），不在这里弹。 */
+	/* Register the libobs USB host bridge (ObsUsbHost) so UVC capture sources can
+	 * enumerate devices and request permissions on demand without prompting at startup. */
 	obsAndroidUsbRegisterBus();
 	obsAndroidNdiInitOutputMenu(this, ui->menuTools);
 
@@ -424,9 +423,9 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	statsDock = new OBSDock();
 	statsDock->setObjectName(QStringLiteral("statsDock"));
 #ifdef __ANDROID__
-	/* 渲染期把 dock 浮成独立原生窗口会销毁当前 Surface：makeCurrent() 拿不到
-	 * EGLSurface → QRhiGles2 初始化失败 → SIGSEGV（PORTING.md「浮动 dock 崩溃」），
-	 * 小屏上浮动后也找不回。仅去掉 Floatable，Closable/Movable 按上游原值保留。 */
+	/* Floating a dock into a separate native window during rendering destroys the current
+	 * Surface, causing makeCurrent()/QRhiGles2 initialization to fail with SIGSEGV.
+	 * Keep Closable/Movable as upstream and only disable Floatable. */
 	statsDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
 #else
 	statsDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable |
@@ -979,15 +978,10 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_uint(activeConfiguration, "Audio", "PeakMeterType", 0);
 
 #ifdef __ANDROID__
-	/* Android（P-6④ / P-7 实测）：录像只有 hybrid 两档容器能用 —— SimpleOutput 与 AdvancedOutput 把
-	 * 非 hybrid 一律映射到 `ffmpeg_muxer`，而那个伴生进程按决策 8 根本没编 ⇒ 选了就是"点录制 → 0.8 秒后
-	 * 静默失败"，UI 上毫无提示；`RecQuality=Lossless` 更狠，`SimpleOutput.cpp:49-58` 直接把容器硬写成 avi。
-	 * 设置页的下拉已经裁过（`OBSBasicSettings.cpp::LoadFormats` 的 `#ifndef __ANDROID__`），但那挡得住
-	 * **在这台机器上改设置的人**、挡不住从桌面拷来的 profile：那句 `RecFormat2=mkv` 会绕过下拉直达
-	 * `ConfigureRecording`。09-07 实测过更绕的一种：下拉显示"混合 MP4"、配置里却仍是 mkv，因为
-	 * `SaveComboData()` 外面套着 `if (WidgetChanged(widget))`（而 `OutputsChanged()` 又让 loading 期间的
-	 * 程序化改动一律不算改动）⇒ 用户没亲手点过那一项，就永远不会把修好的值写回去。
-	 * ⇒ 在 profile 刚落地成内存配置的这一步纠正（`SetCurrentProfile` 末尾原有的 `SaveSafe("tmp")` 负责写盘）。 */
+	/* On Android only hybrid MP4/MOV recording containers are supported (non-hybrid
+	 * formats map to ffmpeg_muxer, and RecQuality=Lossless forces AVI, neither of which
+	 * is available on Android). Normalize unsupported values when loading a profile so
+	 * imported profiles do not bypass the filtered settings UI and fail silently. */
 	auto clampContainer = [this](const char *section) {
 		const char *cur = config_get_string(activeConfiguration, section, "RecFormat2");
 		if (obsAndroidRecFormatSupported(cur) || (strcmp(section, "AdvOut") == 0 && strcmp(cur, "hls") == 0)) {
@@ -1688,21 +1682,9 @@ void OBSBasic::OBSInit()
 
 	if (!first_run && !has_last_version && !Active()) {
 #ifdef __ANDROID__
-		/* P-6⑥ 复核（2026-09-06，双 ABI `pm clear` 首启实测）：这条留着，但 P-3 那三条理由只剩一条半，
-		   而且这条分支是**头一回被实证真跑过** —— `pm clear` 后那次冷启动日志里正好出现 1 次下面那行、
-		   第二次启动归零（FirstRun 已落盘），两帧中心区 PSNR=inf ⇒ 首启没有模态框压住主窗。逐条：
-		   ① 仍然成立，且比 P-3 更硬：向导是 `setModal(true)` + `exec()` 的阻塞嵌套事件循环
-		      （OBSBasic_MainControls.cpp:663），而下面这行日志打在 `3-3 setVisible(true)` 之前 43 ms（arm64）
-		      / 8 ms（x86_64）⇒ 主窗还没露面就会先进嵌套循环，正是 3-3 那一类病灶。
-		   ② 只剩一半：「要 RTMP 协议在场」作废（obs-outputs 自 P-5 进包、RTMP 端到端自 P-7 双 ABI 可用）；
-		      真的是「服务端测试要打公网」—— `AutoConfig::CanTestServer()`（wizards/AutoConfig.cpp:236）
-		      对非 Twitch 一律 return true，会拿已配好的服务真连对端。
-		   ③ **原先是错的**：`h264_mediacodec`/`hevc_mediacodec` 在整棵树里不存在，`TestHardwareEncoding()`
-		      只认 nvenc/qsv/amf/videotoolbox ⇒ Android 上 `hardwareEncodingAvailable=false`，编码档根本不跑；
-		      它真跑起来创建的是 `obs_x264`（AutoConfigTestPage.cpp:121 与 :493），P-1 起就在包里。
-		   触发条件 `!first_run && !has_last_version && !Active()` 只在全新配置的那一次成立，但 Android 上
-		   `has_last_version` 恒假（AppConfig 落到的 global.ini 是 0 字节）⇒ 实际只有 FirstRun 一道闸：
-		   要撤这条，先把向导改成非模态、或把首启入口收掉，否则一个模态 exec() 会挡在还没露面的主窗前面。 */
+		/* Skip the Auto-Configuration Wizard on Android: it opens a modal nested
+		 * event loop before the main window is exposed, and its server test path
+		 * is not suitable for Android first-run startup. */
 		blog(LOG_INFO, "Android: skipping auto-configuration wizard on first run");
 #else
 		QMetaObject::invokeMethod(this, &OBSBasic::on_autoConfigure_triggered, Qt::QueuedConnection);

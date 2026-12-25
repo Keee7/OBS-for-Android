@@ -135,11 +135,11 @@ void OBSBasic::on_lockDocks_toggled(bool lock)
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 渲染期把 dock 浮成或原生拖拽成独立原生窗口会销毁当前 Surface：makeCurrent() 拿不到
-	 * EGLSurface → QRhiGles2 初始化失败 → SIGSEGV（PORTING.md「浮动 dock 崩溃」）。
-	 * Qt 的原生拖拽即使禁用 DockWidgetFloatable 仍会分离临时原生窗口，因此 Android 上
-	 * 统一对主 dock 与所有 extra/custom/browser dock 禁用 Floatable 和 Movable，主 dock
-	 * 走受控窗口内拖拽。 */
+	/* Floating or natively dragging a dock into a separate native window during rendering
+	 * destroys the current Surface, causing makeCurrent()/QRhiGles2 initialization to fail
+	 * with SIGSEGV. Qt's native drag still detaches a temporary native window even with
+	 * DockWidgetFloatable disabled, so disable both Floatable and Movable on Android and
+	 * handle main dock repositioning via controlled in-window dragging. */
 	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
 	if (lock)
 		CancelAndroidDockDrag();
@@ -190,7 +190,7 @@ void OBSBasic::AddDockWidget(QDockWidget *dock, Qt::DockWidgetArea area, bool ex
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上禁用新增 dock 的浮动和原生拖拽。 */
+	/* Disable floating and native drag on Android to prevent Surface destruction / QRhiGles2 crashes. */
 	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
 #endif
 
@@ -264,7 +264,7 @@ void OBSBasic::AddCustomDockWidget(QDockWidget *dock)
 			QDockWidget::DockWidgetFloatable);
 
 #ifdef __ANDROID__
-	/* 同上（PORTING.md「浮动 dock 崩溃」）：Android 上禁用自定义 dock 的浮动和原生拖拽。 */
+	/* Disable floating and native drag on Android to prevent Surface destruction / QRhiGles2 crashes. */
 	features &= ~(QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetMovable);
 #endif
 

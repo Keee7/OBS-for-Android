@@ -16,7 +16,7 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
-/* 3-2 ②：APK 里的数据落到应用私有目录，再用 OBS_ROOT_PATH 公布出来。
+/* Unpacks APK runtime data into app-private storage and exports OBS_ROOT_PATH.
  *
  * 为什么前端自己也要做一遍这件事：libobs 的 find_libobs_data_file()（libobs/obs-android.c）
  * 和平台的 GetDataFilePath()（utility/platform-android.cpp）读的都是同一个 OBS_ROOT_PATH，

@@ -66,9 +66,9 @@
  * 两个注意点：
  * 1) 用 singleShot(0) 延迟一拍，不在 Show 里同步 resize —— Show 那一刻布局还没跑完，
  *    此时 size() 还是 .ui 里的设计尺寸，改完会被随后的布局覆盖。
- * 2) resize() 受控件最小尺寸约束（minimumSize / 布局的 minimumSizeHint）。
- *    压不下去时"实际"会大于"目标"——日志里两个数都打出来，一眼能看出是不是被挡住了。
- *    那种情况需要单独处理（内部套 QScrollArea，或放宽布局约束）。 */
+ * 2) resize() is constrained by widget minimum sizes (minimumSize / layout minimumSizeHint).
+ *    When clamping is blocked, actual exceeds target; both sizes are logged for diagnostics.
+ *    Such dialogs require wrapping content in a QScrollArea or relaxing layout constraints. */
 static QScroller *flickScrollerForArea(QAbstractScrollArea *area);
 
 static QSize layoutlessDialogContentSize(const QDialog *dlg)
@@ -539,13 +539,13 @@ static void clampTopLevelToScreen(QWidget *w)
 			}
 		}
 
-		/* 这里**故意不再硬压**。用 setMinimumSize(0,0)+SetNoConstraint 把窗口
-		 * 强行缩到目标尺寸，会造出"窗口比内容小"的不一致状态：布局仍按原来的最小
-		 * 尺寸摆放子控件，控件被裁在窗口外，列表的滚动和命中判定都会出错。
+		/* Intentionally avoid forcing size via setMinimumSize(0, 0) + SetNoConstraint:
+		 * shrinking a window below its layout minimum creates an inconsistent state where
+		 * child widgets clip outside the window and list scrolling/hit-testing break.
 		 *
-		 * 正确做法是在对话框自己的构造函数里放宽最小尺寸，参考
-		 * OBSBasicSourceSelect / OBSBasicSettings 里的 #ifdef __ANDROID__ 块。
-		 * 下面这行就是待办清单：出现了就说明该对话框还没做源码级修复。 */
+		 * Fix dialogs by relaxing minimum sizes in their own constructors (see #ifdef __ANDROID__
+		 * blocks in OBSBasicSourceSelect / OBSBasicSettings). This log identifies dialogs that
+		 * still need source-level minimum-size adjustments. */
 		obsAndroidDisplayLog(
 			"CLAMP-BLOCKED %s：目标 %dx%d 实际 %dx%d；最占高度=%s —— 该对话框需要在源码里放宽最小尺寸",
 			w->metaObject()->className(), r.target.width(), r.target.height(), r.actual.width(),
@@ -1379,10 +1379,10 @@ protected:
 				     re->globalPosition().toPoint().y(), pop ? pop->metaObject()->className() : "none",
 				     int(comboPress != nullptr));
 			}
-			/* 这发松手如果正好是"刚落在组合框上的那次按下"的尾巴、
-			 * 而此刻弹层确实立着，就把它吃掉 —— Qt 那条"松手落在弹层外 ⇒ hidePopup"收不到事件，弹层留住。
-			 * 判定放在这里（而不是按下时）是因为活动弹层要等下一轮事件循环才登记得上，见上面那段。
-			 * 指针一进分支就清 ⇒ 最多多吃一发，绝不会波及后面不相干的松手（拖滚动条那类）。 */
+			/* If this release completes a press on a combo box whose popup is now active,
+			 * consume it so Qt does not immediately dismiss the popup as an outside release.
+			 * Checked on release because the active popup is registered on the next event
+			 * loop turn; clearing comboPress ensures at most one release event is consumed. */
 			if (comboPress) {
 				QWidget *pop = qApp->activePopupWidget();
 				comboPress = nullptr;
@@ -1394,9 +1394,9 @@ protected:
 			timer.stop();
 			if (armed) {
 				armed = false;
-				/* 只有真的弹起了菜单才吞这发松手。吞的理由（对列表那类成立）：既不给它补一次
-				 * "点击"，也不让它以为按键还开着。但**没弹出任何东西的长按**本来就是"一次按得
-				 * 久一点的点击" —— 一律吞掉就把只有 `clicked` 一个入口的按钮判了死刑。 */
+				/* Suppress the release event only when a context menu was actually shown,
+				 * avoiding an unintended click while preserving normal clicked() behavior
+				 * for controls that do not open a popup on long-press. */
 				return showLongPressMenu();
 			}
 			break;

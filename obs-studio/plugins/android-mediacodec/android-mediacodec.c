@@ -1173,8 +1173,8 @@ static bool try_start_candidates(struct encoder *e, int w, int h, int query_num,
 		if (supported && controls_ok && e->mode == 0) {
 			/* Align CQ quality tiers with upstream desktop OBS Simple Output
 			 * (Apple VideoToolbox 0..100: Small=50, HQ=70; x264/NVENC CRF 23/16).
-			 * Mapping High(3) to 100% hits QP=0 (lossless, 100+ Mbps) on 0..100
-			 * encoders such as c2.xring.hevc.encoder. */
+			 * Mapping High(3) to 100% can trigger QP=0 (lossless, 100+ Mbps) on
+			 * some vendor 0..100 HEVC encoders. */
 			static const int cq_pct[4] = {50, 30, 50, 70};
 			control_value = (int)(low + ((high - low) * cq_pct[quality] + 50) / 100);
 		} else if (supported && controls_ok && quality) {
@@ -1569,9 +1569,9 @@ static bool encode_frame(struct encoder *e, struct encoder_texture *input, const
 	mc_shed_tick(&e->degraded, &e->degraded_until_ns, gate_now);
 	const uint64_t pending_now = e->flow.submitted > e->flow.output ? e->flow.submitted - e->flow.output : 0;
 	/* See shed-policy.h for why the soft limit is an absolute depth and why
-	 * the decision has a second, submit-cost arm: on the 25053RP5CC the
-	 * backlog sat at 0-2 frames for a full minute while eglSwapBuffers was
-	 * already 36-44ms, and then jumped straight to the hard limit. */
+	 * the decision includes a second, submit-cost arm: on some devices the
+	 * backlog stays near zero while eglSwapBuffers blocks, then jumps
+	 * straight to the hard limit. */
 	const uint64_t soft_limit = mc_shed_soft_limit(e->degraded);
 	const bool overloaded = mc_shed_decide(pending_now, e->degraded, soft_limit);
 	/* Do not spend another Surface swap on an out-of-date repeat at the

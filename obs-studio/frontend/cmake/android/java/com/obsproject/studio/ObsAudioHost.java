@@ -22,7 +22,7 @@ import android.util.Log;
 public final class ObsAudioHost {
     private static final String TAG = "OBS-audio";
 
-    /** 冒烟用的自注入广播：模拟器上造不出真的设备插拔，至少能证明 receiver 链路是通的 */
+    /** Test hook action: injects a local broadcast through the same receiver path; real device broadcasts are system-only. */
     public static final String TEST_UPDATE_ACTION = "com.obsproject.studio.AUDIO_TEST_UPDATE";
 
     /** 快照一次最多带多少条（与 native 侧 AAUDIO_MON_DEV_MAX 一致，不足由调用方截断）。 */
@@ -58,8 +58,7 @@ public final class ObsAudioHost {
 
         if (!callbackRegistered) {
             callback = new DeviceCallback();
-            /* 显式挂主线程 Handler：不传的话回调排在调用者所在线程的 looper 上，
-             * 而 native 冒烟恰好不在主线程（A3 实测过），会多一个变量。 */
+            /* Always deliver callbacks on the main looper so behavior does not depend on the caller thread. */
             manager.registerAudioDeviceCallback(callback, new Handler(Looper.getMainLooper()));
             callbackRegistered = true;
         }
@@ -120,7 +119,7 @@ public final class ObsAudioHost {
         return lastCallbackOnMain;
     }
 
-    /** 冒烟专用：走与真广播同一段 onReceive，证明"注册上了 + 过滤器命中 + 刷新逻辑执行" */
+    /** Test API: dispatches a local TEST_UPDATE_ACTION broadcast through the registered receiver. */
     public static synchronized boolean sendTestUpdate() {
         if (context == null) {
             Log.e(TAG, "sendTestUpdate()：还没 install()");

@@ -103,8 +103,8 @@ public final class ObsProjectionAudio {
             if (rate <= 0)
                 rate = 48000;
             int minBuf = -1;
-            /* 系统可能拒绝首选采样率组合（模拟器与部分机型上 48k 输入档不存在），
-             * 44.1k 兜一遍；两回都失败就如实报，不猜第三个。 */
+            /* Some devices do not provide the 48 kHz input profile for playback capture;
+             * fall back to 44.1 kHz before reporting failure. */
             for (final int tryRate : new int[] { rate, 44100 }) {
                 minBuf = AudioRecord.getMinBufferSize(tryRate, AudioFormat.CHANNEL_IN_STEREO,
                                                       AudioFormat.ENCODING_PCM_16BIT);

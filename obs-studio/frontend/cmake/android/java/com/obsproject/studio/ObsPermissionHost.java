@@ -1,23 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * 运行时权限申请宿主（plan.md §五 3-5 第 3 项）
+ * Runtime permission request host.
  *
- * 为什么要有这一个：A1~A4 那几轮的 RECORD_AUDIO 是 **adb pm grant 手工给的**，壳里也只有
- * ObsAudioHost.hasRecordPermission() 这种"查"的口，全工程没有一处"申请"的代码。装上 OBS 的
- * 真设备第一次跑起来时，录音/通知都是默认拒绝态，aaudio 属性页只会显示"未授予 RECORD_AUDIO"。
+ * Requests RECORD_AUDIO (AAudio capture), POST_NOTIFICATIONS (API 33+ keep-alive notification),
+ * and CAMERA (Camera2 capture). Camera permission can also be requested on demand from the camera
+ * source properties dialog via requestCamera().
  *
- * 结果不靠回调拿：QtActivity 的 onRequestPermissionsResult 归 Qt 自己的 delegate，我们插不进去；
- * 所以这里只负责把系统弹窗弹出来，状态一律用 checkSelfPermission 现读（describe() 里也是），
- * 谁要关心结果就在下一次事件里再读一遍。
- *
- * 申请清单（P-17 起）：RECORD_AUDIO（AAudio 采集）+ POST_NOTIFICATIONS（API 33+，少了它 3-5 的
- * 常驻通知在 13/14 上根本不可见）+ CAMERA（内置摄像头采集源）。
- * 相机这一项是 09-07 改的口径：原先写的是"相机属阶段 5，不进清单，免得多挨一刀"，用户拍定
- * 内置摄像头是需求不是可选项 ⇒ 提回队首（plan.md §五 P-17），权限也就跟着进来。
- * 另外多一个 requestCamera()：Camera2 的授权态只有 Java 问得到（NDK 没有 checkSelfPermission），
- * 采集源的属性页要能当场"去申请"，而不是等用户重启 App 才想起首启那一次弹窗。
- *
- * 线程：requestPermissions 必须在 Activity 的 UI 线程调，所以 postToUi 一次；不等对话框结果。
+ * Because QtActivity's internal delegate handles onRequestPermissionsResult, this host only
+ * triggers the system dialog; callers query current grant status via checkSelfPermission().
+ * requestPermissions() is dispatched to the Activity UI thread without blocking.
  */
 package com.obsproject.studio;
 

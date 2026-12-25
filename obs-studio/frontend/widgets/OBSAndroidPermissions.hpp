@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// 3-5（plan.md §五）：一期运行时权限的申请口。Java 侧 = ObsPermissionHost.java。
-// 只负责"把系统弹窗弹出来 + 现读状态"，不接 onRequestPermissionsResult（那个回调归 Qt 自己的
-// QtActivityDelegate，插不进去），所以要查结果就在下一次事件里再读一次。
+// Runtime permission request bridge backed by ObsPermissionHost.java.
+// Displays the system permission prompt and queries current grant state;
+// onRequestPermissionsResult is owned by QtActivityDelegate, so callers
+// re-query the grant state on subsequent events.
 #pragma once
 
 #include <QString>
@@ -16,10 +17,9 @@ bool obsAndroidPermissionsRequestStartup(QString *detail = nullptr);
 // 一行状态快照（各权限授予态 + 请求次数 + 最后一次动作/错误）。
 QString obsAndroidPermissionsStatus();
 
-// P-17：把相机总线的三条腿注册进 libobs 的 obs_android_* —— 查权限 / 申请权限 / "此刻该不该占着相机"
-// （第三条由 Qt 的 applicationStateChanged 喂，见 .cpp 里 kCameraHost 那段）。
-// 不调这一句的话，采集插件里 obs_android_camera_ready() 恒 false —— 它能编能跑，
-// 但属性页分不清"这台没相机"和"没给权限"，而退后台时也不会交还设备。注册是幂等的，App 启动时调一次即可。
+// Registers the camera permission and capture-allowed callbacks into libobs
+// (obs_android_*). Capture availability is updated from Qt's applicationStateChanged
+// signal. Idempotent; call once during app startup.
 void obsAndroidPermissionsRegisterCameraBus();
 
 // 注册屏幕采集的授权弹窗和开发者选项入口。采集插件直接查询并控制投影会话。

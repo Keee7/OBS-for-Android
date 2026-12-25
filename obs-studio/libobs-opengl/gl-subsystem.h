@@ -135,16 +135,16 @@ static inline GLenum convert_gs_format(enum gs_color_format format)
 	return 0;
 }
 
-/* 上传与回读的外部格式必须分开，这是实测出来的（数据表见 plan.md §8.9 风险 5）：
- *   上传：sized 的 GL_SRGB8_ALPHA8/GL_RGBA8 配 format=GL_BGRA_EXT 一律 INVALID_OPERATION(0x502)，
- *         配打包类型 GL_UNSIGNED_INT_8_8_8_8(_REV) 是 INVALID_VALUE(0x500)，只有 format=GL_RGBA 能过。
- *         另一条路是 internalformat=GL_BGRA8_EXT + format=GL_BGRA_EXT（实测 texImage + FBO 都过，
- *         字节序和桌面一模一样），但它没有 sRGB 版本 —— OBS 到处用 gs_enable_framebuffer_srgb()
- *         切换、且依赖 sRGB 存储做硬件线性化，所以选 sized sRGB + GL_RGBA，字节序自己补。
- *   回读：glReadPixels 用 format=GL_BGRA_EXT 合法（GL_EXT_read_format_bgra 在位），且会把通道
- *         按 B,G,R,A 落回内存 —— 与桌面一致，所以 gl-stagesurf.c 继续用 convert_gs_format，不交换。
- *   另外 GL_UNPACK_SWAP_BYTES 实测会把 1 字节分量的数据直接弄坏（读回 2,0,0,0），不能用。
- * 结论：GS_BGRA 的"内存里是 B,G,R,A"这层含义，在 Android 上由 gl_swap_rb_bgra() 在上传前自己补。 */
+/* Upload and readback external formats must be handled separately on GLES:
+ *   Upload: sized GL_SRGB8_ALPHA8/GL_RGBA8 with format=GL_BGRA_EXT fails with
+ *           GL_INVALID_OPERATION, and packed 8_8_8_8 types fail with
+ *           GL_INVALID_VALUE; only format=GL_RGBA is accepted. Using
+ *           GL_BGRA8_EXT lacks an sRGB variant needed by OBS's framebuffer sRGB
+ *           workflow, so upload as GL_RGBA and swap R/B in gl_swap_rb_bgra().
+ *   Readback: glReadPixels supports format=GL_BGRA_EXT via GL_EXT_read_format_bgra
+ *             and writes B,G,R,A in memory matching desktop GL, so gl-stagesurf.c
+ *             continues to use convert_gs_format() without swapping.
+ *   Do not use GL_UNPACK_SWAP_BYTES, which corrupts 1-byte component uploads. */
 static inline GLenum convert_gs_upload_format(enum gs_color_format format)
 {
 #if defined(__ANDROID__)
@@ -195,14 +195,13 @@ static inline GLenum convert_gs_internal_format(enum gs_color_format format)
 		return GL_SRGB8_ALPHA8;
 	case GS_BGRX:
 #if defined(__ANDROID__)
-		/* Android 上传走 format=GL_RGBA（见上面 convert_gs_upload_format 的实测注释），
-		 * 而 sized internal format 的通道数必须和 format 一致，3 通道的 GL_SRGB8 会被驱动
-		 * 以 GL_INVALID_OPERATION(0x502) 拒掉 —— 症状是每个异步 YUV 源的 async_texrender
-		 * 建不起来，预览与录制全黑（证据链见 0907摄像头问题.md §2）。GS_BGRA 用的就是这个
-		 * 内部格式，多出来的 X 通道写成 alpha 但没人采样。判据实测：b102 起 0x502 消失。
-		 * 配套（缺一不可）：内部格式升到 4 通道后 alpha 变真实存在，而 format_conversion.effect
-		 * 里一批转换着色器返回 float3、alpha 落地为 0，源被当全透明 —— 桌面 3 通道目标一直
-		 * 掩盖着这一半。那批着色器已同步改成 float4(rgb, 1.)（b104 实测出图）。 */
+		/* On Android, uploads use format=GL_RGBA (see convert_gs_upload_format()),
+		 * and GLES requires the sized internal format channel count to match the
+		 * upload format; 3-channel GL_SRGB8 fails with GL_INVALID_OPERATION and
+		 * breaks async YUV texture allocation. Use 4-channel GL_SRGB8_ALPHA8 as
+		 * with GS_BGRA. Because the target now stores a real alpha channel, the
+		 * conversion shaders in format_conversion.effect must output float4(rgb, 1.)
+		 * to keep alpha opaque. */
 		return GL_SRGB8_ALPHA8;
 #else
 		return GL_SRGB8;
@@ -801,12 +800,12 @@ struct gs_device {
 	bool read_r16_direct;
 	bool read_rg16_direct;
 
-	/* 兜底字段：GL_EXT_sRGB_write_control 在位时（MuMu/Adreno 实测在位）根本不用它，
-	 * device_enable_framebuffer_srgb 直接 glEnable/glDisable(GL_FRAMEBUFFER_SRGB)，与桌面同义。
-	 * 只有缺这个扩展的设备才退化成"只记账"：那时 sRGB 编码由附件的 internal format 决定、
-	 * 关不掉，libobs 里所有 prev=enabled(); enable(x); ...; enable(prev) 的存取对仍能保持，
-	 * 但 gs_enable_framebuffer_srgb(false) 包住的绘制在 Android 上照样编码。
-	 * bzalloc 保证初值为 false，和桌面 GL 默认关闭该开关一致。 */
+	/* Fallback state used only when GL_EXT_sRGB_write_control is absent. When the
+	 * extension is available, device_enable_framebuffer_srgb() calls
+	 * glEnable/glDisable(GL_FRAMEBUFFER_SRGB) directly as on desktop GL. Without it,
+	 * sRGB encoding is fixed by the attachment internal format and this field tracks
+	 * bookkeeping only so save/restore pairs remain consistent. Zero-initialized by
+	 * bzalloc to match desktop GL's default disabled state. */
 	bool framebuffer_srgb_enabled;
 #endif
 

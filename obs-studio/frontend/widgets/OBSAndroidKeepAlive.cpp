@@ -141,7 +141,7 @@ static bool applyKeepAlive(bool running, const char *state, const CaptureSources
 		if (!running && !g_running) {
 			return true;
 		}
-		/* 3-5 看门狗每秒复核一次：状态与快捷操作标志都没变就别再惊动 Java（重复 startForeground 会每秒重刷通知）。 */
+		/* Watchdog re-checks every second; skip JNI calls when state and action flags are unchanged. */
 		repeat = running && g_running && g_state == what && g_actionFlags == actionFlags;
 	}
 

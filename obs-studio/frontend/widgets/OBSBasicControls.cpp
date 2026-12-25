@@ -3,12 +3,12 @@
 #include "qt-wrappers.hpp"
 
 #ifdef __ANDROID__
-#include <QGridLayout> // 3-4 16:10 校形：控制按钮改两列
-#include <QTimer> // 3-4：☰ 菜单里第二层 exec() 要推到下一轮事件循环
-#include <QPainter> // 3-4：☰ 图标自己画（设备字体没有 U+2630）
+#include <QGridLayout> // Two-column control button layout
+#include <QTimer> // Defer submenu exec() to the next event loop turn
+#include <QPainter> // Draw the hamburger menu icon manually
 #include <QPixmap>
 #include <QScrollArea>
-#include "OBSAndroidDisplay.hpp" // 3-4 探针日志（logcat tag OBS-display）
+#include "OBSAndroidDisplay.hpp" // Display diagnostic log (logcat tag OBS-display)
 #include <functional>
 #endif
 
@@ -57,20 +57,15 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 		Qt::DirectConnection);
 
 #ifdef __ANDROID__
-	/* 3-4 触摸：`OBSBasic.ui:711` 那个 QMenuBar 在 Android 上整个不渲染 —— 2026-09-05 20:05 实测，
-	 * 状态条以下整条顶边是空的，没有菜单文字，文件/编辑/视图/项目/帮助（"显示录制文件""显示日志"
-	 * "退出""工作室模式"这些的唯一入口）全都点不到。这里补一个 ☰ 按钮把它们搬进弹出菜单。
-	 *
-	 * 只做"triggered 里再 exec() 子菜单"，不做 `androidMenu->addMenu(sub)` —— 后者会把 sub 从
-	 * menubar 抢走，menubar 一空就可能把布局里那几十像素吐回去，预览区跟着抖；本轮只要菜单可达。
-	 * QAction 用的还是 OBSBasic 那一批，启用/禁用、勾选、槽连接、动态改文案全都自动跟着走。
-	 * singleShot(0) 是把第二层 exec() 推到外层菜单关掉之后，别套嵌循环。 */
+	/* QMenuBar is not rendered on Android, making File/Edit/View/Help actions unreachable.
+	 * Add a hamburger button that exposes existing menu bar submenus via a popup menu
+	 * without reparenting them out of the QMenuBar. Open submenus via singleShot(0)
+	 * after the outer popup closes to avoid nested event loops. */
 	auto *menuButton = new QPushButton(this);
 	menuButton->setObjectName("androidMenuButton");
 
-	/* 图标不能指望字体：U+2630 在设备字体里没有，20:26 实测按钮上是个豆腐块。画三条杠最省事。
-	 * 颜色取按钮自己的 ButtonText —— 但主题是在 OBSApp::SetTheme 里 setPalette 的，可能晚于本构造函数，
-	 * 所以再补一次 singleShot(0) 用落定后的 palette 重画。 */
+	/* Device fonts lack U+2630; draw the hamburger icon manually using ButtonText color.
+	 * Re-render via singleShot(0) and StyleChanged so theme palette updates apply. */
 	auto rebuildIcon = [menuButton] {
 		menuButton->ensurePolished();
 		QColor ink = menuButton->palette().color(QPalette::ButtonText);
@@ -121,16 +116,10 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 	blog(LOG_INFO, "OBSBasicControls: 菜单入口初始化完成（菜单栏 %d 项 -> 子菜单 %d 项）",
 	     int(barActions.size()), int(androidMenu->actions().size()));
 
-	/* 3-4 16:10 校形。下排三个 dock 的高度是被"控制按钮"这一竖列顶住的 —— 1600x1000 实测下排
-	 * 325 px（☰/直播/录制/工作室/设置 五行 + 标题栏），而同一排里混音器空着却占 710 px 宽。
-	 * 预览面因此只有 1136x491 = 2.31:1，16:9 的画面在里面左右各黑 150 px。
-	 * 这里把这一竖列改成两列（行数 5→3），控件一个都不动：还是 .ui 里那批 QPushButton，
-	 * 信号、文案、studio 模式的动态显隐全都照旧；只换摆法。
-	 *
-	 * 别用 QGridLayout：34g 实测两列网格在这排 314 逻辑像素宽里活不下来 —— 网格按每个控件的
-	 * sizeHint 最小值定列宽，两列各要 ~150，加上分隔条就溢出，第二列被压成 0 宽，
-	 * **设置按钮直接看不见**（截图 b34g-01-169.png）。所以改成"每行一个 QHBoxLayout +
-	 * 行内两个按钮"，并把横向策略统一压成 Ignored（= 别拿文字宽度来要最小宽度），两列才真等分。 */
+	/* Reflow the vertical control button stack into two-button rows using per-row
+	 * QHBoxLayout instances with QSizePolicy::Ignored horizontally so columns share
+	 * width equally (QGridLayout enforces text-width sizeHints and can clip column 2)
+	 * while leaving the preview area more vertical space. */
 	{
 		QList<QWidget *> order;
 		std::function<void(QLayout *)> harvest = [&](QLayout *l) {
@@ -144,10 +133,8 @@ OBSBasicControls::OBSBasicControls(OBSBasic *main) : QFrame(nullptr), ui(new Ui:
 		};
 		harvest(ui->buttonsVLayout);
 
-		/* 34h 实测：只把 ☰/设置 提到前面还不够 —— QBoxLayout 会把隐藏控件那份格子让给同排兄弟，
-		 * 所以 (直播, 隐藏的广播) 里直播又铺满整行，静息行数还是 4，预览面只多出 9 px。
-		 * 要真减行，得让**静息可见**的按钮自己凑成一对：直播+录制 一行、工作室模式 一行 → 3 行。
-		 * 录音中/回放中冒出来的按钮落在后面的行里，一行里只有一个可见就铺满，不影响静息布局。 */
+		/* Pair idle-visible buttons together so the idle control column compacts
+		 * from four rows to three; conditionally visible buttons follow in later rows. */
 		const QList<QWidget *> preference = {menuButton,
 						     ui->settingsButton,
 						     ui->streamButton,

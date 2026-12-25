@@ -9,12 +9,12 @@
  * decision logic rather than a hand-copied mirror of it.
  *
  * Why the soft limit is an ABSOLUTE depth and not a fraction of the hard
- * limit: it used to be max_pending - 100, which at 60fps meant 200 frames of
- * backlog. On the 25053RP5CC (c2.xring, HEVC and H.264 alike) the pending
- * count sat at 0-2 frames for a whole minute and then jumped straight past 200
- * to the hard limit, so the soft limit never fired in the only case it existed
- * for. 10 frames is ~165ms at 60fps: enough slack for scheduler jitter and
- * codec bursts, shallow enough that a degrading codec is noticed within a few
+ * limit: a fraction of the hard limit (e.g. max_pending - 100) leaves ~200
+ * frames of backlog at 60fps. Some hardware encoders can hold a 0-2 frame
+ * pending count for an extended period and then jump directly past that
+ * threshold to the hard limit, preventing the soft limit from firing in time.
+ * 10 frames is ~165ms at 60fps: enough slack for scheduler jitter and codec
+ * bursts, shallow enough that a degrading codec is noticed within a few
  * frames. */
 #define MC_SHED_SOFT_PENDING 10
 
@@ -50,13 +50,12 @@ static inline uint64_t mc_shed_soft_limit(int degraded)
 	return degraded >= 2 ? MC_SHED_MIN_PENDING : MC_SHED_SOFT_PENDING;
 }
 
-/* Two independent arms, because the device showed both regimes. Backlog arm:
- * pending is climbing, the codec is not draining. Degraded arm: every submit
- * measured over budget while pending stayed near zero -- the blocking happened
- * inside eglSwapBuffers, not in the codec input queue. That was the whole 60
- * seconds before the 25053RP5CC tore the stream down, and it is the regime a
- * pending-only gate can never catch. Requiring degraded >= 3 keeps one
- * scheduler hiccup from collapsing the frame rate. */
+/* Two independent arms cover both saturation regimes. Backlog arm: pending is
+ * climbing because the codec is not draining. Degraded arm: submits repeatedly
+ * exceed budget while pending stays near zero because blocking happens inside
+ * eglSwapBuffers rather than in the codec input queue, which a pending-only
+ * gate cannot catch. Requiring degraded >= 3 keeps one scheduler hiccup from
+ * collapsing the frame rate. */
 static inline bool mc_shed_decide(uint64_t pending, int degraded, uint64_t soft_limit)
 {
 	return pending >= soft_limit || (degraded >= 3 && pending > 0);

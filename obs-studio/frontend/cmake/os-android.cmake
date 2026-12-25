@@ -100,12 +100,12 @@ file(GLOB_RECURSE _frontend_data_files CONFIGURE_DEPENDS "${_frontend_data}/*")
 list(LENGTH _obs_lib_data_files _obs_lib_data_count)
 list(LENGTH _frontend_data_files _frontend_data_count)
 if(_obs_lib_data_count EQUAL 0)
-  message(FATAL_ERROR "3-2 打包：${_obs_lib_data} 下没有任何文件 —— APK 里不会有 libobs 数据")
+  message(FATAL_ERROR "Android 打包：${_obs_lib_data} 下没有任何文件 —— APK 里不会有 libobs 数据")
 endif()
 if(_frontend_data_count EQUAL 0)
-  message(FATAL_ERROR "3-2 打包：${_frontend_data} 下没有任何文件 —— APK 里不会有前端 locale/主题")
+  message(FATAL_ERROR "Android 打包：${_frontend_data} 下没有任何文件 —— APK 里不会有前端 locale/主题")
 endif()
-message(STATUS "3-2 打包：数据资源 libobs/data=${_obs_lib_data_count} 个文件，frontend/data=${_frontend_data_count} 个文件")
+message(STATUS "Android 打包：数据资源 libobs/data=${_obs_lib_data_count} 个文件，frontend/data=${_frontend_data_count} 个文件")
 
 # :/obsdata -> $OBS_ROOT_PATH/share/libobs（obs-android.c 的 find_libobs_data_file）
 qt_add_resources(
@@ -164,7 +164,7 @@ foreach(_m IN LISTS _obs_plugin_modules)
   endif()
 endforeach()
 list(JOIN _obs_plugin_data_dirs " " _obs_plugin_data_dirs)
-message(STATUS "P-1 打包：插件数据进 APK 资源 = ${_obs_plugin_data_dirs}（候选模块 ${_obs_plugin_modules}）")
+message(STATUS "Android 打包：插件数据进 APK 资源 = ${_obs_plugin_data_dirs}（候选模块 ${_obs_plugin_modules}）")
 
 # 渲染后端不参与链接（obs_reset_video 时 os_dlopen("libobs-opengl")），所以只有列进
 # EXTRA_LIBS 才会被 androiddeployqt 打进 APK 的 lib/<abi>/。文件名本来就以 lib 开头，
@@ -175,9 +175,9 @@ if(TARGET OBS::libobs-opengl)
   get_target_property(_gs_dir OBS::libobs-opengl BINARY_DIR)
   set(_gs_backend "${_gs_dir}/libobs-opengl.so")
   list(APPEND _extra_libs "${_gs_backend}")
-  message(STATUS "3-2 打包：渲染后端进 APK = ${_gs_backend}")
+  message(STATUS "Android 打包：渲染后端进 APK = ${_gs_backend}")
 else()
-  message(WARNING "3-2 打包：没有 OBS::libobs-opengl 目标 —— APK 里没有渲染后端，obs_reset_video 会失败")
+  message(WARNING "Android 打包：没有 OBS::libobs-opengl 目标 —— APK 里没有渲染后端，obs_reset_video 会失败")
 endif()
 
 foreach(_hx_target OBS::obs_ndi_avutil59 OBS::obs_ndi_avcodec61)

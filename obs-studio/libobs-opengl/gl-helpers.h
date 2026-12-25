@@ -253,8 +253,8 @@ extern bool gl_init_face(GLenum target, GLenum type, uint32_t num_levels, GLenum
 			 bool swap_rb);
 
 #if defined(__ANDROID__)
-/* 把 4 字节一像素的 R/B 换过来；dst 与 src 相同即原地交换。只有 Android 需要，
- * 理由与实测数据见 gl-subsystem.h 的 convert_gs_upload_format。 */
+/* Swap R and B channels for 4-byte pixels (in-place when dst == src). Needed on
+ * Android only; see convert_gs_upload_format() in gl-subsystem.h for the GLES format rules. */
 extern void gl_swap_rb_bgra(uint8_t *dst, const uint8_t *src, size_t px_count);
 #endif
 

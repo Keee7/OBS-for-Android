@@ -550,8 +550,8 @@ static bool choose_encoder_egl_config(EGLDisplay display, bool is_10bit, EGLConf
 }
 
 /* Standard Android P010 visual ID (AHARDWAREBUFFER_FORMAT_YCbCr_P010 = 0x36).
- * Vendor-private 10-bit YUV EGL configs (e.g. Mali/XRING nid=0x104) can fail
- * inside MediaCodec ("Pixel format 0x104 not supported") or corrupt PQ/HLG output. */
+ * Vendor-private 10-bit YUV EGL configs (non-standard visual IDs) can fail
+ * inside MediaCodec or corrupt PQ/HLG output; prefer the standard P010 ID. */
 #define OBS_AHB_FORMAT_YCbCr_P010 0x36
 
 /* 10-bit 4:2:0 two-plane YUV window config for GL_EXT_YUV_target. Require the

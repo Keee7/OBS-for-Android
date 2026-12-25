@@ -42,11 +42,9 @@ struct AndroidFitResult {
 
 AndroidFitResult androidFitTopLevelToScreen(QWidget *w);
 
-/* 紧凑窗口的内嵌预览按可用高取 1/5，夹在 [60, 120]；宽大窗口保留 150。
- *
- * 不能写死 80 —— 那是按 393 高的手机挑的：在 800 高的平板上只占 10%，
- * 白白浪费；在 288 高的矮屏上又占 28%，属性区就没地方了。
- * 拿不到屏幕信息时退回 80（原来的经验值）。 */
+/* For compact windows, scale embedded preview minimum height to 1/5 of available height,
+ * clamped to [60, 120]; keep 150 on larger windows, and fall back to 80 if screen info
+ * is unavailable. */
 int androidPreviewMinHeight(const QWidget *w);
 
 /* 无视频预览的属性对话框（如纯音频源）按内容高度紧凑贴合，避免套用视频预览的大尺寸

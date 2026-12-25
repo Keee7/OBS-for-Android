@@ -68,11 +68,9 @@ OBSBasicFilters::OBSBasicFilters(QWidget *parent, OBSSource source_)
 	ui->setupUi(this);
 
 #ifdef __ANDROID__
-	/* 同 OBSBasicProperties：.ui 里 rightLayout 这个 QSplitter 写死了 minimumSize
-	 * 0x400，而手机横屏可用高只有 393 —— 对话框被锁在 456 高，底部按钮行出屏。
-	 * 清掉下限后最小高由子控件决定（预览 150 + 右侧容器 + 分隔条）。
-	 * 预览最小高同样从 150 降下来，按可用高推导（androidPreviewMinHeight），
-	 * 把高度让给滤镜列表和属性区。 */
+	/* The .ui file hardcodes a 0x400 minimum size on rightLayout (QSplitter);
+	 * clear it so the dialog fits short landscape screens, and derive the preview
+	 * minimum height from the available height via androidPreviewMinHeight(). */
 	ui->rightLayout->setMinimumHeight(0);
 	ui->preview->setMinimumHeight(androidPreviewMinHeight(this));
 #endif

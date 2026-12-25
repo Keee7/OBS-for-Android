@@ -14,10 +14,8 @@
 #include <dxgi.h>
 #endif
 
-// 阶段 4 P-6：Android 归到"没有 VAAPI"这一边。原本两档排除（Win/macOS）之外的都算有，
-// 于是 __ANDROID__ 会被误纳：vaapi-utils.h 要 #include <va/va.h>（deps-android 无 libva），
-// 而 vaapi-utils.c 在 CMake 的 target_sources 里只挂 Linux/FreeBSD/OpenBSD，
-// 放开只会得到一批 *_vaapi_encoder_info / vaapi_get_*_default_device 未定义符号。
+// Android 不提供 VAAPI（无 libva，且 vaapi-utils.c 仅在 Linux/FreeBSD/OpenBSD 下编译），
+// 因此将 __ANDROID__ 排除在 VAAPI 编码器注册之外。
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 #include "vaapi-utils.h"
 

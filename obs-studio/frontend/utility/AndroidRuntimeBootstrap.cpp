@@ -189,11 +189,11 @@ void PrepareAndroidRuntimePaths()
 		return;
 	}
 
-	/* 与壳工程同一个布局约定（libobs/obs-android.c 顶部注释）：
-	 *   $ROOT/share/libobs/                 libobs 的 .effect / region.ini
-	 *   $ROOT/share/obs/obs-studio/         前端数据（locale / themes / images）
-	 *   $ROOT/share/obs/obs-plugins/<模块>/ 插件数据（本轮还没打插件，见 os-android.cmake）
-	 *   $ROOT/lib/                          插件 .so（同上） */
+	/* Runtime directory layout (shared with libobs/obs-android.c):
+	 *   $ROOT/share/libobs/                 libobs .effect / region.ini files
+	 *   $ROOT/share/obs/obs-studio/         frontend data (locale / themes / images)
+	 *   $ROOT/share/obs/obs-plugins/<mod>/  bundled plugin data
+	 *   $ROOT/lib/                          plugin shared libraries */
 	const QString root = files + "/obsroot";
 	BOOT_LOGI("OBS_ROOT_PATH = %s", root.toUtf8().constData());
 

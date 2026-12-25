@@ -1,29 +1,22 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * 前台保活宿主（plan.md §五 3-5）：推流/录制期间把进程钉在"前台服务"档，
- * 免得 HOME 切后台后被 low memory killer 回收（8.20 实测的 `has died: cch CRE`）。
+ * Foreground keep-alive service that keeps streaming, recording, and capture alive when the app
+ * moves to the background.
  *
- * 为什么原先只有 specialUse（3-5），以及 P-18-a 为什么又加回 mediaProjection 一位：
- *   * microphone 类型要求 RECORD_AUDIO 已授予，纯录制（无音频输入）也会撞上；
- *   * dataSync 有 6h/24h 上限，长推流会被系统停掉；
- *   * specialUse（API 34 引入）没有时长上限，只要求清单里声明类型 + FOREGROUND_SERVICE_SPECIAL_USE
- *     权限 + PROPERTY_SPECIAL_USE_FGS_SUBTYPE 说明用途 —— 正是 OBS "编码并上传/写盘" 的形态。
- *   * mediaProjection 在 3-5 时判据是"屏幕采集用不上"，那是当时的事实；P-18 立案之后不成立了。
- *     顺带把这一处按记忆写的说法改掉：我原先写"要求把 token 传进 startForeground"，后来又改成
- *     "建 VirtualDisplay 之前要有这一档" —— **两句都不对**。b109 实测：这道门在
- *     `MediaProjectionManager.getMediaProjection()` 里面（栈停在 IMediaProjection.start()），
- *     只报 specialUse 时换令牌直接 SecurityException，原文抄在 ObsProjectionHost.takeToken 上方。
- * 于是现在的口径：一个服务、两种态 —— 打算投影或握着令牌时报 specialUse|mediaProjection，
- * 都没有时 specialUse。类型跟着 ObsProjectionHost.projectionActive() 现算（**不能只看令牌**，
- * 令牌正是那一档要换来的东西，只看它会永远差一步），而"先改档、再换令牌"这个先后由
- * ensureProjectionForeground() 排；令牌散掉之后 retypeIfNeeded() 把那一位落回去。
- * 三处声明都在 cmake/android/AndroidManifest.xml，改这里不改那儿会直接 SecurityException。
+ * Foreground service type design:
+ *   - Uses specialUse (API 34+) as the base type for encoding/streaming/recording, avoiding
+ *     dataSync duration limits and avoiding requiring RECORD_AUDIO when recording without audio.
+ *   - Adds mediaProjection while ObsProjectionHost.projectionActive() is true. Because
+ *     MediaProjectionManager.getMediaProjection() requires an active mediaProjection FGS before
+ *     issuing a token, ensureProjectionForeground() promotes the service first and then runs the
+ *     token-exchange continuation; retypeIfNeeded() drops the flag after projection ends.
+ *   - Dynamically adds camera/microphone types when those capture sources are active and permitted.
+ *   - All used types must match cmake/android/AndroidManifest.xml, otherwise startForeground()
+ *     throws SecurityException.
  *
- * 线程约定：start/stop 由 native（Qt GUI 线程）调；Service 回调跑在 Android 主线程。
- * startForegroundService() 之后系统给 5 秒宽限必须见到 startForeground()，所以 onStartCommand
- * 第一件事就是它，不等任何东西。
- *
- * 单个活动服务（预览桥也是单面，同一套取舍）：OBS 只有"有没有输出在跑"这一维状态。
+ * Threading: start/stop are invoked from native (Qt GUI thread); Service callbacks run on the
+ * Android main thread. onStartCommand() calls promoteToForeground() immediately to satisfy the
+ * 5-second startForegroundService() contract.
  */
 package com.obsproject.studio;
 
@@ -476,15 +469,10 @@ public final class ObsForegroundService extends Service {
     }
 
     /**
-     * 投影令牌到手 / 交还之后重算一次前台类型（P-18-a）。
+     * Re-evaluates the foreground service type when projection or capture source state changes.
      *
-     * 为什么需要这一下：Android 14+ 要求"投影正在进行"的那段时间由一个 mediaProjection 档的前台服务
-     * 兜着，而令牌是用户点完同意框才异步来的 —— 那一刻保活服务很可能已经以 specialUse 单档在跑了。
-     * 不重推一次，轻则系统收回令牌，重则建 VirtualDisplay 被拒。
-     *
-     * 两条约束决定了它的形状：① 服务没在跑时什么都不做（不能为了改类型白起一个进程），
-     * 反正下一次 start() 会按当时的投影态自己算；② startForeground 必须在主线程，而调用方
-     * （ObsProjectionHost / ObsProjectionConsentActivity 的回调）不保证，所以一律 post 一次，不假设调用线程。
+     * Does nothing if the service is not currently running (the next start() computes the type).
+     * Posts to the main looper because callers may run on a non-main thread.
      */
     public static void retypeIfNeeded() {
         final ObsForegroundService svc = instance;
@@ -610,17 +598,12 @@ public final class ObsForegroundService extends Service {
      * 只改这里不改清单 = 一到录屏就 SecurityException。
      */
     private boolean promoteToForeground() {
-        /* 问的是 projectionActive()（"打算投影 或 握着令牌"），不是 hasProjection()（只问令牌）：
-         * 令牌要等这一档落定才要得下来，只看令牌会永远差一步 —— 这条顺序是 b109 量出来的，
-         * 细节抄在 ObsProjectionHost.takeToken 上面。 */
+        /* Query projectionActive() (intent or token) rather than hasProjection() because the
+         * mediaProjection foreground type must be active before getMediaProjection() is called. */
         final boolean projecting = ObsProjectionHost.projectionActive();
-        /* 通知上那行"状态：xxx"里的 screen-capture 只由投影负责 ⇒ 投影态一变就跟着校，两个方向都要校：
-         *   散：22:28:23 实测 —— 用户点"停止共享"，类型位当场落回 specialUse，通知里却仍写着
-         *       "状态：screen-capture"（那一格是起服务时写进去的，没人往回落）。留着一行用户看得见
-         *       的假话，与 d 腿要防的"幽灵投影通知"是同一族，只是这里假在文字上不是假在系统登记上。
-         *   起：第二次同意走的是"服务已在跑、只改档不重起"那条分支，没人再写一次标签，
-         *       不校就会停在 running 而实际在录。
-         * 别的状态值是推流/录制那边写进来的，一律不碰 —— 这一格只管投影那一档。 */
+        /* Keep the notification state label in sync with projection start/stop so the displayed
+         * status matches the active foreground service type without overwriting streaming/recording
+         * states. */
         if (projecting) {
             if ("running".equals(lastState) || "<idle>".equals(lastState))
                 lastState = "screen-capture";
@@ -672,20 +655,15 @@ public final class ObsForegroundService extends Service {
         }
     }
 
-    /* --------- P-18-a：投影档的"先改档、再换令牌"这两拍 --------- */
+    /* --------- Projection foreground promotion before token exchange --------- */
 
     /**
-     * 保证"保活服务已经带着 mediaProjection 那一档在前台待着"，然后才跑 after。
+     * Ensures the foreground service is active with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+     * before running {@code after} (which calls getMediaProjection()).
      *
-     * 为什么必须有这一步：Android 15 在 **getMediaProjection 里面**就查这一档（实测 SecurityException，
-     * 抄在 ObsProjectionHost.takeToken 上方），所以"先拿令牌再改档"这个直觉顺序是反的。
-     *
-     * 两条分支：
-     *   * 服务已在跑（正在推流/录制，或上一轮投影还没散）⇒ 主线程上先 promoteToForeground() 改档，
-     *     再把续体排在它后面跑。同一个 Handler ⇒ 顺序有保证，不用等回调。
-     *   * 没在跑 ⇒ 记下"是我们起起来的"（release 时才敢停），把续体挂到 pendingAfterPromote，
-     *     走 startForegroundService，由 onStartCommand 推完类型之后消费。
-     * 只有一条活动投影，所以 pendingAfterPromote 一个格子够；覆盖写在这里等于"以最后一次同意为准"。
+     * If the service is already running, promotes it on the main looper and then runs {@code after}.
+     * Otherwise starts the service and stores {@code after} in {@code pendingAfterPromote} to run
+     * once onStartCommand() completes foreground promotion.
      */
     public static void ensureProjectionForeground(Context ctx, int generation, Runnable after) {
         final ObsForegroundService svc;
@@ -852,7 +830,7 @@ public final class ObsForegroundService extends Service {
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             int pf = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-                pf |= PendingIntent.FLAG_IMMUTABLE; // API 31+ 不显式给可变性会崩
+                pf |= PendingIntent.FLAG_IMMUTABLE; // API 31+ requires an explicit mutability flag for PendingIntent.
             pi = PendingIntent.getActivity(this, 0, open, pf);
         } catch (Throwable t) {
             Log.w(TAG, "创建通知点击 PendingIntent 失败（不影响通知展示）: " + t);

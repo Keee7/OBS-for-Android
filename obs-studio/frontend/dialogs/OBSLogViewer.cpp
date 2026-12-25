@@ -9,7 +9,7 @@
 #include <QScrollBar>
 
 #ifdef __ANDROID__
-#include <widgets/OBSAndroidPath.hpp> // 3-4：openUrl(本地路径) 的 Android 替代
+#include <widgets/OBSAndroidPath.hpp> // Android replacement for local-path openUrl
 #endif
 
 #include "moc_OBSLogViewer.cpp"

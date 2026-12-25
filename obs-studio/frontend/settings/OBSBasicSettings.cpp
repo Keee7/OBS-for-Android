@@ -360,14 +360,10 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->listWidget->setAttribute(Qt::WA_MacShowFocusRect, false);
 
 #ifdef __ANDROID__
-	/* .ui 里写死了 minimumSize 700x512（桌面尺寸假设），而手机横屏可用高只有 393
-	 * —— 不放宽的话对话框被锁在 512 高，底部「应用/取消/确定」整行落在屏外。
-	 *
-	 * 内容本身装得下：每个设置页都自带 QScrollArea，实测布局最小高只有 330。
-	 * 所以只要去掉这个人为下限就够了，不需要在全局 clamp 里用
-	 * setMinimumSize(0,0)+SetNoConstraint 硬压窗口 —— 那种做法会造出
-	 * "窗口比内容小"的不一致状态，实测会把对话框里列表的滚动和命中判定搞坏
-	 * （添加源的源列表就是这么坏的，见 OBSBasicSourceSelect 的同类改动）。 */
+	/* The .ui file hardcodes a desktop minimumSize of 700x512, which clips the
+	 * bottom button bar on short landscape screens. Each settings page has its own
+	 * QScrollArea, so clearing the artificial minimum size is sufficient without
+	 * forcing size via SetNoConstraint (which breaks list scrolling and hit-testing). */
 	setMinimumSize(0, 0);
 #endif
 
@@ -1430,15 +1426,9 @@ void OBSBasicSettings::LoadFormats()
 
 	ui->advOutFFFormat->blockSignals(false);
 
-	/* Android（P-7 实测 + 决策 7「裁剪归口」）：`SimpleOutput.cpp:248-252` 与 `AdvancedOutput.cpp:112-116`
-	 * 那两处映射一模一样 —— `hybrid_mp4 → mp4_output`、`hybrid_mov → mov_output`、**其余全部**
-	 * `→ ffmpeg_muxer`；而 `ffmpeg_muxer` 在本平台根本没打包（`plugins/obs-ffmpeg/CMakeLists.txt:27-36`
-	 * 的 `if(NOT OS_ANDROID) add_subdirectory(ffmpeg-mux)`）⇒ 选了就是"点录制 → 0.8 秒后静默失败"，
-	 * 只在设备里那份 OBS 日志文件中留一行（实测 mkv 与 flv 两档都是
-	 * `os_process_pipe_write for packet data failed` + `Total frames output: 4`），**UI 上毫无提示**。
-	 * ⇒ 这一族在本平台只有 hybrid 两档能用，别的档不给选。开箱默认本来就是 hybrid_mp4
-	 *   （`OBSBasic.cpp:700-702` 的 `DEFAULT_CONTAINER`），所以这条是"把坑收起来"、不改默认行为。
-	 * 非 hybrid 那几档原样保留在 `#ifndef` 里 ⇒ **桌面端的下拉顺序一字不动**。 */
+	/* On Android only hybrid MP4/MOV recording containers are available (other formats
+	 * map to ffmpeg_muxer, which is not bundled on Android). Keep the full desktop list
+	 * in its original order; unsupported entries are filtered for Android elsewhere. */
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
 	ui->simpleOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
@@ -2195,10 +2185,8 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 
 	int idx = ui->simpleOutRecFormat->findData(format);
 #ifdef __ANDROID__
-	/* 本平台的容器下拉只有 hybrid 两档（见上面 PopulateFormatControls 里的 `#ifndef __ANDROID__`），
-	 * 而配置里可能存着裁掉前写下的 mkv/flv ⇒ findData 返回 -1 ⇒ 下拉框空白，
-	 * 空白又被 SaveComboData 写回配置，录像重新掉进未随包的 ffmpeg_muxer 分支（P-7 实测 0.8 秒静默失败）。
-	 * ⇒ 本机找不到就回落到第一档（hybrid_mp4），顺手把坏配置修回来。桌面端的表没裁，不加这层回落。 */
+	/* Fall back to hybrid_mp4 (or the first available entry) if a saved container
+	 * format is unavailable on Android so the combo box is not left blank. */
 	if (idx == -1) {
 		idx = ui->simpleOutRecFormat->findData("hybrid_mp4");
 		if (idx == -1)
@@ -5651,11 +5639,8 @@ void OBSBasicSettings::FillSimpleRecordingValues()
 	ADD_QUALITY("Small");
 	ADD_QUALITY("HQ");
 #ifndef __ANDROID__
-	/* Lossless 这一档在 Android 上**必坏**：`SimpleOutput::LoadRecordingPreset_Lossless()`
-	 * (`utility/SimpleOutput.cpp:49-58`) 把 `format_name` 硬写成 `avi` —— 不是 hybrid 档 ⇒ 走
-	 * `ffmpeg_muxer` ⇒ 与上面那批被裁掉的容器同一个静默失败。载入侧本来就有护栏
-	 * （`findData(recQual)` 回 -1 时落到 0，见下面的 `simpleOutRecQuality`），所以旧 profile 里
-	 * 存过 Lossless 不会留下空白下拉。 */
+	/* Lossless recording forces AVI via ffmpeg_muxer (SimpleOutput::LoadRecordingPreset_Lossless),
+	 * which is unsupported on Android; omitted here so saved configs fall back to a supported preset. */
 	ADD_QUALITY("Lossless");
 #endif
 

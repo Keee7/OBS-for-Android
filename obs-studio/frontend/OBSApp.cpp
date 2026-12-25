@@ -137,11 +137,8 @@ UncleanLaunchAction handleUncleanShutdown(bool enableCrashUpload)
 	blog(LOG_WARNING, "Crash or unclean shutdown detected");
 
 #ifdef __ANDROID__
-	/* 永久分支（P-3 定案，不进回退清单）：Android 上进程被系统随时回收是常态，"没留干净退出标记"
-	   不能当成崩溃证据 ⇒ 这个模态框会在几乎每次自主启动时挡住主窗口。这里不弹框，直接按"正常启动"
-	   返回（launchAction 默认 useSafeMode=false、sendCrashReport=false）。
-	   注：早期理由里还有一句"阶段 4 前无插件可禁用、safe mode 无意义"，那条已随白名单推进失效 ——
-	   留着这分支靠的是上面那条平台事实，不是阶段进度。 */
+	/* Treat a missing clean-exit marker as normal on Android because the OS can
+	 * reclaim background processes at any time; do not show a modal crash dialog. */
 	blog(LOG_INFO, "Android: ignoring unclean-shutdown marker (expected with system process lifecycle); launching normally");
 	Q_UNUSED(enableCrashUpload);
 #else

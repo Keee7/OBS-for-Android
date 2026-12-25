@@ -22,9 +22,9 @@ struct uvc_bulk_frame {
 };
 
 /* Standard UVC 1.0/1.1/1.5 Bulk Payload Transfer assembler for devices whose
- * dwMaxPayloadTransferSize exceeds a single host URB (e.g. Sony A7M4/ZV-E10
- * sending an entire MJPEG frame in one 1.38 MB bulk payload across multiple
- * 64 KiB URBs terminated by a short packet or ZLP).
+ * dwMaxPayloadTransferSize exceeds a single host URB (sending an entire video
+ * frame in one bulk payload across multiple 64 KiB URBs terminated by a short
+ * packet or ZLP).
  *
  * Per UVC spec section 2.4.3.2 (matching Linux uvcvideo uvc_video_decode_bulk):
  * - A Bulk Payload Transfer begins with ONE UVC payload header at byte 0 of

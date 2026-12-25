@@ -1,26 +1,24 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * 屏幕采集授权与投影控制器宿主（plan.md §五 P-18-a）
+ * Screen capture consent and MediaProjection host.
  *
- * MediaProjection 不是可查权限（checkSelfPermission），而是一次性 token：系统只通过
- * onActivityResult 交付一次。ObsProjectionConsentActivity 作为透明代理 Activity 收取结果后
- * 立刻交回本类；本类统一维护令牌、VirtualDisplay 会话与诊断状态，供 native 与前台服务查询。
+ * MediaProjection is a one-time token delivered via onActivityResult rather than a queryable
+ * runtime permission. ObsProjectionConsentActivity receives the system consent result and hands
+ * it to this host, which manages the token, VirtualDisplay session, and diagnostics for native
+ * code and ObsForegroundService.
  *
- * 生命周期有两条硬规矩，两条都是量出来的（不是按记忆写的）：
- *   1) **一个进程换第二次令牌不会抛异常** —— 我原先记的是"第二次 getMediaProjection 抛
- *      IllegalStateException"，20:54:52 实测否掉了：第二次照样成功，代价是**系统当场收回第一份**
- *      （旧令牌的 onStop 在新令牌到手后 2 ms 到达）。⇒ 判空那层（requestConsent 里
- *      `projection != null` 直接返回 0）留着的理由是"别为同一件事问用户两次、别白换一次令牌"，
- *      不是"否则会抛"；而"换发时旧令牌的 onStop 不许碰新格子"由 takeToken 里那个身份判定兜
- *      （不判的话实测会把刚拿到的令牌擦掉）。
- *   2) **取令牌之前**就必须有一个 mediaProjection 档的前台服务在跑：只报 specialUse 时
- *      getMediaProjection 直接 SecurityException（原文与栈抄在 takeToken 上面）。
- *      于是流程是"同意 → 改服务档 → 才换令牌"，而不是我以为的"换令牌 → 改档 → 建 VD"。
- *      这条是量出来的：b109 失败（SecurityException）⇒ 改成先改档 ⇒ b110 在 20:48:57.883 拿到令牌。
- *      用户从系统通知里点"停止"时走 onStop 回调清格子。
+ * Lifecycle invariants:
+ *   1) Issuing a second MediaProjection token revokes the previous token and triggers its onStop()
+ *      callback shortly after. requestConsent() returns 0 when a token is already held to avoid
+ *      re-prompting, and onStop() checks token identity so a stale callback cannot clear a newer
+ *      token.
+ *   2) On Android 14+, a foreground service with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION must be
+ *      active before MediaProjectionManager.getMediaProjection() is called, otherwise it throws
+ *      SecurityException. The sequence is therefore: consent -> promote FGS -> getMediaProjection().
+ *      Stopping from the system notification clears state via onStop().
  *
- * 线程：Activity 回调都在主线程；native 那边（Qt GUI 线程）调的静态方法全部 synchronized，
- * 且 requestConsent 不等框的结果（与相机总线"不得阻塞等用户点授权弹窗"同一条约定）。
+ * Threading: Activity callbacks run on the main thread; static entry points called from native
+ * (Qt GUI thread) are synchronized, and requestConsent() returns immediately without blocking.
  */
 package com.obsproject.studio;
 
@@ -47,11 +45,11 @@ public final class ObsProjectionHost {
     private static volatile MediaProjection projection;
 
     /**
-     * "这一轮打算投影"的意图位。它和 projection 一起决定保活服务该报哪种前台类型，
-     * 因为**这道门在取令牌那一步，不在建 VirtualDisplay**（b109 实测，见 takeToken 上方那段）。
-     * 令牌要等前台服务已经带上 mediaProjection 那一档才要得下来，所以必须有一个"还没有令牌、
-     * 但已经要那一档"的中间态 —— 这一格就是它。
-     * 系统确认共享后才置位，停止投影或交换令牌失败时清除。
+     * Pending-projection intent flag. Combined with {@code projection}, it tells the keep-alive
+     * service when to include {@code FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION}. The requirement is
+     * enforced by {@code getMediaProjection()} itself rather than {@code createVirtualDisplay()},
+     * so this flag bridges the interval between consent and token creation. Set on consent approval
+     * and cleared when projection stops or token exchange fails.
      */
     private static volatile boolean wantProjection;
     private static volatile boolean consentRequestPending;
@@ -136,7 +134,7 @@ public final class ObsProjectionHost {
         return projection != null;
     }
 
-    /** 交给 b 腿建 VirtualDisplay 与系统音频内录用。取走之后仍然由本类负责 stop。 */
+    /** Returns the active MediaProjection token for VirtualDisplay and playback audio capture; this host retains stop ownership. */
     public static synchronized MediaProjection getProjection() {
         return projection;
     }
@@ -149,13 +147,13 @@ public final class ObsProjectionHost {
         lastError = error;
     }
 
-    /* ===================== P-18-b：把令牌接成一块投影面 ===================== */
+    /* ===================== Projection surface lifecycle ===================== */
 
     /**
-     * 投影面与令牌同生同死，所以放在这个类里（放别处就会出现"令牌交还了、面还在"这种
-     * 系统以为仍在录的态 —— 正是 P-18-d 要防的幽灵投影）。
-     * Surface 是 native 那边用 ANativeWindow_toSurface 从 AImageReader 的窗口换来的，
-     * 交进来之后由本类持有全局引用：VirtualDisplay 活着期间它不能被回收。
+     * The capture surface shares the token lifecycle to avoid leaving an active VirtualDisplay
+     * after the token is released. The Surface is created on the native side via
+     * ANativeWindow_toSurface from an AImageReader window and retained here while the
+     * VirtualDisplay is active.
      */
     private static volatile ObsProjectionSession<Surface> session;
     private static volatile Surface captureSurface;
@@ -315,19 +313,12 @@ public final class ObsProjectionHost {
     }
 
     /**
-     * 一次量出 {宽, 高, dpi, 旋转档} 四格一起交出去。唯一的调用方是下面的 captureSize
-     * （总线那一格 display_size 要的就是这一份），所以这里不拆成三个 getter。
+     * Measures {width, height, dpi, rotation} in a single pass for {@link #captureSize(Context)}.
      *
-     * 为什么不能直接把 getMode() 的两个数交出去（b113 实测否掉了那一版）：
-     *   21:32:46.285 那句"尺寸=成 720x1280@180"—— 号码对，方向反。getMode() 的
-     *   getPhysicalWidth/Height 说的是**面板自然方向**（这台是 720x1280 竖屏面板），
-     *   而我们跑横屏。照它建投影面就得到一块竖的 VD，症状是画面被拉伸/转 90°，
-     *   不报错。⇒ 必须以 mode 为底、按 getRotation() 换位。
-     * 为什么仍以 mode 为底、不整个换成 getRealSize：① mode 不受 `wm density` 覆盖影响，
-     *   这正是当初不选 Qt 逻辑像素（1067x667）的同一条理由；② getRealSize 在 API 30 起被标废弃，
-     *   拿它当唯一真相就是把自己绑在一个平台方明确说"别再用于排版"的口上。
-     *   但它两个数到底一不一致，头里没说、我也不猜 —— 每次量取都顺手打一行对照
-     *   （这一行就是这台机器上"旋转后 getRealSize 给什么"的读数，下一轮照它定要不要改底）。
+     * Display.Mode reports the panel's natural physical orientation, so falling back to Mode
+     * requires swapping dimensions according to getRotation(). Current logical display dimensions
+     * are queried from Display.getRealSize() with MaximumWindowMetrics (API 30+) and rotated
+     * Display.Mode as fallbacks.
      */
     private static int[] measureCapture(Context ctx) {
         final android.view.Display d = defaultDisplay(ctx);
@@ -389,8 +380,7 @@ public final class ObsProjectionHost {
 
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         d.getRealMetrics(dm);
-        /* 只在**读数变了**的时候打这一行（第一问必打）。d 腿起，采集源每秒问一次尺寸，
-         * 无条件打就是一天两万行，而其中绝大多数与上一行一字不差。 */
+        /* Log only when measured parameters change; native capture sources poll once per second. */
         final int dpi = dm.densityDpi;
         if (w != lastMeasured[0] || h != lastMeasured[1] || dpi != lastMeasured[2] || rot != lastMeasured[3]) {
             lastMeasured = new int[] { w, h, dpi, rot };
@@ -404,11 +394,8 @@ public final class ObsProjectionHost {
     private static int[] lastMeasured = new int[4];
 
     /**
-     * 一次 JNI 往返交出整份量取结果 {宽, 高, dpi, 旋转档}。
-     *
-     * 为什么不再拆成 captureWidth/Height/Dpi 三格（b 腿原本那三格）：d 腿的采集源要**每秒**问一次
-     * 尺寸，好在旋转/分辨率变了的时候重建投影面 —— 三格就是三次完整量取，而每次量取都要打一行
-     * "屏幕量取"日志（P-8 那条日志量的账正愁没处减）。一次往返、一份数组，问几轮都只量一次。
+     * Queries {width, height, dpi, rotation} in a single JNI round-trip.
+     * Native capture sources poll this once per second to detect rotation or size changes.
      */
     public static synchronized int[] captureSize(Context ctx) {
         final int[] displaySize = measureCapture(ctx);
@@ -501,9 +488,9 @@ public final class ObsProjectionHost {
     }
 
     /**
-     * 主动交还（P-18-d：最后一颗采集源销毁时 native 侧那一格走这里）。
-     * **幂等**：手里既没令牌又没意图位就直接返回 false —— 那不是失败，是"没有可交的东西"，
-     * 所以调用方（前端那一格）只在返回 true 的那一发记一行日志。重复调同样安全。
+     * Releases the active MediaProjection token and display (invoked when the last screen capture
+     * source is destroyed). Idempotent: returns false if neither a token nor a pending consent
+     * exists.
      */
     public static boolean stopProjection(String why) {
         final MediaProjection toStop;
@@ -534,8 +521,9 @@ public final class ObsProjectionHost {
     }
 
     /**
-     * 保活服务挑前台类型时问的就是这一格：**"打算投影"或"已经握着令牌"**都算要 mediaProjection 那一档。
-     * 只用 hasProjection() 会死锁在顺序上 —— 令牌要等服务改好档才要得下来（见 takeToken 上面那段实测）。
+     * Reports whether the foreground service needs the mediaProjection type.
+     * Checks both {@code wantProjection} and {@code projection} because the foreground type must
+     * be active before {@code getMediaProjection()} is called.
      */
     public static boolean projectionActive() {
         return wantProjection || projection != null;
@@ -543,9 +531,8 @@ public final class ObsProjectionHost {
 
     /** 一行状态快照，进 native 的 blog。 */
     public static synchronized String describe() {
-        /* resultCode 要翻成人话再打：RESULT_OK 的字面值就是 -1，而 lastResultCode 的初值也是 -1，
-         * 只印数字的话"用户点了同意"与"还没收到过结果"长得一模一样（20:48 那次实测的日志里就是
-         * "最后一次 resultCode=-1"配着"令牌=有"，读的人得反过来推一遍才敢信）。 */
+        /* Log resultCode as a human-readable string because Activity.RESULT_OK == -1 matches
+         * the initial sentinel value of lastResultCode. */
         String verdict;
         if (consentResults == 0)
             verdict = "未收到结果";
@@ -624,14 +611,10 @@ public final class ObsProjectionHost {
     }
 
     /**
-     * b109 实测到的顺序约束（09-07 20:29:32.468，Android 15 / API 35，MuMu）：
-     * 服务只报 specialUse 时直接 getMediaProjection 会抛
-     *   java.lang.SecurityException: Media projections require a foreground service of type
-     *   ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-     * 栈是 IMediaProjection$Stub$Proxy.start() ← MediaProjection.&lt;init&gt; ←
-     * MediaProjectionManager.getMediaProjection() ← 本类 takeToken。
-     * ⇒ 这道门在**取令牌**那一步，不在建 VirtualDisplay。我在头注释与
-     * ObsForegroundService 头注释里按记忆写的都是后者，两处已按这条实测改掉。
+     * Exchanges the consent result for a MediaProjection token.
+     * Android 14+ enforces FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION inside
+     * MediaProjectionManager.getMediaProjection() (throwing SecurityException otherwise),
+     * so foreground promotion must complete before calling this method.
      */
     private static void takeToken(Context app, int resultCode, Intent data, int generation) {
         boolean established = false;
@@ -647,11 +630,9 @@ public final class ObsProjectionHost {
                     giveUpTokenLocked("getMediaProjection 返回 null");
                     gaveUp = true;
                 } else {
-                    /* 这份回调只认自己那一份令牌。换发新令牌时系统会先收回旧的（20:54:52.132 实测：
-                     * 第二次 getMediaProjection 成功之后 2 ms，旧令牌的 onStop 到了），而那一刻格子已经
-                     * 指向新的 —— 不判身份就会把刚拿到的令牌一起擦掉：实测的后果是
-                     * dumpsys media_projection 仍登记着我们的 TYPE_SCREEN_CAPTURE、hasProjection() 却报无、
-                     * 前台类型顺带落回 specialUse（0x40000020 → 0x40000000），正好是 Android 14+ 禁止的那个态。 */
+                    /* Verify token identity in onStop() before clearing state: when a replacement
+                     * token is issued, the system revokes the previous token asynchronously and a
+                     * stale onStop() must not clear the new token or downgrade the FGS type. */
                     final MediaProjection mine = p;
                     p.registerCallback(new MediaProjection.Callback() {
                         @Override
@@ -718,9 +699,8 @@ public final class ObsProjectionHost {
             }
         }
         if (established) {
-            /* 令牌到手，"为投影空手起服务"这面旗子的使命到此为止。不落回 false 的话，
-             * 之后任何一次投影失败收尾都会把整个保活服务停掉 —— 那时若正在推流/录制，
-             * 等于被投影那条腿顺手拆了保活（见 ObsForegroundService.projectionEstablished）。 */
+            /* Clear the pending-projection continuation once the token is established so later
+             * projection failures do not stop an active streaming/recording keep-alive service. */
             ObsForegroundService.projectionEstablished();
         } else if (gaveUp) {
             ObsForegroundService.releaseProjectionForeground(app, generation);

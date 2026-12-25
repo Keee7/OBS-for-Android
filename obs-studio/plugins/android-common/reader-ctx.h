@@ -42,10 +42,10 @@
  *
  *   reader_ctx_retire(ctx);
  *   if (reader_ctx_wait_idle(ctx, 2000)) {
- *           AImageReader_delete(reader);      // 队列里的 AImage 一并归还
+ *           AImageReader_delete(reader);      // 队列中的 AImage 随之释放
  *           reader_ctx_set_owner(ctx, NULL);
  *   } else {
- *           // 兜底：reader 与 owner 交给延迟回收，别在这里 delete
+ *           // 兜底：reader 与 owner 交由调用方延迟回收，不在此处 delete
  *   }
  */
 
@@ -118,7 +118,7 @@ static inline void reader_ctx_leave(struct reader_ctx *ctx)
 	pthread_mutex_unlock(&ctx->lock);
 }
 
-/* 关门：此后不再有新回调进入工作区。已在里面的靠 users 计数等。 */
+/* 标记为 retired：此后不再允许新回调进入工作区，已在执行中的回调通过 users 计数等待退出。 */
 static inline void reader_ctx_retire(struct reader_ctx *ctx)
 {
 	if (!ctx)
@@ -129,8 +129,8 @@ static inline void reader_ctx_retire(struct reader_ctx *ctx)
 	pthread_mutex_unlock(&ctx->lock);
 }
 
-/* 等已进入的回调退出。返回 true 表示没人还在用 owner/reader。
- * timeout_ms == 0 时只探一次（给"能不能安全拆"的判断用）。 */
+/* 等待已进入的回调退出。返回 true 表示已无回调访问 owner/reader。
+ * timeout_ms == 0 时仅探测一次，用于判断是否可以安全回收。 */
 static inline bool reader_ctx_wait_idle(struct reader_ctx *ctx, int timeout_ms)
 {
 	if (!ctx)

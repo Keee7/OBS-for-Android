@@ -108,9 +108,9 @@ bool gl_init_face(GLenum target, GLenum type, uint32_t num_levels, GLenum format
 		} else {
 			const uint8_t *face_data = data ? *data : NULL;
 #if defined(__ANDROID__)
-			/* sized internal format 配 format=GL_BGRA_EXT 会被驱动拒（INVALID_OPERATION），
-			 * 所以外部格式发的是 GL_RGBA，这里把 R/B 先换到位。理由与实测数据见
-			 * gl-subsystem.h 的 convert_gs_upload_format。 */
+			/* GLES rejects format=GL_BGRA_EXT with sized internal formats, so upload
+			 * as GL_RGBA after swapping R/B. See convert_gs_upload_format() in
+			 * gl-subsystem.h for the GLES format rules. */
 			if (swap_buf && face_data) {
 				gl_swap_rb_bgra(swap_buf, face_data, (size_t)size / 4);
 				face_data = swap_buf;
@@ -118,8 +118,8 @@ bool gl_init_face(GLenum target, GLenum type, uint32_t num_levels, GLenum format
 #endif
 			glTexImage2D(target, i, internal_format, width, height, 0, format, type, face_data);
 #if defined(__ANDROID__)
-			/* GLES bring-up 专用：桌面能过的参数组合在 ES 下可能直接 INVALID_OPERATION，
-			 * 不打参数只能瞎猜。glGetError 会清标志，所以这里顺手取代 gl_success。 */
+			/* GLES diagnostic check: log GL errors and texture parameters on failure.
+			 * glGetError() clears the error flag, replacing gl_success() here. */
 			const GLenum tex_err = glGetError();
 			if (tex_err != GL_NO_ERROR) {
 				GLint unpbd = 0;

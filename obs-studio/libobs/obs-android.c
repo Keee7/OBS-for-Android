@@ -227,10 +227,10 @@ void obs_key_combination_to_str(obs_key_combination_t combination, struct dstr *
 /* Android 无 root 的 USB 总线（见 obs-android.h 的说明）                      */
 /* ------------------------------------------------------------------------- */
 
-/* 注册只发生在 App 启动（obs_startup 之前/之后立刻）和退出时，读发生在视频线程与 UI
- * 线程。这里就是一个对齐指针的写/读，C 里等价于 relaxed store/load；真要插拔设备时
- * 变化的是 Java 侧的快照，不是这个指针，所以不加锁是安全的，加 os_mutex 反而要在
- * 每条包装函数的错误路径上解锁、更容易出错。 */
+/* Registration happens only at app startup and shutdown while reads occur on
+ * video and UI threads. Lock-free relaxed pointer store/load is sufficient
+ * because the pointer is write-once per session and hotplug changes update the
+ * Java-side snapshot rather than this pointer. */
 static const struct obs_android_usb_host *usb_host;
 static pthread_mutex_t usb_events_mutex = PTHREAD_MUTEX_INITIALIZER;
 static DARRAY(os_event_t *) usb_change_events;
@@ -309,8 +309,7 @@ int obs_android_usb_enum_devices(struct obs_android_usb_device *out, int max)
 	if (n > max)
 		n = max;
 
-	/* 越界的名字/标签会被 Java 侧截断成非 NUL 结尾，这里兜一道底，免得调用方
-	 * 拿着一个没有结尾的数组去 strlen。 */
+	/* Ensure NUL termination in case the Java side truncated overlong strings. */
 	for (int i = 0; i < n; i++) {
 		out[i].name[OBS_ANDROID_USB_NAME_LEN - 1] = 0;
 		out[i].label[OBS_ANDROID_USB_LABEL_LEN - 1] = 0;
@@ -385,7 +384,7 @@ static int enum_audio_devices_with(int (*fn)(void *, struct obs_android_audio_de
 	if (n > max)
 		n = max;
 
-	/* 字符串字段一律兜一道 NUL：宿主是 Java，截断行为不由 libobs 决定 */
+	/* Ensure NUL termination of string fields populated by the Java host. */
 	for (int i = 0; i < n; i++) {
 		out[i].product[OBS_ANDROID_AUDIO_PRODUCT_LEN - 1] = 0;
 		out[i].label[OBS_ANDROID_AUDIO_LABEL_LEN - 1] = 0;
@@ -507,9 +506,9 @@ int obs_android_camera_request_permission(void)
 	return h->request_permission(h->param);
 }
 
-/* 与上面两格的 fail-closed 相反：这里"问不到"返回 true。这一格的语义是"现在该不该松手"，
- * 默认值选"该采集"才不会把相机判死 —— 忘记接线（或不在 Android 上）时的最坏结果只是
- * 退后台不交还设备，而不是根本开不起来。 */
+/* Unlike the fail-closed permission checks above, default to true (fail-open)
+ * when the bus is unregistered so an unwired host does not disable camera
+ * capture (worst case is not releasing the camera on backgrounding). */
 bool obs_android_camera_capture_allowed(void)
 {
 	const struct obs_android_camera_host *h = camera_host;

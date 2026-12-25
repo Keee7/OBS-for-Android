@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "OBSAndroidPath.hpp"
 
-#include "OBSAndroidDisplay.hpp" // obsAndroidDisplayLog：与 3-3/3-4 其余探针同一个 tag，一条 logcat 看全
+#include "OBSAndroidDisplay.hpp" // Uses the shared display diagnostic log tag.
 
 #include <OBSApp.hpp>
 #include <qt-wrappers.hpp> // OBSMessageBox

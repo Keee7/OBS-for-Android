@@ -151,12 +151,9 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	show();
 
 #ifdef __ANDROID__
-	/* "新窗口"投影仪的几何要在 show() 之后补一次才生效：构造函数里的初次 resize() 是在
-	 * show 之前跑的，Android 平台插件会把它丢掉 —— 实测（2026-09-06 19:34，dumpsys activity top 的
-	 * View Hierarchy）那个窗拿到的是 0,0-1600,1000 整屏，且 isMaximized() 为真（投影仪菜单因此
-	 * 少掉"调整窗口以适配内容"那一行）。同一个尺寸在 show 之后设就生效：OpenWindowedProjector()
-	 * 走的是后一条路，实测窗变 0,0-720,405（=480x270 逻辑 × dpr 1.5）、共享面重挂成 720x405。
-	 * 在缩回目标尺寸之前延后创建 SurfaceView 并暂停重绘，避免整屏首帧闪黑。 */
+	/* Apply windowed projector geometry after show() because the Android platform
+	 * plugin ignores pre-show resize() calls. Defer SurfaceView creation and updates
+	 * until resized to the target geometry to avoid a full-screen initial flash. */
 	if (deferWindowedCreate) {
 		resize(defaultProjectorSize(this));
 		CenterAndroidWindowedProjector();

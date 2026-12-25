@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * 无 root 的 USB 设备宿主（自 android-shell/android/java/org/qtproject/example/obs_shell/ObsUsbHost.java
- * 忠实移植，仅改了包名与两条广播 action 的字符串前缀）。
+ * Non-root USB device host for OBS on Android.
  *
  * 职责边界：这个类只做 Android Framework 那一侧必须做的事 —— 枚举、申请授权、
  * openDevice 拿 fd，并通过已注册的 JNI 回调通知设备与授权变化。native 侧
@@ -37,9 +36,8 @@ public final class ObsUsbHost {
     /** 我们自己发的授权结果广播（UsbManager.requestPermission 的目标 Intent） */
     public static final String PERMISSION_ACTION = "com.obsproject.studio.USB_PERMISSION";
     /**
-     * 冒烟用的自注入热插拔测试广播。真设备的 ACTION_USB_DEVICE_ATTACHED 只有系统能发，
-     * 模拟器上永远等不到；用这条同路径的广播至少能证明「receiver 注册上了、过滤器能命中、
-     * onReceive 的刷新逻辑真的跑」。
+     * Test hook action for injecting a local hotplug broadcast through the same receiver path.
+     * Production ACTION_USB_DEVICE_ATTACHED broadcasts are protected and system-only.
      */
     public static final String TEST_HOTPLUG_ACTION = "com.obsproject.studio.USB_TEST_HOTPLUG";
 
@@ -149,9 +147,8 @@ public final class ObsUsbHost {
     }
 
     /**
-     * 冒烟专用：往自己 App 内发一条 TEST_HOTPLUG_ACTION 广播。
-     * 真实的 ACTION_USB_DEVICE_ATTACHED 只有系统能发（受保护广播），模拟器上永远等不到，
-     * 所以用这条走同一段 onReceive 代码，至少证明「注册成功 + 过滤器命中 + 刷新逻辑执行」。
+     * Test API: sends a local TEST_HOTPLUG_ACTION broadcast through the registered receiver
+     * to exercise registration, filter matching, and refresh handling.
      */
     public static synchronized boolean sendTestHotplug() {
         if (context == null) {
@@ -385,9 +382,8 @@ public final class ObsUsbHost {
                       + (pd != null ? " (" + pd.getDeviceName() + ")" : ""));
             }
             if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                /* getParcelableExtra(String, Class) 这个重载要 API 33，minSdk 是 29，
-                 * 在 Android 9~12 上直接调会 NoSuchMethodError —— 只会在这条分支炸，
-                 * 平时测不出来，所以按 SDK_INT 分派。 */
+                /* getParcelableExtra(String, Class) requires API 33; dispatch by SDK_INT
+                 * to avoid NoSuchMethodError on older Android versions. */
                 UsbDevice d = Build.VERSION.SDK_INT >= 33 ? intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class)
                                                           : intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (d != null) {

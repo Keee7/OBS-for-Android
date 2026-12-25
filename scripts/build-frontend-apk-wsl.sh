@@ -11,10 +11,10 @@
 #   -j N / --jobs N / JOBS=N        并行编译线程数（默认 $(nproc)）
 #
 # 与 Windows 版的差异：
-#   - 路径全部在 WSL home（~/obsd），无 AGP 非 ASCII 路径问题，无需 /d/obsd 联接
+#   - 在 Linux/WSL 文件系统下构建，避免非 ASCII 路径问题
 #   - Qt 宿主是 linux_gcc_64（提供 androiddeployqt），目标是 android_arm64_v8a
-#   - 只保留 arm64-v8a（真机阶段），不含装机步骤——真机用 adb 手动装
-# 环境来自 ~/.obs-android-env.sh（工具链部署脚本生成）。
+#   - 仅构建 arm64-v8a，不含装机步骤（通过 adb 手动安装）
+#   - 若存在 ~/.obs-android-env.sh，则自动加载其中的工具链环境变量
 set -uo pipefail
 
 ACT=""

@@ -15,9 +15,9 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/* Android 字体发现（决策 10）：直接扫系统字体目录 + 内置兜底家族，不移植 fontconfig。
- * 列表结构与匹配算法与 find-font.c 一致（那份文件按 PLATFORM_ID 只在 Win/Mac 编译），
- * 少的只有 font_data.bin 缓存 —— 它依赖平台侧的 get_font_checksum()，一期不做。 */
+/* Android 字体发现：直接扫描系统字体目录并提供内置兜底家族，不依赖 fontconfig。
+ * 列表结构与匹配算法与 find-font.c 一致（该文件按 PLATFORM_ID 仅在 Win/Mac 编译），
+ * 不维护依赖平台 get_font_checksum() 的 font_data.bin 缓存。 */
 
 #include <obs-module.h>
 
@@ -386,8 +386,8 @@ const char *get_font_path(const char *family, uint16_t size, const char *style, 
 	if (path)
 		return path;
 
-	/* 兜底（决策 10）：请求的家族在系统里根本没有 —— 桌面工程文件里的 Arial 之类落到
-	 * 安卓上都会走这里，不兜底就是整块文本空白。 */
+	/* 兜底回退：当请求的字体家族在系统中不存在（如桌面工程中的 Arial）时，
+	 * 按内置兜底家族顺序匹配，避免文本渲染为空白。 */
 	for (size_t i = 0; i < sizeof(fallback_families) / sizeof(*fallback_families); i++) {
 		path = match_font_path(fallback_families[i], size, style, flags, idx);
 		if (!path)

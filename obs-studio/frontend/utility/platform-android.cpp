@@ -223,13 +223,13 @@ vector<string> GetPreferredLocales()
 	return result;
 }
 
-/* Android 没有"窗口永远压在其他应用之上"这种窗口层概念：要跨应用置顶得换
- * TYPE_APPLICATION_OVERLAY 窗口 + SYSTEM_ALERT_WINDOW 权限，Qt 给不了。
- * 这里只把意图记在窗口属性上，让"总是置顶"菜单的勾选状态保持自洽。
+/* Android has no cross-app always-on-top window flag without TYPE_APPLICATION_OVERLAY
+ * and SYSTEM_ALERT_WINDOW. Track the intent in a widget property so the menu toggle stays
+ * consistent.
  *
- * 不能照抄 platform-x11.cpp 那版 setWindowFlags() + show()：改窗口标志会触发
- * Qt 重建窗口，ANativeWindow 随之销毁，挂在它上面的 gs_swapchain 就没了（S1 实测：
- * surfaceDestroyed 是唯一可靠的销毁信号）。 */
+ * Do not replicate platform-x11.cpp's setWindowFlags() + show(): changing window flags
+ * forces Qt to recreate the window, invalidating ANativeWindow and the EGL swapchain
+ * (surfaceDestroyed is the reliable teardown signal). */
 static const char kAlwaysOnTopKey[] = "_obsAndroidAlwaysOnTop";
 
 bool IsAlwaysOnTop(QWidget *window)

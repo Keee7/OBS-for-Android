@@ -465,7 +465,7 @@ static inline bool android_claim_canvas_slot(struct obs_core_video_mix *mix, str
 	return claimed;
 }
 
-/* P2b: Returns true if any active, unpaused display exists. */
+/* Returns true if any active, unpaused display exists. */
 static inline bool android_has_active_display(void)
 {
 	bool active = false;
@@ -485,7 +485,7 @@ static inline bool android_has_active_display(void)
 	return active;
 }
 
-/* P2b: Returns true if mix has any active consumer (outputs, displays, callbacks,
+/* Returns true if mix has any active consumer (outputs, displays, callbacks,
  * or another mix that needs rendering and could reuse this canvas).
  * Called with obs->video.mixes_mutex held. */
 static inline bool android_mix_has_consumers(const struct obs_core_video_mix *mix, size_t mix_idx,

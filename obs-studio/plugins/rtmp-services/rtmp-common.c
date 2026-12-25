@@ -354,8 +354,7 @@ static json_t *open_json_file(const char *file)
 	format_ver = get_int_val(root, "format_version");
 
 	if (format_ver != RTMP_SERVICES_FORMAT_VERSION) {
-		/* 原来是 LOG_DEBUG：默认日志级别看不见，于是"整个服务列表读不出来"这件事在设备上
-		   完全无声（阶段 4 P-2 排查时踩的就是这个）。这种全量失败该有 LOG_WARNING。 */
+		/* 使用 LOG_WARNING 记录格式版本不匹配，避免整个服务列表加载失败时在默认日志级别下无输出。 */
 		blog(LOG_WARNING,
 		     "rtmp-common.c: [open_json_file] "
 		     "Wrong format version (%d), expected %d",
@@ -398,9 +397,7 @@ static json_t *open_services_file(void)
 	}
 
 #ifdef __ANDROID__
-	/* 阶段 4 P-2 排查用：读不到服务列表时原来完全无声 —— open_json_file 里
-	   "os_quick_read_utf8_file 返回 NULL"那条分支一句 blog 都没有。这里把两个候选路径、
-	   存不存在、多大一次打全，才分得清是"路径没解析出来 / 文件不在 / 读不出来 / 版本不对"。 */
+	/* 记录两个候选路径的存在状态与读取字节数，便于区分路径解析失败、文件缺失、读取失败或版本不匹配。 */
 	if (!root) {
 		char *pc = obs_module_config_path("services.json");
 		char *pm = obs_module_file("services.json");

@@ -236,8 +236,7 @@ void system_info(GoLiveApi::Capabilities &capabilities)
 		system_data.version = "unknown";
 	}
 
-	/* 注意：Houdini（x86_64 设备上跑 arm64 包）这里会报 false ——
-	 * os_get_emulation_status() 在 platform-nix.c:390 是个恒返回 false 的占位实现，
-	 * 真值只有 Windows 版有。MuMu 上验 arm64 ABI 时别把这个字段当证据。 */
+	/* os_get_emulation_status() is a stub returning false on non-Windows platforms;
+	 * do not rely on it to detect ARM binary translation/emulation on Android. */
 	system_data.armEmulation = os_get_emulation_status();
 }

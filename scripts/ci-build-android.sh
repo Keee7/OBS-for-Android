@@ -4,7 +4,7 @@
 #   bash scripts/ci-build-android.sh               完整：环境校验 → 依赖 → OBS → 打包 → 签名
 #   bash scripts/ci-build-android.sh configure     只跑 CMake configure（快速验证 CMake 改动）
 #
-# 与 scripts/build-frontend-apk-wsl.sh 的分工：那个读 ~/.obs-android-env.sh，给本地开发机用；
+# 与 scripts/build-frontend-apk-wsl.sh 的分工：后者面向本地 WSL 开发环境；
 # 本脚本假设环境已由 workflow（或宿主）准备好，不再自带兜底下载逻辑，缺工具时直接失败退出。
 #
 # 环境变量（默认值来自 scripts/toolchain-versions.env）：
@@ -413,8 +413,7 @@ sign_apk() {
         return
     fi
 
-    # 少了任何一件签名参数都不要"先出个包"——那会产出一个装不上的 release APK，
-    # 而且失败会晚到用户手上才暴露。
+    # Fail fast if any signing parameter is missing rather than emitting an unusable release APK.
     : "${SIGN_KEY_ALIAS:?给了 SIGN_KEYSTORE 就必须给 SIGN_KEY_ALIAS}"
     : "${SIGN_STORE_PASS:?给了 SIGN_KEYSTORE 就必须给 SIGN_STORE_PASS}"
     : "${SIGN_KEY_PASS:?给了 SIGN_KEYSTORE 就必须给 SIGN_KEY_PASS}"

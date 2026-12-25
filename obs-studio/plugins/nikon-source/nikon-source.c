@@ -161,8 +161,7 @@ static uint32_t get_u32le(const uint8_t *p)
 	return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
 }
 
-/* LiveViewObject **数据集内部**的字段是大端（真机 Z8 实测：版本字节 00 02，尺寸 00 00 04 00=1024）。
- * 注意这与 PTP 容器头的小端是两套序，简报里"全部小端"只适用于容器层。 */
+/* LiveViewObject 数据集内部的字段为大端字节序（不同于小端字节序的 PTP 容器头）。 */
 static uint32_t get_u32be(const uint8_t *p)
 {
 	return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
@@ -186,15 +185,14 @@ static void sleep_check(struct nikon_source *s, uint32_t ms)
 
 /* ---------------- USB 错误恢复（简报 §8：Cancel → ClearFeature → DeviceReset） ---------------- */
 
-/* with_cancel=false 用于"刚 claim 完接口、还不知道对面挂着哪个事务"的开局清扫：
- * 上一轮（尤其 App 被 force-stop 的那次）可能把相机丢在远程 LV + 数据阶段半途，
- * bulk 管道是 stall 的，不先清一遍 OpenSession 都会超时（真机实测 -7）。 */
+/* with_cancel=false 用于刚 claim 接口、未知设备当前事务状态时的初始清理：
+ * 若上次会话异常中断（例如进程被强杀），相机可能停留在远程 LV 或数据阶段半途、
+ * bulk 管道处于 stall 状态，不先清理会导致 OpenSession 超时（LIBUSB_ERROR_TIMEOUT）。 */
 static void usb_recover(struct nikon_cam *c, bool with_cancel)
 {
-	/* 1) 先放空 Bulk-In：进程被杀时往往是一条 GetLiveViewImageEx 命令已发出、
-	 *    相机备好的几十~几百 KB 数据还端在手里（数据阶段半途）。这种状态下相机
-	 *    不回任何新命令（OpenSession 都超时），DeviceReset 也不一定理 —— 真机实测。
-	 *    只有把残余数据读走、让数据阶段收尾，相机才回到命令阶段。 */
+	/* 1) 先排空 Bulk-In：若上次异常退出发生在 GetLiveViewImageEx 数据阶段半途，
+	 *    相机端可能仍缓存未读完的数据且不响应新命令或 DeviceReset；
+	 *    需先读空残留数据使数据阶段结束，相机才会回到命令阶段。 */
 	uint8_t *scratch = bmalloc(16384);
 	uint32_t drained = 0;
 	for (int i = 0; i < 64; i++) {
@@ -442,8 +440,8 @@ static void find_endpoints(struct nikon_cam *c)
 }
 
 /* 读中断端点并丢弃；返回 true 表示收到 LiveViewStateChanged(OFF)。
- * 超时必须给小的正值：libusb 的 timeout=0 语义是"无限等"而不是"非阻塞"，
- * 真机实测传 0 会把采集线程永远堵在这里（无事件时中断端点本来就静默）。 */
+ * 超时必须使用较小的正值：libusb 中 timeout=0 表示无限等待而非非阻塞，
+ * 无事件时中断端点保持静默，传入 0 会永久阻塞采集线程。 */
 static bool drain_events(struct nikon_cam *c)
 {
 	uint8_t buf[64];
@@ -598,10 +596,9 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 	}
 	set_status_key(s, "Status.Initializing", NULL, 0);
 
-	/* 必须关设备发现：fd 是 Java 借来的、枚举本来就用不上，而 libusb 默认初始化要起
-	 * NETLINK_KOBJECT_UEVENT 热插拔监听 —— Android 的 SELinux 不让应用建这种 netlink
-	 * socket，libusb_init 直接失败（真机实测 -1/LIBUSB_ERROR_IO）。
-	 * NO_DEVICE_DISCOVERY 跳过热插拔与 /dev/bus/usb 扫描，wrap_sys_device 不受影响。 */
+	/* 禁用设备发现：fd 由 Java 传入，无需枚举；libusb 默认初始化会创建
+	 * NETLINK_KOBJECT_UEVENT socket，会被 Android SELinux 拒绝（LIBUSB_ERROR_IO）。
+	 * NO_DEVICE_DISCOVERY 跳过热插拔与 /dev/bus/usb 扫描，不影响 wrap_sys_device。 */
 	const struct libusb_init_option opts[] = {{LIBUSB_OPTION_NO_DEVICE_DISCOVERY, {0}}};
 	int r = libusb_init_context(&c.ctx, opts, 1);
 	if (r != 0) {
@@ -624,9 +621,8 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 	}
 	find_endpoints(&c);
 
-	/* 探一下控制端点活不活：GetDeviceStatus（PIMA 类请求，0xA1/0x67；简报说文档
-	 * 写的 0x66 疑似笔误，两个都试）。bulk 管道全挂时 EP0 往往还能答 —— 能答
-	 * 就说明固件没死透，值得继续用 SET_CONFIGURATION 捶。 */
+	/* 探测控制端点状态：GetDeviceStatus（PIMA 类请求 0xA1/0x67，失败时回退尝试 0x66）。
+	 * 当 bulk 管道阻塞时，EP0 通常仍可响应，用于判断设备固件是否存活。 */
 	{
 		uint8_t st[4] = {0};
 		int sr = libusb_control_transfer(c.h, 0xA1, 0x67, 0, 0, st, sizeof(st), 1000);
@@ -641,13 +637,12 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 			     sr);
 	}
 
-	/* 连续失败 >=2 轮后的硬恢复，逐级加重：
-	 *  a) SET_CONFIGURATION：强制设备整个功能复位（端点/data toggle/接口状态重来）。
-	 *     真机实测返回 -6(BUSY)，Android usbfs 不放这条路，留着只为日志作证。
-	 *  b) libusb_reset_device：底层是 USBDEVFS_RESET，给设备所在端口发真正的 USB 复位，
-	 *     设备重新枚举 —— 这是无 root 应用能摸到的最重的一锤。成功的话旧 fd 立即作废，
-	 *     设备会以新节点回到总线清单（Java 侧热插拔广播负责收尾），本轮直接按失败退避，
-	 *     下一轮要能在清单里找到"新"设备才走得下去（节点名可能变，比如 001/002 → 001/003）。 */
+	/* 连续失败 >=2 轮后的逐级恢复：
+	 *  a) SET_CONFIGURATION：尝试复位设备配置与端点/接口状态（Android usbfs 上可能返回
+	 *     LIBUSB_ERROR_BUSY，保留调用以记录结果）。
+	 *  b) libusb_reset_device：通过 USBDEVFS_RESET 触发端口复位，使设备重新枚举。
+	 *     成功后旧 fd 失效，设备会以新节点重新出现在总线列表中（由 Java 热插拔事件处理），
+	 *     本轮退避后下一轮按新节点重新打开。 */
 	if (fail_count >= 2 && c.config_value > 0) {
 		const int cr = libusb_set_configuration(c.h, c.config_value);
 		blog(LOG_WARNING, "nikon: 连续失败 %d 轮，尝试 SET_CONFIGURATION(%d) 恢复：r=%d", fail_count,
@@ -840,9 +835,9 @@ static bool nikon_run_once(struct nikon_source *s, bool *perm_requested, int fai
 		}
 		usb_errs = 0;
 
-		/* LiveViewObject 解析：rx 还带着 12 字节 PTP 容器头，数据集本体从 rx+12 起。
-		 * 数据集内部字段是大端（实测，见 get_u32be 那段）：偏移 0-1 是版本 00 02，
-		 * 偏移 8 = 显示信息区大小（1024），偏移 12 = JPEG 字节数，JPEG 在偏移 1024 起。 */
+		/* LiveViewObject 解析：rx 包含 12 字节 PTP 容器头，数据集本体从 rx+12 起。
+		 * 数据集内部字段为大端字节序（见 get_u32be）：偏移 0-1 为版本 00 02，
+		 * 偏移 8 为显示信息区大小（1024），偏移 12 为 JPEG 字节数，JPEG 数据自偏移 1024 起。 */
 		const uint8_t *obj = rx + 12;
 		if (frame_payload < LVO_HEADER_SIZE + 2 || obj[0] != 0x00 || obj[1] != 0x02) {
 			s->frames_dropped++;
@@ -1328,8 +1323,7 @@ bool obs_module_load(void)
 {
 	const struct libusb_version *uv = libusb_get_version();
 
-	/* obs_register_source 返回 void，注册被拒只会在 blog 里说一声，必须自己回读确认
-	 * （android-capture 实测踩过"libobs 拒绝、模块谎报成功"） */
+	/* obs_register_source 返回 void，需主动查询 flags 以确认注册未被 libobs 拒绝。 */
 	obs_register_source(&nikon_source_info);
 
 	const uint32_t flags = obs_get_source_output_flags("nikon_webcam_input");

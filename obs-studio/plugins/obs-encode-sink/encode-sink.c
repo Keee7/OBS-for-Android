@@ -4,10 +4,9 @@
 #include <util/platform.h>
 #include <obs-module.h>
 
-/* 移植期工装：为什么壳程序不能自己 start 编码器、以及为什么不用上游 null-output.c，
- * 理由记在 plan.md 的里程碑 M3 小节 —— obs_encoder_start() 只声明在 obs-internal.h，
- * 实测不在 libobs 的 .dynsym 里；null-output.c 的 flags 是 OBS_OUTPUT_AV，
- * 而 OBS_OUTPUT_AV == VIDEO|AUDIO，can_begin_data_capture() 会强制要求音频编码器。 */
+/* 视频专用输出，用于驱动编码器启动：obs_encoder_start() 仅声明于 obs-internal.h
+ * 且未从 libobs 导出；上游 null-output.c 使用 OBS_OUTPUT_AV（VIDEO|AUDIO），
+ * can_begin_data_capture() 会强制要求绑定音频编码器。 */
 
 struct encode_sink {
 	obs_output_t *output;

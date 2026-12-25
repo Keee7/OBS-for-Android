@@ -103,7 +103,7 @@ EXPORT void obs_android_usb_notify_change(enum obs_android_usb_change change);
 EXPORT struct obs_android_usb_revisions obs_android_usb_get_revisions(void);
 
 /* ------------------------------------------------------------------------- */
-/* Android 音频输入设备总线（与 USB 总线同构，但少两条腿）                  */
+/* Android audio input device bus (mirrors the USB bus, with two callbacks fewer) */
 /* ------------------------------------------------------------------------- */
 
 /* 为什么音频也要一条总线：AAudio 是纯 C 的 API，能"用哪台设备"只有一个 int deviceId，
@@ -196,9 +196,10 @@ struct obs_android_camera_host {
 	 *  -1=失败，含"已被系统永久拒绝、再问也不会弹框"。 */
 	int (*request_permission)(void *param);
 
-	/** 此刻该不该**持有**相机设备 —— 与权限正交：权限是"能不能开"，这一格是"现在该不该占着"。
-	 * **未注册/未填这一格时返回 true**（fail-open），与上面 has_capture_permission 的
-	 * fail-closed 刻意相反。 */
+	/** Whether camera capture is currently allowed (orthogonal to permission:
+	 *  permission gates access, while this gates active foreground ownership).
+	 *  Returns true (fail-open) when unregistered or unset, in contrast to
+	 *  has_capture_permission which is fail-closed. */
 	bool (*capture_allowed)(void *param);
 };
 
@@ -208,7 +209,7 @@ EXPORT void obs_android_set_camera_host(const struct obs_android_camera_host *ho
 /** 总线是否已注册 —— 冒烟用它区分"没有相机"和"根本没接线"。 */
 EXPORT bool obs_android_camera_ready(void);
 
-/** 总线未注册时也返回 false："问不到"不等于"有权限"，调用方先判 obs_android_camera_ready()。 */
+/** Returns false when the bus is unregistered (unavailable != granted); callers should check obs_android_camera_ready() first. */
 EXPORT bool obs_android_camera_has_permission(void);
 EXPORT int obs_android_camera_request_permission(void);
 

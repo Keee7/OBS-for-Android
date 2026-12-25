@@ -232,8 +232,8 @@ AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
 		w->resize(target);
 	const QSize after = w->size();
 
-	/* 装不下时别居中：居中会算出负的 y，标题栏跑出屏外、底部依旧点不到。
-	 * 贴左上角至少标题栏和上半部分是可用的。 */
+	/* If the window exceeds the available area, anchor to the top-left rather than
+	 * centering so the title bar does not move to negative coordinates off-screen. */
 	if (after.width() > avail.width() || after.height() > avail.height())
 		w->move(avail.topLeft());
 	else

@@ -65,19 +65,10 @@ OBSBasicProperties::OBSBasicProperties(QWidget *parent, OBSSource source_)
 	ui->buttonBox->button(QDialogButtonBox::Ok)->setFocus();
 
 #ifdef __ANDROID__
-	/* .ui 里 windowSplitter 写死了 minimumSize 0x400，而手机横屏的可用高只有 393
-	 * —— 对话框被锁在 456 高（400 + 按钮行 56），底部「恢复默认/预览转场/取消/确定」
-	 * 整行落在屏外。日志里的证据：
-	 *   CLAMP-BLOCKED OBSBasicProperties：目标 720x377 实际 720x456；
-	 *   最占高度=QSplitter/windowSplitter minH=400 sizeHint=430
-	 *
-	 * 清掉这个下限后，splitter 的最小高由两个子控件决定：预览 150 + 属性视图 150
-	 * + 分隔条 ≈ 305，加上按钮行 56 = 361 < 393，装得下。
-	 *
-	 * 同时把预览的最小高从 150 降下来：393 的高度里给预览 150 的话，属性区只剩
-	 * 一百多像素，调参数很难受。具体值按屏幕可用高推导（androidPreviewMinHeight，
-	 * 约可用高的 1/5，夹在 60~120），不是写死的 80。用户还能拖分隔条自己调
-	 * （childrenCollapsible=false，不会拖没）。 */
+	/* The .ui file hardcodes a 0x400 minimum size on windowSplitter, which clips
+	 * the bottom button bar on short landscape screens. Clear the splitter minimum
+	 * height and derive the preview minimum height from the available height via
+	 * androidPreviewMinHeight() so the properties area remains usable. */
 	ui->windowSplitter->setMinimumHeight(0);
 	ui->preview->setMinimumHeight(androidPreviewMinHeight(this));
 #endif

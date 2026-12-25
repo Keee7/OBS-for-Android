@@ -19,23 +19,19 @@ target_include_directories(android-capture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(android-capture PRIVATE OBS::libobs $<$<PLATFORM_ID:Android>:log>)
 
 if(OS_ANDROID)
-  # 阶段 2 第 2 项的 USB 栈，全部来自 deps-android/prebuilt/<ABI>（交叉编译的静态库）：
+  # android-capture 的 USB 栈来自 deps-android/prebuilt/<ABI>（交叉编译的静态库）：
   #   libusb-1.0.a   -> Android 无 root 模式：NO_DEVICE_DISCOVERY + libusb_wrap_sys_device()
-  #                     包住 Java 传下来的 fd（nikon-source 真机验证过的唯一可行模式）
+  #                     封装 Java 传入的 fd
   #   libturbojpeg.a -> MJPEG 载荷 -> BGRA 解码
-  # 曾经链的 libuvc.a + libjpeg.a 已撤掉：libuvc 0.0.7 的 uvc_init(NULL) 内部起默认
-  # libusb 上下文，要建 NETLINK_KOBJECT_UEVENT socket，Android 的 SELinux 必拒
-  # （真机实测 -1），而它又不允许喂自建上下文（own_usb_ctx=0 就不起事件线程）。
-  # 所以 UVC 描述符解析/probe-commit/payload 重组改为 uvc-input.c 自写的最小实现。
-  # 静态链进插件，所以既不用（也不能）作为 .so 打进 APK —— 少一个 packaging 变量。
+  # libuvc 0.0.7 的 uvc_init(NULL) 内部默认初始化 libusb 上下文时会创建
+  # NETLINK_KOBJECT_UEVENT socket，会被 Android SELinux 拒绝，且不允许传入自建上下文
+  # （own_usb_ctx=0 不会启动事件线程）。因此 UVC 描述符解析、probe-commit 与 payload 重组
+  # 在 uvc-input.c 中采用自实现路径。静态链接进插件，无需作为独立 .so 打包进 APK。
   #
-  # 不用任何 deps 自带的 config/.pc：里面烧的是构建机的绝对路径
-  # （/home/bbpcs/deps-work/prefix/<ABI>），换机器就断。
+  # 不使用预构建依赖自带的 config/.pc 文件：其中包含构建机绝对路径，跨环境不可移植。
   #
-  # CMAKE_PREFIX_PATH 不能当单一路径用：Android 工具链会往里追加
-  # "<NDK>/toolchains/llvm/prebuilt/linux-x86_64"，实测展开成
-  # "/deps/prebuilt/x86_64;/ndk/.../linux-x86_64/lib" 这种垃圾路径。
-  # 所以遍历列表，取第一个真的含有 usb 批次产物的前缀当 deps 根。
+  # CMAKE_PREFIX_PATH 不能按单一路径处理：Android 工具链会向其中追加主机工具目录，
+  # 直接拼接会产生无效路径。因此遍历列表，取第一个包含目标静态库的前缀作为依赖根目录。
   set(_android_deps "")
   foreach(_p IN LISTS CMAKE_PREFIX_PATH)
     if(EXISTS "${_p}/lib/libusb-1.0.a" AND EXISTS "${_p}/lib/libturbojpeg.a")

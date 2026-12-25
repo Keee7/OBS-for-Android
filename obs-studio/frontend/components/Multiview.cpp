@@ -63,11 +63,9 @@ static OBSSource CreateLabel(const char *name, size_t h)
 #elif defined(__APPLE__)
 	obs_data_set_string(font, "face", "Helvetica");
 #elif defined(__ANDROID__)
-	/* 标签文本是本地化 UI 串（如「预览」「输出」与场景名），可能含 CJK 字符。
-	 * "Monospace" 在 Android 上不是家族名 ⇒ 走 find-font-android.c 的兜底链拿到 Roboto，而实测
-	 * （设备 /system/fonts 的 name 表 + cmap）Roboto 与 DroidSans 是同一份拉丁字体（字节相同、
-	 * 家族名都叫 "Roboto"），CJK 覆盖 0/8 ⇒ 标签整排 .notdef 方框。设备唯一有 CJK 覆盖的
-	 * NotoSansCJK-Regular.ttc 里 5 个 face 的家族名依次是 "Noto Sans CJK JP/KR/SC/TC/HK"，按当前语言选档。 */
+	/* Multiview labels are localized UI strings and may contain CJK characters.
+	 * The default Latin fallback font (Roboto) has no CJK coverage, so select the
+	 * matching Noto Sans CJK face from NotoSansCJK-Regular.ttc based on locale. */
 	const char *loc = App() ? App()->GetLocale() : nullptr;
 	const char *face = "Noto Sans CJK SC";
 	if (loc) {

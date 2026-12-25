@@ -10,11 +10,12 @@
 # 为什么默认落在仓库里：.gitignore 已有 *.jks / *.keystore 规则，所以即使不小心生成在仓库内
 # 也不会被提交。但**推荐把路径指到仓库外** —— 密钥一旦丢进 Git 历史就很难真正清除。
 #
-# ===== 关于密钥的三个硬道理（写给未来的自己）=====
-#   1) 密钥丢了就**永久无法**更新已发布的 APK。Android 只认同一个签名：签名不同的包不能
-#      覆盖安装，只能先卸载（用户数据全没）。请立刻离线备份这份 .jks 与它的口令。
-#   2) 换密钥 = 换应用身份。发布过的包必须一直用同一把，不要"这次先随便签一下"。
-#   3) 口令别写进仓库、别写进 CI 配置明文。GitHub 侧走 Secrets（下面会打印要填的内容）。
+# Important keystore notes:
+#   1) Losing the keystore permanently prevents in-place updates of released APKs (Android
+#      rejects signature mismatches). Back up the .jks file and passwords offline.
+#   2) Never rotate the signing key after release; all updates must use the same key.
+#   3) Never commit passwords or keystores to the repository or plaintext CI config; pass them
+#      via GitHub Actions Secrets.
 set -euo pipefail
 
 print_only=0

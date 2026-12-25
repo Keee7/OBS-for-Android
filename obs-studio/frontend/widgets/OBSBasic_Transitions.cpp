@@ -1539,12 +1539,8 @@ void OBSBasic::LoadTransitions(obs_data_array_t *transitionsData, obs_load_sourc
 		}
 	}
 
-	/* transitionUuids 可能为空：Android 上 obs-transitions 要到阶段 4 才进包，默认转场
-	   从未建立（见 InitDefaultTransitions 的同源裁剪），此时一份先前存过盘的场次集合
-	   重新载入会走到这里，而 .back() 对空 vector 是 UB —— 实测崩在 UpdateCurrentTransition
-	   里 transitions.find(脏字符串)（SIGSEGV，qtMainLoopThrea，backtrace LoadTransitions→
-	   UpdateCurrentTransition）。桌面端永远有 cut/fade 兜底不会为空，这个守卫对它是 no-op。
-	   阶段 4 打包 obs-transitions 后可连同各处裁剪一起复核。 */
+	/* transitionUuids can be empty when no default transitions exist; guard
+	 * against calling .back() on an empty vector. */
 	if (!transitionUuids.empty()) {
 		UpdateCurrentTransition(transitionUuids.back(), true);
 	}

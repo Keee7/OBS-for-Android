@@ -7,9 +7,7 @@
 #include <QJniObject>
 #include <utility/AndroidJniContext.hpp>
 
-/* 第三条腿要的东西：<QGuiApplication> 给 applicationState / applicationStateChanged
- * （Qt 6 把它们从 QCoreApplication 搬到了 QGuiApplication），<QObject> 给 QObject::connect
- * （两处坑写在下面那次 connect 的注释里），<atomic> 给那个跨线程布尔。 */
+/* Headers for applicationStateChanged tracking and cross-thread atomic flag. */
 #include <QEvent>
 #include <QGuiApplication>
 #include <QObject>
@@ -142,9 +140,8 @@ static const struct obs_android_camera_host kCameraHost = {
 
 void obsAndroidPermissionsRegisterCameraBus()
 {
-	/* 头里那句"注册是幂等的"靠这个 bool 兜住：总线本身是覆盖写，重复注册没事，
-	 * 但下面那次 connect 会**累加** —— 连接归 sender（App，活到进程结束）所有，
-	 * 没有 context 对象替我们解绑，所以只允许接一次。 */
+	/* Guard against repeated calls: the host table overwrite is idempotent, but
+	 * QObject::connect() would otherwise attach duplicate connections to qGuiApp. */
 	static bool s_bus_registered = false;
 	if (s_bus_registered)
 		return;
@@ -157,18 +154,11 @@ void obsAndroidPermissionsRegisterCameraBus()
 	 * 用同一个判据之后 Inactive 也算可持有，
 	 * 万一将来又在建窗口之前注册，这一句也让第一拍就是对的。 */
 	g_captureAllowed.store(stateAllowsCapture(QGuiApplication::applicationState()));
-	/* 两个坑：
-	 *  ① Qt 6 没有全局 connect()（不加限定名只在 QObject 派生类的成员函数里捡得到，
-	 *     本文件这个是自由函数）⇒ 写 QObject::connect，与 dialogs/OBSAbout.cpp:71 同形。
-	 *  ② 三连参那个"无 context"重载在这一版里根本不存在：前端这个 TU 的 DEFINES 里有
-	 *     QT_ENABLE_STRICT_MODE_UP_TO=0xFF0000（build-fe-x86_64-plugins/build.ninja），
-	 *     而 strict mode ≥ 6.7.0 就把 QT_NO_CONTEXTLESS_CONNECT 定义出来
-	 *     （QtCore/qtconfigmacros.h:211-215），于是 qobject.h:275-283 那整个重载被 #ifndef 掉
-	 *     —— 报的是 "no matching function for call to 'connect'"。⇒ 必须显式给 context。
-	 * context 给 qGuiApp 本身：App 活到进程结束，这条连接就跟着它活到进程结束，
-	 * 与上面那个 bool 记的"只注册一次"是同一笔账。形状抄 frontend/OBSApp.cpp:1681-1682。
-	 * 用 qGuiApp 而不是 qApp：qApp 每装一个模块重定义一次（QtCore/QtGui/QtWidgets 各一份），
-	 * 静态类型取决于本次编译最后展开了哪个头；qGuiApp 只在 qguiapplication.h:34 定义，就是 QGuiApplication*。 */
+	/* Use qualified QObject::connect with qGuiApp as the context object:
+	 * - This is a free function, and QT_NO_CONTEXTLESS_CONNECT (enabled under strict Qt 6
+	 *   mode) requires an explicit context receiver.
+	 * - Using qGuiApp directly guarantees a QGuiApplication* static type and ties the
+	 *   connection lifetime to the application instance. */
 	QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, qGuiApp,
 			 &onAndroidApplicationChanged);
 

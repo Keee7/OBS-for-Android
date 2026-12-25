@@ -1,34 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 // UVC 采集源（USB Webcam / HDMI 采集卡，自写最小 UVC-over-libusb，无 root）。
 //
-// 为什么是重写而不是继续用 libuvc：旧实现经 libuvc 的 uvc_init(&ctx, NULL) 起内部
-// libusb 上下文 —— 那一步在 Android 上必挂（libusb 默认初始化要建 NETLINK_KOBJECT_UEVENT
-// 热插拔 socket，SELinux 直接拒，真机实测 -1/LIBUSB_ERROR_IO）。nikon-source 已真机验证
-// 唯一可行的模式：libusb_init_context(LIBUSB_OPTION_NO_DEVICE_DISCOVERY) +
-// libusb_wrap_sys_device(fd)。libuvc 0.0.7 不允许把自建上下文喂给 uvc_init 还让它泵事件
-// （own_usb_ctx=0 就不起事件线程，回调永远不来），所以这条路只能自己写。
+// 实现方式：libusb 默认初始化会创建 NETLINK_KOBJECT_UEVENT socket，会被 Android SELinux
+// 拒绝；Android 无 root 模式下需采用 libusb_init_context(LIBUSB_OPTION_NO_DEVICE_DISCOVERY)
+// + libusb_wrap_sys_device(fd)。libuvc 0.0.7 不支持外部传入 libusb 上下文并驱动事件线程
+// （own_usb_ctx=0 不会启动事件线程），因此在此实现最小 UVC-over-libusb 路径。
 //
-// 第二道坎：平板的内核 uvcvideo 驱动会抢先绑定采集卡（出现 /dev/videoN），claim 接口
-// 返回 LIBUSB_ERROR_BUSY。Camera2 没注册外接摄像头、应用没 root 读不了 /dev/videoN，
-// 所以唯一的活路是 claim 前 detach 内核驱动（本机 ROM 实测放行 USBDEVFS_DISCONNECT，
-// 但代码仍按"尽力而为 + 清晰日志"写：set_auto_detach + 显式 detach，失败照记不误）。
+// 内核驱动解绑：内核 uvcvideo 驱动可能会先占用采集卡接口导致 claim 返回 LIBUSB_ERROR_BUSY。
+// 在 claim 前按"尽力而为 + 显式日志"策略执行 set_auto_detach 与显式 detach，不因解绑失败中止。
 //
-// 第三道坎（真机第二、五轮测出来的）：这类采集卡**不把每个 UVC payload 用短包收尾**，
-// 且 **payload 数据长度不固定** —— 每帧用一个 0 字节 payload 带 BMH EOF 位收尾（hex dump
-// 实锤：12 字节头 0c 8e/0c 8d + JPEG 数据），帧内各块长度也未必一致。所以一切
-// 定长/等距假设都不成立，解析器是纯字节扫描状态机：扫下一个合法头（HLE 白名单 +
-// BMH EOH/保留位校验），两个头之间的字节全部归前一个头的 payload；帧边界只信 EOF；
-// 误同步防护 = 帧内所有头的 PTS 必须一致（随机数据撞 PTS 约 2^-32）+ FID 一致。
-// 送帧校验：MJPEG 必须 FFD8 开头、FFD9 在尾部填充窗内；未压缩必须够定长。
+// Bulk 载荷帧边界：部分采集卡不以短包结束每个 UVC payload，且 payload 长度不固定，
+// 每帧通过带 BMH EOF 位的 0 字节 payload 结束。因此解析器采用字节扫描状态机：
+// 扫描合法头（HLE 白名单 + BMH EOH/保留位校验），两头之间的字节归属前一 payload，
+// 帧边界以 EOF 为准，并通过帧内 FID 与 PTS 一致性防止误同步。
+// 送帧校验：MJPEG 须以 FFD8 开头且 FFD9 位于尾部填充窗内；未压缩格式须满足定长要求。
 //
-// 拔插健壮性（真机第四轮）：bulk/控制传输见 -1(IO)/-4(NO_DEVICE) 立刻拆会话重枚举；
-// 设备匹配优先路径字符串，失配按 vid:pid（label 前缀）认同一台换号重插的设备；
-// 流停滞有 clear_halt → 重新协商 → reset_device → 拆会话 的看门狗阶梯；协商侧
-// GET probe 失败先重试、再跳过 readback 直接 SET+commit、最后 SET_INTERFACE 踢一脚。
+// 拔插与恢复策略：bulk/控制传输返回 IO/NO_DEVICE 时拆会话并重枚举；设备匹配优先使用路径，
+// 失配时按 vid:pid 匹配重插设备；流停滞按 clear_halt → 重新协商 → reset_device → 拆会话
+// 逐级恢复；协商阶段 GET probe 失败时重试，连续失败后跳过 readback 直接 SET+commit，
+// 必要时通过 SET_INTERFACE 复位 VS 接口状态机。
 //
-// 拓扑假设（按 UGREEN 95348 / MS2130 类采集卡实测，也覆盖普通 UVC 摄像头）：
+// 拓扑假设（覆盖 bulk 采集卡与普通 UVC 摄像头）：
 //   接口 N   = VideoControl（EP0 走 probe/commit，不需要 claim）
-//   接口 N+1 = VideoStreaming，bulk IN 端点（MS2130 无等时端点，不需要 alt-setting 带宽协商）
+//   接口 N+1 = VideoStreaming，bulk/isochronous IN 端点（纯 bulk 端点无需 alt-setting 带宽协商）
 // 描述符解析、probe/commit 协商、payload 重组都是按 UVC 1.0/1.1 规范自写的最小实现，
 // MJPEG 由 turbojpeg 解码。未压缩格式直接传递给 OBS，RGB24 按需扩展。
 //
@@ -121,8 +115,8 @@
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 8000ULL
 #define PERM_POLL_MS 2000ULL
-/* 同一实例连续这么多轮没送出任何帧 = 实例已死（IN 路径全 -1，只有拔插能救），
- * 退避拉到 30s 一档，别 1 秒一轮地锤（真机 1617：猝死后 GET probe -1 无限循环） */
+/* 同一实例连续这么多轮没送出任何帧视为设备异常（需重新拔插恢复），
+ * 将退避拉长至 30s，避免高频重复 probe */
 #define DEAD_ROUND_LIMIT 5U
 #define DEAD_ROUND_BACKOFF_MS 30000ULL
 
@@ -1205,7 +1199,7 @@ static bool uvc_scan_device(struct uvc_dev *d)
 	return true;
 }
 
-/* ---------------- 设备怪癖表（vid:pid → 行为标志，真机实测录入，勿凭猜添加） ---------------- */
+/* ---------------- 设备怪癖表（VID:PID → 行为标志，需有可复现证据支持） ---------------- */
 
 #define QUIRK_PREFER_YUYV 0x01 /* MJPEG/NV12 通路出全帧黑场（固件 bug），仅 YUYV 出真实画面 */
 #define QUIRK_ISO_IGNORE_PAYLOAD 0x02 /* Confirmed firmware misreports dwMaxPayloadTransferSize on ISO */
@@ -1217,8 +1211,7 @@ struct uvc_quirk {
 };
 
 static const struct uvc_quirk uvc_quirks[] = {
-	/* UGREEN 95348（MS2130 类）：MJPEG/NV12 全帧黑场，Windows 上同样复现；
-	 * YUYV 各分辨率只有 166666（60fps）一档离散帧率 */
+	/* 部分设备 MJPEG/NV12 输出黑帧，YUYV 各分辨率仅提供 60fps 离散帧率，优先选用 YUYV */
 	{0x2b89, 0x5348, QUIRK_PREFER_YUYV},
 };
 
@@ -1463,10 +1456,8 @@ static int choose_mode(struct uvc_dev *d, const struct uvc_source *s)
 		}
 	}
 
-	/* 真机教训改判：这类卡（MS2130）1080p 的未压缩档只有几 fps，能用的是 MJPEG。
-	 * 评分若选出了非 MJPEG，但同分辨率有帧率更高的 MJPEG 档，改选 MJPEG 并把账打出来
-	 * —— 显式选了未压缩的用户看到日志也知道为什么被改判、原档到底有多慢。
-	 * （QUIRK_PREFER_YUYV 的卡跳过：那台 MJPEG 是黑场，绝不能往 MJPEG 改判） */
+	/* 部分设备高分辨率未压缩档帧率极低，若评分选出非 MJPEG 档但同分辨率存在帧率更高的
+	 * MJPEG 档，则改选 MJPEG 并记录日志（QUIRK_PREFER_YUYV 设备跳过，不改判为 MJPEG） */
 	if (best >= 0 && d->modes[best].kind != MODE_MJPEG && !(d->quirks & QUIRK_PREFER_YUYV)) {
 		const struct uvc_mode *bm = &d->modes[best];
 		const uint32_t biv = pick_interval(bm, d->eff_fps);
@@ -1524,14 +1515,13 @@ static void probe_readback(struct uvc_dev *d, const uint8_t *p, uint32_t len)
 	}
 }
 
-/* 一次协商尝试：probe 结构以 GET_DEF 设备默认打底（Windows UVC 驱动做法），只覆盖
+/* 一次协商尝试：优先以 GET_DEF 设备默认值构造 probe 结构，仅覆盖
  * bFormatIndex/bFrameIndex/dwFrameInterval 三项 → SET probe → GET probe（读回，
  * 失败重试 3 次间隔 200ms）→ SET probe（确认值）→ SET commit。
- * GET_DEF 拿不到回退历史手填版（黑场谜案：手填的 interval/maxframe/bmHint 可能把
- * 固件拐进黑场模式——设备按所请格式编出 CBR 黑帧，尺寸∝分辨率实锤）。
- * GET 3 次都挂就跳过 readback 直接 SET+commit 期望值（真机第四轮：拔插后这台卡
- * GET probe 永远 -1，但 SET 类 OUT 请求是收的；很多廉价设备 GET 本来就不稳）。
- * 返回 0 = 协商成功，d->frame_interval/frame_buf_size/payload_size 已填。 */
+ * 若 GET_DEF 不可用则回退为显式填充（手动填充的 interval/maxframe/bmHint 在部分固件上
+ * 可能导致黑帧输出）。若 GET probe 连续 3 次失败则跳过 readback 直接 SET+commit 期望值，
+ * 以兼容拔插后 GET probe 不可靠的设备。
+ * 返回 0 表示协商成功，并已填充 d->frame_interval/frame_buf_size/payload_size。 */
 static int uvc_find_mode_by_index(const struct uvc_dev *d, uint8_t fmt_index, uint8_t frame_index)
 {
 	if (!d || fmt_index == 0 || frame_index == 0)
@@ -1566,9 +1556,8 @@ static int negotiate_try(struct uvc_dev *d, struct uvc_source *s, bool allow_mod
 	memset(probe, 0, sizeof(probe));
 	memset(back, 0, sizeof(back));
 
-	/* 帧间隔一次算清：离散表吸最近档，连续区间夹取；请求的 fps 不在表里时
-	 * 明说吸到了哪档（真机误解实录：这卡 YUYV 只有 166666 一档，请求 30fps
-	 * 实际跑 60fps = 双倍带宽，"稳定"其实是冻死的最后一帧） */
+	/* 帧间隔计算：离散表吸附至最近档位，连续区间夹取至合法范围；若请求帧率与实际档位
+	 * 不匹配则记录告警（例如仅提供高帧率离散档位时，实际带宽可能高于预期）。 */
 	const uint32_t want_iv =
 		d->iso_override_interval ? d->iso_override_interval
 					 : (s->requested_interval ? s->requested_interval : pick_interval(m, d->eff_fps));
@@ -1577,9 +1566,8 @@ static int negotiate_try(struct uvc_dev *d, struct uvc_source *s, bool allow_mod
 		     d->eff_fps, m->n_intervals > 0 ? "离散帧率表没有这一档" : "超出连续区间，已夹取",
 		     10000000.0 / want_iv, 10000000U / (uint32_t)d->eff_fps, (unsigned)want_iv);
 
-	/* 手填版（历史行为，留作对照打印 + GET_DEF 失败时的兜底）。bmHint bit0 =
-	 * dwFrameInterval 要紧；dwMaxVideoFrameSize 按规范填期望值：这台卡读回过
-	 * 16384 的脏值（真帧 4 MB），很多设备不在乎这个字段，但填对更稳 */
+	/* 显式填充的回退 probe（用于对照日志与 GET_DEF 失败时兜底）。设置 bmHint bit0
+	 * 以提示 dwFrameInterval 有效，并按规范填充期望的 dwMaxVideoFrameSize（部分设备会返回不可靠值）。 */
 	memset(hand, 0, sizeof(hand));
 	put_u16le(hand, 0x0001);
 	hand[2] = m->fmt_index;
@@ -1735,8 +1723,8 @@ static int negotiate_try(struct uvc_dev *d, struct uvc_source *s, bool allow_mod
 	return 0;
 }
 
-/* 协商入口：先试一轮，失败就 SET_INTERFACE alt0→工作alt 踢一脚 VS 接口状态机再试一轮
- * （ISO 设备保持 alt0 重试，绝不在 COMMIT 前切入非零 ISO 带宽档）。每步打日志。 */
+/* 协商入口：先尝试一轮，若失败则切换接口 alt0→工作 alt 以复位 VS 接口状态机后重试
+ * （ISO 设备保持 alt0 重试，绝不在 COMMIT 前切入非零 ISO 带宽档）。 */
 static int uvc_negotiate(struct uvc_dev *d, struct uvc_source *s, bool allow_mode_remap)
 {
 	if (uvc_stopping(s))
@@ -3034,15 +3022,13 @@ static void sbuf_consume(struct uvc_stream *st, size_t n)
 	uvc_stream_buffer_consume(&st->input, n);
 }
 
-/* UVC 规范里头长只能是 2(基)+4(PTS)+6(SCR) 的组合：2/6/8/12，其余（比如 5）不可能。
- * 上一版就死在把 JPEG 熵数据里 HLE=5、周期 196 字节的巧合模式当成了真同步。 */
+/* UVC 规范中合法包头长度为 2(基)+4(PTS)+6(SCR) 的组合（2/6/8/12），拒绝其余值以防误同步。 */
 static bool hle_valid(uint8_t hle)
 {
 	return hle == 2 || hle == 6 || hle == 8 || hle == 12;
 }
 
-/* 循环内日志统一限频：每秒最多放行 1 行（日志 IO 拖慢 bulk 读 → 设备缓冲溢出 →
- * 更多 ERR 的死亡螺旋，真机第五轮实录 7 万行） */
+/* 循环内日志统一限频（每秒最多 1 行），避免错误突发时日志 I/O 拖慢读取导致缓冲溢出。 */
 static bool log_allow(uint64_t *slot)
 {
 	const uint64_t now = os_gettime_ns();
@@ -3056,8 +3042,7 @@ static bool log_allow(uint64_t *slot)
  * BMH bit7(EOH)=1、bit4(保留)=0。找不到返回 SIZE_MAX。只扫不判——候选是不是真的头，
  * 由状态机用 FID/PTS 一致性裁定（随机数据装出这两字节的概率约 1/1024，防不住，
  * 但撞 PTS 约 2^-32，帧内 PTS 一致性才是真闸门）。
- * 未同步找锚点时额外要求 EOF=0 且 ERR=0（真机假锚实录：0xA3 带 EOF、0xCC 带 ERR，
- * 都不是正常帧中头，不能拿来学头长）。 */
+ * 未同步寻找锚点时额外要求 EOF=0 且 ERR=0，避免将携带控制标志的载荷误学为正常帧头。 */
 static size_t scan_candidate(const struct uvc_stream *st)
 {
 	for (size_t i = st->scan_off; i + 2 <= st->input.size; i++) {
@@ -3089,9 +3074,8 @@ static size_t find_eoi_tail(const uint8_t *p, size_t len)
 	return 0;
 }
 
-/* 诊断 dump：流位置前 64 字节 + 当前帧缓冲开头 32 字节（看帧首是不是 FF D8，
- * 一眼判断数据对齐没有）。每轮采集只打第一次——上一版用"连续失步 N 次"触发，
- * 但假同步场景下每次失步后都能再假锁、计数器清零，永远到不了 N。 */
+/* 诊断 dump：输出流起始 64 字节与当前帧缓冲起始 32 字节用于检查对齐。
+ * 每次采集会话仅输出一次，避免反复假同步重置计数导致始终无法触发。 */
 static void dump_diag(struct uvc_stream *st)
 {
 	if (st->diag_dumped)
@@ -3117,8 +3101,8 @@ static void dump_diag(struct uvc_stream *st)
 	blog(LOG_WARNING, "uvc: 失步诊断，帧缓冲已攒 %zu 字节，开头 %zu 字节：%s%s", st->frame_len, fn, fline, soi_note);
 }
 
-/* 重同步：作废当前半帧、扫描游标归零，但坚持已学会的会话头长（真机锁到过
- * HLE=8/BMH=0xA3、0xCC 的假锚，回退白名单会再次假锁）；连假 5 次才连头长一起重学 */
+/* 重同步：丢弃当前半帧并将扫描游标归零，默认保留已学习的包头长度以防回退白名单后
+ * 再次误锁；连续失败达 5 次时重置包头长度并重新学习。 */
 static void stream_resync(struct uvc_stream *st, const char *why)
 {
 	st->resync_streak++;
@@ -3137,8 +3121,8 @@ static void stream_resync(struct uvc_stream *st, const char *why)
 		dump_diag(st);
 }
 
-/* 重新协商/抢救后重置解析状态：设备重开流，但头长是设备属性（这台 = 12），保留；
- * 新会话 st = {0} 天然 hle = 0 从头学 */
+/* 重新协商或流恢复后重置解析状态：保留已学习的包头长度（属设备固定属性）；
+ * 新会话初始化时 hle=0，自动重新学习。 */
 static void stream_reset_parse(struct uvc_stream *st)
 {
 	uvc_stream_buffer_reset(&st->input);
@@ -3152,9 +3136,8 @@ static void stream_reset_parse(struct uvc_stream *st)
 	st->err_first_ns = 0;
 }
 
-/* BMH ERR 处理（对齐 Linux uvcvideo：静默丢帧、全速继续读 drain，绝不逐条日志，
- * 也绝不做 SET_INTERFACE/重新协商等动作——廉价 MS2130 类固件会被反复 alt 切换
- * 踢死（真机 1617 实录：踢脚后 IN 路径全 -1 猝死），设备通常自己缓过来）。
+/* BMH ERR 处理（对齐 Linux uvcvideo：静默丢帧、继续全速排空数据，不逐条打日志，
+ * 也不频繁触发 SET_INTERFACE/重新协商，以免部分固件反复切换 alt-setting 后断流）。
  * 持续超 10 秒拆会话重开（新会话协商失败时有 reset_device 兜底）。
  * 返回 true = 调用方必须立刻 break 出流循环拆会话 */
 static bool handle_err_header(struct uvc_source *s, struct uvc_stream *st)
@@ -3201,10 +3184,9 @@ static bool use_raw_packets(const struct uvc_dev *d, const struct uvc_source *s)
 }
 
 /* Standard UVC Bulk Payload Transfer framing for devices whose negotiated
- * dwMaxPayloadTransferSize exceeds one 64 KiB host URB (e.g. Sony A7M4/ZV-E10
- * sending each MJPEG frame as one 1.38 MB bulk payload terminated by a short
- * packet or ZLP). Small-payload capture cards (e.g. MS2130) stay on the
- * byte-stream scanner or fixed raw-payload fast path. */
+ * dwMaxPayloadTransferSize exceeds one 64 KiB host URB (sending each frame as
+ * a single large bulk payload terminated by a short packet or ZLP). Smaller
+ * payload devices stay on the byte-stream scanner or fixed raw-payload path. */
 static bool use_bulk_payload_assembler(const struct uvc_dev *d, const struct uvc_source *s)
 {
 	if (d->is_iso || d->bulk_payload_fallback || d->chosen < 0 || d->chosen >= d->n_modes)
@@ -5390,7 +5372,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 		return false;
 	}
 
-	/* ---- 2. 借 fd，包 libusb（nikon-source 真机验证的唯一可行模式） ---- */
+	/* ---- 2. 获取 Java 侧 fd 并封装为 libusb 设备句柄 ---- */
 	d.bridge_fd = obs_android_usb_open(open_name);
 	if (d.bridge_fd < 0) {
 		if (strcmp(perm_requested_path, open_name) != 0) {
@@ -5416,8 +5398,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	if (s->backend == UVC_BACKEND_LIBUVC)
 		return uvc_run_once_libuvc(s, open_name, d.bridge_fd, perm_requested_path);
 
-	/* 必须关设备发现：默认初始化要建 NETLINK_KOBJECT_UEVENT socket，Android 的 SELinux
-	 * 不让应用建，libusb_init 直接 -1（真机实测，旧 libuvc 实现就死在这） */
+	/* 禁用设备发现：默认初始化会创建 NETLINK_KOBJECT_UEVENT socket，会被 Android SELinux 拒绝。 */
 	const struct libusb_init_option opts[] = {{LIBUSB_OPTION_NO_DEVICE_DISCOVERY, {0}}};
 	int r = libusb_init_context(&d.ctx, opts, 1);
 	if (r != 0) {
@@ -5524,9 +5505,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 		     (unsigned)m->h, s->fmt_setting, s->width, s->height, s->fps, s->prefer_fmt);
 	}
 
-	/* ---- 4. 抢设备：detach 内核 uvcvideo 驱动，再 claim VS 接口 ----
-	 * 平板内核会把采集卡绑到 uvcvideo（/dev/videoN），不 detach 的话 claim 撞 -6(BUSY)。
-	 * 本机 ROM 实测放行 USBDEVFS_DISCONNECT，但仍按"尽力而为 + 清晰日志"写。 */
+	/* ---- 4. 解绑内核 uvcvideo 驱动并 claim VS 接口 ----
+	 * 内核驱动占用接口时 claim 会返回 LIBUSB_ERROR_BUSY；此处按"尽力而为 + 显式日志"执行解绑。 */
 	if (uvc_stopping(s))
 		goto out;
 	r = libusb_set_auto_detach_kernel_driver(d.h, 1);
@@ -5558,9 +5538,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 	progress = true; /* 能 claim 上就算赢了一半（内核驱动 detach 成功） */
 	vs_claimed = true;
 
-	/* ---- 4.5 开流前置 SET_INTERFACE（一次性正常开流步骤，不是 ERR 期的反复
-	 * 踢脚——那个保持删除）：Windows UVC 驱动每次开流都切到工作 alt，有的固件
-	 * 没这一步就只出黑场。ISO 设备在 PROBE/COMMIT 前必须先保持零带宽 alt0 ---- */
+	/* ---- 4.5 开流前置 SET_INTERFACE：仅在启动流前执行一次（不在 ERR 恢复路径中重复触发）。
+	 * 部分固件需要切换到工作 alt 后才输出有效画面；ISO 设备在 PROBE/COMMIT 前须保持零带宽 alt0。 ---- */
 	if (uvc_stopping(s))
 		goto out;
 	if (d.is_iso) {
@@ -5617,8 +5596,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 		goto out;
 	size_t frame_cap;
 	if (is_compressed_kind(mode->kind)) {
-		/* 读回值可能是脏值（这台读回过 16384），取"读回 / 描述符 / w*h(>=1MB)"三者最大，
-		 * 避免 2K/4K 高细节 MJPEG/H.264/HEVC 帧在低报 max_frame_size 时溢出 */
+		/* 读回值可能不可靠，取"读回值 / 描述符值 / 最小预期值 w*h(>=1MB)"三者最大，
+		 * 避免 2K/4K 高细节 MJPEG/H.264/HEVC 帧在低报 max_frame_size 时溢出。 */
 		const size_t min_mjpeg =
 			(size_t)mode->w * mode->h > 1024U * 1024U ? (size_t)mode->w * mode->h : 1024U * 1024U;
 		frame_cap = d.frame_buf_size;
@@ -5629,7 +5608,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 		if (frame_cap > MAX_FRAME_BYTES)
 			frame_cap = MAX_FRAME_BYTES;
 	} else {
-		frame_cap = raw_frame_bytes(mode); /* 未压缩帧长是死的 */
+		frame_cap = raw_frame_bytes(mode); /* 未压缩格式帧大小固定 */
 	}
 	if (!frame_cap || frame_cap > MAX_FRAME_BYTES) {
 		set_status_key(s, "Status.FrameTooLarge", NULL, 0);
@@ -6235,9 +6214,8 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 				st.sync_read += block.size;
 				uvc_bulk_pump_release(pump.bulk, &block);
 
-				/* 纯字节扫描状态机：payload 不定长，两个头之间的字节全归前一个头。
-				 * 帧边界只信 EOF（这台设备用空 payload 带 EOF 位收尾每帧，hex dump 实锤）；
-				 * 误同步防护 = 帧内 FID 一致 + PTS 一致（随机数据撞 PTS 约 2^-32） */
+				/* 纯字节扫描状态机：假设 payload 长度可变，两头之间的字节归属前一 payload，
+				 * 帧边界以带 EOF 标志的 payload 为准；通过帧内 FID 与 PTS 一致性防止误同步。 */
 				if (st.input.size >= SBUF_HIGH_WATER) {
 					if (log_allow(&st.ll_highwater))
 						blog(LOG_WARNING,
@@ -6355,8 +6333,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 						st.scan_off = 0;
 						continue;
 					}
-					/* MJPEG 帧首早检：首块数据不以 FFD8 开头 = 假帧头/丢了帧首，
-					 * 立刻回期待态（比攒到帧尾再丢省得多） */
+					/* MJPEG 帧首预检：首块数据不以 FFD8 开头说明非有效帧首，提前丢弃避免无效累积。 */
 					if (st.frame_len == 0 && H >= 2 && mode->kind == MODE_MJPEG &&
 					    (st.input.data[0] != 0xFF || st.input.data[1] != 0xD8)) {
 						st.assembling = false;
@@ -6372,7 +6349,7 @@ static bool uvc_run_once(struct uvc_source *s, char perm_requested_path[OBS_ANDR
 					if (!eof)
 						continue;
 
-					/* ---- 一帧齐了（EOF：无论这个 payload 带不带数据，0 字节也合法） ---- */
+					/* ---- 收到 EOF，当前帧组装完成（0 字节 EOF payload 同样合法） ---- */
 					st.assembling = false;
 					const uint32_t flen = (uint32_t)st.frame_len;
 					st.frame_len = 0;
@@ -6601,8 +6578,8 @@ static void *uvc_thread_main(void *arg)
 
 	while (!os_atomic_load_long(&s->shutting_down)) {
 		struct obs_android_usb_revisions before = obs_android_usb_get_revisions();
-		/* 死活按"本轮有没有送出帧"判，不能按 progress：猝死的实例 claim/SET 仍通
-		 * （progress=true），但 GET/bulk 全 -1、永远送不出帧（真机 1617 实录） */
+		/* 以本轮是否成功输出帧判断健康状态，而非仅看 progress：异常实例可能仍能
+		 * 完成 claim/SET，但后续 GET/bulk 持续失败且无法出帧 */
 		const uint64_t out_before = s->frames_out;
 		const bool progress = uvc_run_once(s, perm_requested_path);
 		if (os_atomic_load_long(&s->shutting_down))
@@ -6774,8 +6751,7 @@ static void uvc_stop_thread(struct uvc_source *s)
 	os_atomic_set_long(&s->shutting_down, 1);
 	android_usb_wait_cancel(&s->usb_wait);
 	uvc_retire_gate_signal(s);
-	/* join 最坏堵一个 bulk 超时（1 s）。落在 deactivate/destroy（UI/视频线程）上，
-	 * 与 nikon-source 里"join 最坏堵一个 PTP 超时"是同一类取舍。 */
+	/* join 最坏阻塞一次 bulk 超时（1 s），在 deactivate/destroy 路径中接受该有界等待。 */
 	pthread_join(s->thread, NULL);
 	android_usb_wait_finish(&s->usb_wait);
 	os_atomic_set_long(&s->thread_started, 0);
@@ -7173,7 +7149,7 @@ static void uvc_settings_apply(struct uvc_source *s, obs_data_t *settings)
 		s->width = 1920;
 		s->height = 1080;
 	}
-	/* 属性页是自由数字输入，步进 2 也能攒出奇数怪值（真机见过 1920x1082）——夹成偶数 */
+	/* 自定义数字输入可能产生奇数尺寸，非 RGB24 格式需向下对齐为偶数。 */
 	if (strcmp(s->res_setting, "custom") == 0 && !is_rgb24(s->prefer_fmt) && ((s->width | s->height) & 1)) {
 		blog(LOG_WARNING, "uvc: 配置分辨率 %dx%d 非偶数，已对齐为 %dx%d", s->width, s->height, s->width & ~1,
 		     s->height & ~1);

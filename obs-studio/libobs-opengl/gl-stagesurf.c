@@ -144,8 +144,8 @@ static bool can_stage(struct gs_stage_surface *dst, struct gs_texture_2d *src)
 /* Apparently for mac, PBOs won't do an asynchronous transfer unless you use
  * FBOs along with glReadPixels, which is really dumb.
  *
- * Android/GLES 走同一条路，而且没得选：ES 压根没有 glGetTexImage，下面的 #else 分支
- * 在 ES 上连编译都过不了。FBO + glReadPixels 到绑定的 PBO 正是 ES 的标准回读姿势。 */
+ * Android/GLES uses the same path because GLES has no glGetTexImage; FBO +
+ * glReadPixels into a bound PBO is the standard GLES readback path. */
 void device_stage_texture(gs_device_t *device, gs_stagesurf_t *dst, gs_texture_t *src)
 {
 	struct gs_texture_2d *tex2d = (struct gs_texture_2d *)src;

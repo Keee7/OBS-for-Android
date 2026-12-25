@@ -1,16 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// 阶段 2 第 1 项：AAudio 采集源（内置麦克风 / 有线耳机麦克风 / USB 声卡）。
+// AAudio 音频采集源（内置麦克风 / 有线耳机麦克风 / USB 声卡）。
 //
-// A4（阶段 2 第 4 项）在它上面加了"选哪台输入设备"：设备 id 只能由 Java 的
-// AudioDeviceInfo.getId() 给出（AAudio 自己枚举不了），所以清单走 libobs 的
-// obs_android_audio_* 总线，本插件只做"拿 id → setDeviceId → 回读实到 id"。
+// 输入设备选择依赖 Java 侧 AudioDeviceInfo.getId()（AAudio 本身不提供设备枚举），
+// 设备清单通过 libobs 的 obs_android_audio_* 总线传递，本插件负责按 id 设置并回读实际设备 id。
 //
 // 此源负责 AAudio 输入。采集卡自带 USB 音频由 UVC 插件处理。
 //
-// 为什么这里不需要任何"音频输出后端"：libobs 的主音频链是 media-io/audio-io.c 里
-// 自建的软件回调混合线程（audio_output_open 只 pthread_create + 建 mixer，不开设备），
-// 所以 obs_reset_audio() 在 Android 上直接可用；AAudio 只在往扬声器监听时才需要，
-// 那是阶段 5 的事。
+// libobs 的主音频链路在 media-io/audio-io.c 中以软件回调混合线程运行
+// （audio_output_open 仅创建线程与 mixer，不打开物理设备），因此 obs_reset_audio()
+// 在 Android 上可直接工作；AAudio 输出仅在本地监听等输出路径才需要。
 
 #include <aaudio/AAudio.h>
 
@@ -187,7 +185,7 @@ static const char *preset_name(aaudio_input_preset_t p)
  * 三处不一致时以"截断 + 如实报数"为准，不会越界。 */
 #define AUDIO_DEV_MAX 16
 
-/* --- A4：三组设置项字符串 ↔ AAudio 枚举 ---------------------------------------
+/* --- 音频配置项字符串 ↔ AAudio 枚举 -------------------------------------------
  * NDK 常量值：SHARING_MODE_EXCLUSIVE=0 / SHARED=1；PERFORMANCE_MODE_NONE=10 /
  * POWER_SAVING=11 / LOW_LATENCY=12；POLICY_NEVER=1 / AUTO=2 / ALWAYS=3。
  * 常量都能用，只有 AAudio_setMMapPolicy() 那组函数不行，所以上面才改成 dlsym。
@@ -637,11 +635,10 @@ static bool aaudio_stream_open(struct aaudio_source *data, bool *out_notify)
 	AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
 	AAudioStreamBuilder_setSharingMode(builder, data->cfg.sharing_mode);
 	AAudioStreamBuilder_setPerformanceMode(builder, data->cfg.perf_mode);
-	/* 格式/采样率/声道数在下面按尝试逐次设置：实测（小米平板 25053RP5CC / Android 16）
-	 * USB 采集卡的输入 profile 只声明 PCM_16_BIT 与 PCM_24_BIT_PACKED。AAudio 在未指定
-	 * 格式时缺省就是 FLOAT，AudioPolicyManager 会据此挑 24bit profile 并打开失败，
-	 * 最终 getInputForAttr 返回 -38(ENOSYS)、AAudio 包成 -895(INVALID_STATE)——
-	 * 连"系统默认麦"也一样。所以必须先问 16bit。 */
+	/* 格式/采样率/声道数在下面按尝试逐次设置：部分 USB 音频设备的输入 profile 仅声明
+	 * PCM_16_BIT 与 PCM_24_BIT_PACKED。若未指定格式，AAudio 默认使用 FLOAT，可能导致
+	 * AudioPolicyManager 选择不兼容的 profile 并打开失败（ENOSYS / INVALID_STATE）。
+	 * 因此优先尝试 16-bit PCM。 */
 	AAudioStreamBuilder_setInputPreset(builder, data->cfg.preset);
 	/* 必须在 open 之前挂回调。 */
 	AAudioStreamBuilder_setDataCallback(builder, aaudio_data_cb, data);
@@ -848,9 +845,9 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *stream, void *
 	/* 在超速丢弃门控之前累加原始回调帧数，确保监护线程能基于真实输入速率检测 HAL 空转。 */
 	atomic_fetch_add_explicit(&data->raw_cb_frames, (uint64_t)frames, memory_order_relaxed);
 
-	/* 令牌桶门控：USB 采集卡被复位后，HAL 会以远超实时的速度重复灌同一段数据
-	 * （实测 160 倍）。按"已推音频时长 - 墙钟时长"限制超前量，允许 200 ms 的
-	 * 突发，长期严格锁在实时；超出的块丢掉，不把时间线冲垮。 */
+	/* 令牌桶门控：USB 音频设备复位后，HAL 可能以远超实时的速率重复推送数据。
+	 * 按"已推音频时长 - 墙钟时长"限制超前量，允许 200 ms 的突发，长期锁在实时，
+	 * 丢弃超速块以保持时间线稳定。 */
 	const uint64_t now = os_gettime_ns();
 	const uint64_t dur_ns = util_mul_div64((uint64_t)frames, 1000000000ULL, (uint64_t)data->rate);
 	if (!data->clock_start_ns) {
@@ -1301,7 +1298,7 @@ static void aaudio_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "sample_rate", 48000);
 	obs_data_set_default_int(settings, "channels", 2);
 	obs_data_set_default_string(settings, "input_preset", "generic");
-	/* 默认沿用实测验证过的稳定组合：共享 + NONE + 不碰 MMAP 开关。 */
+	/* 默认使用共享模式、NONE 性能模式且不修改进程级 MMAP 策略。 */
 	obs_data_set_default_string(settings, "sharing_mode", "shared");
 	obs_data_set_default_string(settings, "performance_mode", "none");
 	obs_data_set_default_string(settings, "mmap_policy", "unspecified");

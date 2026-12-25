@@ -52,7 +52,7 @@
 #include <qt-wrappers.hpp>
 
 #ifdef __ANDROID__
-#include "OBSAndroidPath.hpp" // 3-4：openUrl(本地路径) 的 Android 替代
+#include "OBSAndroidPath.hpp" // Android replacement for openUrl(local path)
 #include <QScrollArea>
 #endif
 

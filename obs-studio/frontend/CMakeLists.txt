@@ -41,7 +41,7 @@ if(NOT TARGET OBS::qt-obs-spinbox)
 endif()
 
 if(OS_ANDROID)
-  # 3-2 ②：Android 上没有"可执行文件"这种交付物 —— Qt for Android 的 APK 由 QtActivity
+  # Android 上没有"可执行文件"这种交付物 —— Qt for Android 的 APK 由 QtActivity
   # 用 System.loadLibrary 载入应用库、再由 Java 侧 dlsym("main") 起进程。把目标建成那种
   # 形态就是 qt_add_executable 的职责（见 Qt6CoreMacros.cmake:723-743 _qt_internal_create_executable：
   # Android 分支走 add_library(MODULE) + CXX_VISIBILITY_PRESET default + _<abi> SUFFIX，
@@ -64,7 +64,7 @@ endif()
 if(OS_ANDROID)
   # Android 上 obs-studio 是 MODULE 库（见上面 _qt_internal_create_executable 那段），
   # 别名必须按真实类型建 —— 拿 add_executable 去别名一个库，CMake 在 configure 期就拒。
-  # 全树除本行外没有任何地方引用 OBS::studio（grep 确认过），所以改名不改语义都没有代价。
+  # No other target in the tree references OBS::studio, so aliasing it as a library has no semantic impact.
   add_library(OBS::studio ALIAS obs-studio)
 else()
   add_executable(OBS::studio ALIAS obs-studio)
@@ -142,11 +142,10 @@ endforeach()
 
 get_target_property(target_sources obs-studio SOURCES)
 if(OS_ANDROID)
-  # 3-2 ②：qt_add_resources（见 cmake/os-android.cmake）会把生成的 qrc_*.cpp 当场挂进
-  # SOURCES，而文件在构建目录的 .qt/rcc/ 下；下面三个 source_group(TREE
-  # "${CMAKE_CURRENT_SOURCE_DIR}") 要求每个文件都在 ROOT 之下，否则 configure 直接失败
-  # （实测报错："source_group ROOT: .../frontend is not a prefix of file:
-  #  .../.qt/rcc/qrc_obsdata.cpp"）。这里只是 IDE 分组用的局部副本，剔掉不影响编译。
+  # qt_add_resources (see cmake/os-android.cmake) appends generated qrc_*.cpp files under
+  # the build directory's .qt/rcc/ tree. CMake's source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}")
+  # below fails configuration if any file lies outside the source tree; filter them from this
+  # local IDE-grouping copy without affecting compilation.
   list(FILTER target_sources EXCLUDE REGEX "/[.]qt/")
 endif()
 set(target_cpp_sources ${target_sources})

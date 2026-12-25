@@ -119,8 +119,8 @@ bool obs_module_load(void)
 	bfree(cache_dir);
 #endif
 
-	/* 阶段 4 P-2：这两步从 #if 里挪出来 —— 它们只往列表里 push 编译期内置的默认 ingest、再读一份
-	   本地缓存，本身不联网。留在门禁里会让 Android 档列表为空（get_ingest 返回全 NULL）。 */
+	/* 在模块加载时注册编译期内置的默认 ingest 并读取本地缓存（不依赖网络），
+	 * 避免未启用在线更新时服务列表为空。 */
 	load_twitch_data();
 	load_amazon_ivs_data();
 

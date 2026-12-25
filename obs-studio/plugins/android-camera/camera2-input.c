@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// P-17 内置摄像头采集源（直接 JNI ↔ Java ObsCameraHost + AImageReader GPU/CPU 零拷贝管线）。
+// 内置摄像头采集源（直接 JNI ↔ Java ObsCameraHost + AImageReader GPU/CPU 零拷贝管线）。
 // 枚举、统一可执行模式表、常规/受限高速会话及实时变焦由插件经 camera2-jni 直接调用 Java 侧
 // ObsCameraHost，libobs 仅保留权限与前后台状态总线。
 
@@ -466,9 +466,8 @@ static struct camera2_resolved_mode resolve_capture_mode(const struct camera2_mo
 	return out;
 }
 
-/* 定下这次要开哪台。设置里存的是**洗过的** id（属性下拉的值），所以要拿它去对清单里的 id，
- * 再用配上的那条 raw 去开设备 —— 不这么绕一刀的话，要么开着个不存在的 id，要么把
- * 不受控字符串直接递进 NDK。 */
+/* 确定要打开的摄像头。设置中保存的是经过清洗的 id（属性下拉值），
+ * 需与枚举列表中的 id 匹配后取对应的原始 id 打开设备，避免传入无效或不受控字符串。 */
 static bool choose_camera(const char *camera_id, struct camera2_info *out, struct camera2_source *capture)
 {
 	struct camera2_info cams[MAX_CAMERAS];
@@ -740,13 +739,11 @@ static void push_frame(struct camera2_source *c, obs_source_t *src, AImage *imag
 	obs_source_output_video(src, &out);
 
 	const uint64_t out_count = atomic_fetch_add(&c->frames_out, 1) + 1;
-	os_atomic_inc_long(&c->frame_seq); // f 腿看门狗读它，见 struct 上那段
+	os_atomic_inc_long(&c->frame_seq); // 供生命周期看门狗检测新帧
 	if (out_count == 1)
-		/* 属性页那句状态是"打开对话框那一刻"的快照，改完档位它自己不会变。第一帧到手时主动刷一次，
-		 * 用户当场就看得到"我挑的那档真出来了没有"。就这一次，不租定时器：get_properties 要重数
-		 * 相机、重读能力表。这里是 reader 那条回调线程，而该函数只是发一个信号
-		 * （obs-source.c:1129-1135），真去建属性对象的是 UI 线程；仓内先例是 linux-v4l2 在
-		 * 设备热插拔回调里刷（v4l2-input.c:739、:760）。 */
+		/* 收到首帧时刷新一次属性页，使界面立即反映实际生效的模式与状态；
+		 * 仅在首帧触发一次，避免周期性重枚举相机。obs_source_update_properties 仅发送信号
+		 * （obs-source.c:1129-1135），属性构建仍在 UI 线程执行。 */
 		obs_source_update_properties(src);
 
 	if (out_count == 1 || (out_count % 300) == 0) {
@@ -877,9 +874,9 @@ static bool stream_wants_gpu_passthrough(const struct camera2_source *c)
 	return (c->s.mode_path_mask & gpu_mask) != 0;
 }
 
-/* 这次采集到底开没开。只问那几个句柄、不另立一个"我开着呢"的布尔位：多一个标志就是多一处
- * 会和 close_capture_locked 说不同话的地方（而 open_capture_locked 的失败分支自己走
- * close_capture_locked 收尾，"半开"这种状态留不到外面来）。 */
+/* 根据句柄与会话状态判断采集是否处于打开状态，不额外维护独立布尔位，
+ * 避免与 close_capture_locked 状态不一致（open_capture_locked 失败时会经由
+ * close_capture_locked 清理，不会残留半开状态）。 */
 static bool capture_is_open(const struct camera2_source *c)
 {
 	return c->s.img.reader || c->s.gpu_reader || c->s.session_id > 0;
@@ -1491,22 +1488,17 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 	}
 }
 
-/* ---------------------------- f 腿：生命周期 ---------------------------- */
-/* 三条规矩，都是量出来的：
- *   1) **"此刻该不该占着相机"不由本文件判断**。答案在相机总线那格 capture_allowed 里，
- *      写它的是前端的 Qt applicationStateChanged（libobs/obs-android.h 的 P-17 段 +
- *      frontend/widgets/OBSAndroidPermissions.cpp）。本文件只按答案开/拆，不自己记一份
- *      "现在是前台还是后台"—— 与 e 腿那颗前后置按钮同一个形状：真相一份，别处声明。
- *      为什么必须交还：Activity 停到后台后窗口没了而设备还占着，下次进应用就是
+/* ---------------------------- 生命周期 ---------------------------- */
+/* 生命周期约束：
+ *   1) 是否允许占用相机由 libobs 相机总线的 capture_allowed 统一决定
+ *      （前端 OBSAndroidPermissions.cpp 根据 Qt applicationStateChanged 更新），
+ *      本文件不重复维护前后台状态。应用退到后台时必须释放相机，避免返回前台后出现
  *      ACAMERA_ERROR_CAMERA_IN_USE。
- *   2) **这一段和 activate/deactivate/update 在同一根线程上**：obs_source_video_tick 里
- *      "activate_refs 跳变就调 activate/deactivate"（obs-source.c:1440-1461）与末尾那句
- *      video_tick 是一次调用的前后脚，而它整体跑在 obs-video.c 的视频线程上。
- *      ⇒ 从这里开/拆不引入新的锁序，也不会和 update() 抢；与 c 腿那两条相机框架线程的
- *      区别正在这里（那两条不许碰源，见上面的回调注释）。
- *   3) **重开只在源 active 时做**。obs-video.c:66-71 那个循环把 tick 发给**所有**源，
- *      不看 active 也不看 showing，所以这一条得自己判 —— 漏了就会长出"没在预览里却占着相机"
- *      这种谁也看不见的占用，而 camera2_update 里躲的正是同一种状态。 */
+ *   2) 本函数与 activate/deactivate/update 运行在同一个视频线程（obs-video.c），
+ *      在此处执行开/关会话不会引入新的锁序或与 update() 竞争；相机框架回调线程
+ *      不得直接操作源状态。
+ *   3) 仅在源处于 active 状态时尝试重开：obs-video.c 会向所有源分发 tick，
+ *      必须显式检查 active，避免未显示在当前场景中的源在后台占用相机。 */
 static void camera2_video_tick(void *data, float seconds)
 {
 	struct camera2_source *c = data;
@@ -1739,8 +1731,8 @@ static void camera2_destroy(void *data)
 	obs_leave_graphics();
 
 	if (!android_image_source_destroy(&c->s.img)) {
-		/* 那条 reader 回调线程仍握着 owner=c ⇒ data 和锁一样都不能放。
-		 * 这是故意泄漏：比随机崩在一个已被复用的堆块上便宜得多。 */
+		/* reader 回调线程仍持有 owner=c，因此不能释放 data 与互斥锁；
+		 * 此处有意泄漏回调上下文，避免源销毁后发生 use-after-free。 */
 		blog(LOG_ERROR, "android-camera: 源 '%s' 的回调线程仍在场 —— 这次不释放 data/锁（故意泄漏）",
 		     obs_source_get_name(c->source));
 		return;
@@ -2080,10 +2072,9 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_set_long_description(list, obs_module_text("Camera.Description"));
 	obs_property_set_modified_callback2(list, on_camera_prop_modified, c);
 
-	/* 画面旋转：设备侧 SENSOR_ORIENTATION 只说"传感器装歪多少度"，真正该转多少
-	 * 还要叠加当前显示旋转与前置镜像，而本插件没有一条腿去读 Display.getRotation ——
-	 * 自动算在本机未必对（猜错就是把正的转歪）。所以给一个显式旋钮，默认"不旋转" =
-	 * 与本插件历史行为一致。上面相机下拉里那个"转角 %d°"就是设备报的传感器角度，供参考。 */
+	/* 画面旋转：SENSOR_ORIENTATION 仅表示传感器安装角度，实际方向还取决于显示旋转与
+	 * 前置镜像，且本插件不查询 Display.getRotation，因此不自动推断旋转，而是提供显式
+	 * 旋转属性（默认不旋转）。相机下拉项中展示传感器角度供参考。 */
 	obs_property_t *rot = obs_properties_add_list(props, "rotation", obs_module_text("Rotation"), OBS_COMBO_TYPE_LIST,
 						      OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(rot, obs_module_text("Rotation.None"), 0);
@@ -2214,8 +2205,7 @@ bool obs_module_load(void)
 {
 	obs_register_source(&camera2_input_info);
 
-	/* obs_register_source 是 void，被拒只会 blog 一声 ⇒ 自己回读，不然会写出
-	 * "libobs 已拒绝、模块谎报成功"的假账（A2 实测过那条坑）。 */
+	/* obs_register_source 返回 void，需主动查询 flags 以确认注册是否被 libobs 接受。 */
 	const uint32_t flags = obs_get_source_output_flags("android_camera_input");
 	if (!flags) {
 		blog(LOG_ERROR, "android-camera: 注册源类型 'android_camera_input' 失败，请查看 libobs 错误日志");
