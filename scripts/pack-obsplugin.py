@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Validate and package an Android arm64-v8a pure-C OBS plugin into a .obsplugin archive."""
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+MODULE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+PT_LOAD = 1
+SHT_STRTAB = 3
+SHT_DYNAMIC = 6
+SHT_DYNSYM = 11
+DT_NULL = 0
+DT_NEEDED = 1
+SHN_UNDEF = 0
+STB_GLOBAL = 1
+STB_WEAK = 2
+
+ABI_NOTE_SECTION = ".note.obs.android.abi"
+ABI_NOTE_NAME = b"OBS_ANDROID_ABI\x00"
+ABI_NOTE_TYPE = 0x4F425331
+ABI_NOTE_MAGIC = 0x41424F53
+ABI_NOTE_STRUCT_VER = 1
+TIER_PURE_C = 1
+TIER_QT_UI = 2
+
+def default_contract_path() -> Path:
+    sibling = Path(__file__).resolve().with_name("android-plugin-abi.json")
+    if sibling.is_file():
+        return sibling
+    sdk_abi = Path(__file__).resolve().parent.parent / "abi/android-plugin-abi.json"
+    if sdk_abi.is_file():
+        return sdk_abi
+    return sibling
+
+
+DEFAULT_CONTRACT = default_contract_path()
+
+
+def read_cstr(buf: bytes, table_off: int, table_sz: int, idx: int) -> str:
+    if idx >= table_sz:
+        return ""
+    start = table_off + idx
+    end = buf.find(b"\x00", start, table_off + table_sz)
+    if end < 0:
+        end = table_off + table_sz
+    return buf[start:end].decode("utf-8", errors="replace")
+
+
+def inspect_elf(so_path: Path, contract: dict) -> dict:
+    data = so_path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise ValueError(f"Not an ELF file: {so_path}")
+    if data[4] != 2 or data[5] != 1:
+        raise ValueError(f"Expected 64-bit little-endian ELF: {so_path}")
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type != 3:
+        raise ValueError(f"Expected ET_DYN shared object (got e_type={e_type}): {so_path}")
+    if e_machine != 183:
+        raise ValueError(f"Expected EM_AARCH64 (183), got {e_machine}: {so_path}")
+
+    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", data, 54)
+
+    min_align = None
+    for i in range(e_phnum):
+        base = e_phoff + i * e_phentsize
+        p_type = struct.unpack_from("<I", data, base)[0]
+        if p_type == PT_LOAD:
+            p_align = struct.unpack_from("<Q", data, base + 48)[0]
+            min_align = p_align if min_align is None else min(min_align, p_align)
+    if min_align is None or min_align < 16384:
+        raise ValueError(
+            f"Binary is not 16 KB page-aligned (min PT_LOAD p_align={min_align}); "
+            "link with -Wl,-z,max-page-size=16384"
+        )
+
+    sections = []
+    for i in range(e_shnum):
+        base = e_shoff + i * e_shentsize
+        sh_name, sh_type = struct.unpack_from("<II", data, base)
+        sh_offset, sh_size = struct.unpack_from("<QQ", data, base + 24)
+        sh_link = struct.unpack_from("<I", data, base + 40)[0]
+        sh_entsize = struct.unpack_from("<Q", data, base + 56)[0]
+        sections.append({
+            "name_idx": sh_name,
+            "type": sh_type,
+            "offset": sh_offset,
+            "size": sh_size,
+            "link": sh_link,
+            "entsize": sh_entsize,
+        })
+    shstr = sections[e_shstrndx]
+    for sec in sections:
+        sec["name"] = read_cstr(data, shstr["offset"], shstr["size"], sec["name_idx"])
+
+    abi_sec = next((s for s in sections if s["name"] == ABI_NOTE_SECTION), None)
+    if not abi_sec or abi_sec["size"] < 60:
+        raise ValueError(
+            f"Missing {ABI_NOTE_SECTION} section in {so_path.name}; "
+            "add OBS_DECLARE_ANDROID_PLUGIN_ABI() from <obs-android-plugin-abi.h>"
+        )
+    nb = abi_sec["offset"]
+    namesz, descsz, ntype = struct.unpack_from("<III", data, nb)
+    nname = data[nb + 12:nb + 28]
+    if namesz != 16 or descsz != 32 or ntype != ABI_NOTE_TYPE or nname != ABI_NOTE_NAME:
+        raise ValueError(f"Malformed {ABI_NOTE_SECTION} header in {so_path.name}")
+    magic, struct_ver, abi_ver, tier, ndk_major, min_sdk, libobs_api_ver, _ = struct.unpack_from(
+        "<8I", data, nb + 28
+    )
+    if magic != ABI_NOTE_MAGIC or struct_ver != ABI_NOTE_STRUCT_VER:
+        raise ValueError(f"Invalid ABI note magic/version in {so_path.name}")
+    if tier != TIER_PURE_C:
+        raise ValueError(f"Unsupported plugin tier={tier}; v1 only supports pure-c ({TIER_PURE_C})")
+    if abi_ver != contract["abi_version"]:
+        raise ValueError(f"ABI version mismatch: ELF={abi_ver}, contract={contract['abi_version']}")
+    if ndk_major != contract["ndk_major"]:
+        raise ValueError(f"NDK major mismatch: ELF=r{ndk_major}, contract=r{contract['ndk_major']}")
+    if min_sdk == 0 or min_sdk > contract["min_sdk"]:
+        raise ValueError(f"Invalid min_sdk={min_sdk} (host contract <={contract['min_sdk']})")
+
+    dyn_sec = next((s for s in sections if s["type"] == SHT_DYNAMIC), None)
+    dynsym_sec = next((s for s in sections if s["type"] == SHT_DYNSYM), None)
+    if not dyn_sec or not dynsym_sec:
+        raise ValueError(f"Missing .dynamic or .dynsym in {so_path.name}")
+
+    dynstr = sections[dyn_sec["link"]]
+    allowed_needed = set(contract["allowed_dt_needed"])
+    dt_needed = []
+    ent_sz = dyn_sec["entsize"] or 16
+    for pos in range(0, dyn_sec["size"], ent_sz):
+        tag, val = struct.unpack_from("<QQ", data, dyn_sec["offset"] + pos)
+        if tag == DT_NULL:
+            break
+        if tag == DT_NEEDED:
+            dep = read_cstr(data, dynstr["offset"], dynstr["size"], val)
+            dt_needed.append(dep)
+            if dep not in allowed_needed:
+                raise ValueError(
+                    f"Disallowed DT_NEEDED '{dep}' in {so_path.name}; "
+                    "v1 forbids Qt6 and private shared libraries (static link with -Wl,--exclude-libs,ALL)"
+                )
+
+    symstr = sections[dynsym_sec["link"]]
+    sym_ent_sz = dynsym_sec["entsize"] or 24
+    allowed_fe = set(contract["allowed_frontend_api_symbols"])
+    exported = set()
+    forbidden_fe = []
+    for pos in range(0, dynsym_sec["size"], sym_ent_sz):
+        st_name, st_info, _other, st_shndx = struct.unpack_from("<IBBH", data, dynsym_sec["offset"] + pos)
+        if st_name == 0:
+            continue
+        sym = read_cstr(data, symstr["offset"], symstr["size"], st_name)
+        bind = st_info >> 4
+        if st_shndx != SHN_UNDEF:
+            if bind in (STB_GLOBAL, STB_WEAK):
+                exported.add(sym)
+        elif bind == STB_GLOBAL and sym.startswith("obs_frontend_") and sym not in allowed_fe:
+            forbidden_fe.append(sym)
+
+    for req in ("obs_module_load", "obs_module_set_pointer", "obs_module_ver", "obs_android_plugin_abi_version"):
+        if req not in exported:
+            raise ValueError(f"Missing required exported symbol '{req}' in {so_path.name}")
+    if forbidden_fe:
+        raise ValueError(
+            "Plugin imports disallowed obs-frontend-api UI/desktop symbol(s): " + ", ".join(sorted(forbidden_fe))
+        )
+
+    return {
+        "abi_version": abi_ver,
+        "tier": "pure-c",
+        "ndk_major": ndk_major,
+        "min_sdk": min_sdk,
+        "libobs_api_ver": libobs_api_ver,
+        "min_align": min_align,
+        "dt_needed": dt_needed,
+        "binary_sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def write_zip_bytes(zf: ZipFile, arcname: str, payload: bytes):
+    zi = ZipInfo(arcname)
+    zi.date_time = (2026, 1, 1, 0, 0, 0)
+    zi.compress_type = ZIP_DEFLATED
+    zi.external_attr = 0o644 << 16
+    zf.writestr(zi, payload)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True, help="Compiled arm64-v8a <module>.so")
+    parser.add_argument("--data", type=Path, help="Plugin data/ directory (locale, .effect, manifest.json)")
+    parser.add_argument("--manifest", type=Path, help="Explicit manifest.json (overrides data/manifest.json)")
+    parser.add_argument("--output", type=Path, required=True, help="Output .obsplugin path")
+    parser.add_argument("--contract", type=Path, default=DEFAULT_CONTRACT, help="android-plugin-abi.json path")
+    parser.add_argument("--module-name", help="Override module name (defaults to binary stem)")
+    parser.add_argument("--display-name", help="Fallback display_name if manifest.json is generated")
+    parser.add_argument("--plugin-id", help="Fallback reverse-DNS id if manifest.json is generated")
+    parser.add_argument("--version", default="1.0.0", help="Fallback version if manifest.json is generated")
+    parser.add_argument("--author", default="", help="Fallback author")
+    parser.add_argument("--repository", default="", help="Fallback repository URL")
+    args = parser.parse_args()
+
+    if not args.binary.is_file():
+        parser.exit(1, f"Missing binary: {args.binary}\n")
+    if not args.contract.is_file():
+        parser.exit(1, f"Missing ABI contract: {args.contract}\n")
+
+    module = args.module_name or args.binary.stem
+    if not MODULE_RE.fullmatch(module):
+        parser.exit(1, f"Invalid module name '{module}' (allowed: ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$, no dots)\n")
+
+    contract = json.loads(args.contract.read_text(encoding="utf-8"))
+    try:
+        elf_info = inspect_elf(args.binary, contract)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"FAIL: {exc}\n")
+
+    manifest_src = args.manifest or (args.data / "manifest.json" if args.data else None)
+    if manifest_src and manifest_src.is_file():
+        manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+    else:
+        manifest = {
+            "id": args.plugin_id or f"org.obsandroid.plugin.{module}",
+            "name": module,
+            "display_name": args.display_name or module,
+            "version": args.version,
+            "author": args.author,
+            "description": "",
+            "urls": {"repository": args.repository},
+        }
+
+    manifest.setdefault("id", args.plugin_id or f"org.obsandroid.plugin.{module}")
+    manifest.setdefault("display_name", args.display_name or manifest.get("name") or module)
+    manifest.setdefault("version", args.version)
+    manifest["android"] = {
+        "arch": "arm64-v8a",
+        "tier": elf_info["tier"],
+        "abi_version": elf_info["abi_version"],
+        "ndk_major": elf_info["ndk_major"],
+        "min_sdk": elf_info["min_sdk"],
+        "binary_sha256": elf_info["binary_sha256"],
+    }
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(args.output, "w", compression=ZIP_DEFLATED) as zf:
+        write_zip_bytes(zf, f"bin/arm64-v8a/{module}.so", args.binary.read_bytes())
+        write_zip_bytes(zf, "data/manifest.json", (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+        if args.data and args.data.is_dir():
+            for file in sorted(args.data.rglob("*")):
+                if not file.is_file():
+                    continue
+                rel = file.relative_to(args.data).as_posix()
+                if rel == "manifest.json":
+                    continue
+                if file.suffix == ".so":
+                    parser.exit(1, f"FAIL: data/ must not contain .so files ({rel})\n")
+                write_zip_bytes(zf, f"data/{rel}", file.read_bytes())
+
+    pkg_sha = hashlib.sha256(args.output.read_bytes()).hexdigest()
+    print(f"PASS: packaged {args.output}")
+    print(f"  module:        {module}")
+    print(f"  abi:           v{elf_info['abi_version']} ({elf_info['tier']}, NDK r{elf_info['ndk_major']}, p_align={elf_info['min_align']})")
+    print(f"  DT_NEEDED:     {', '.join(elf_info['dt_needed'])}")
+    print(f"  binary SHA256: {elf_info['binary_sha256']}")
+    print(f"  pkg    SHA256: {pkg_sha}")
+
+
+if __name__ == "__main__":
+    main()
