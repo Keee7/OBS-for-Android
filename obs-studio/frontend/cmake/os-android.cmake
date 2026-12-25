@@ -17,6 +17,8 @@ target_sources(
     utility/NativeEventFilter.cpp
     utility/OBSAndroidInput.cpp
     utility/OBSAndroidMultitrack.cpp
+    utility/OBSAndroidPluginStore.cpp
+    utility/OBSAndroidPluginValidator.cpp
     utility/android-window-fit.cpp
     utility/platform-android.cpp
     utility/system-info-android.cpp
@@ -33,6 +35,7 @@ target_sources(
     widgets/OBSAndroidAudio.cpp
     widgets/OBSAndroidUsb.cpp
     widgets/OBSAndroidNdi.cpp
+    widgets/OBSAndroidPluginManager.cpp
     # 桌面 "openUrl(本地路径)" 的 Android 替代（显示路径 + 复制剪贴板）。
     widgets/OBSAndroidPath.cpp
 )

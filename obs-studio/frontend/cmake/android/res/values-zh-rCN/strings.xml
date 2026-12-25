@@ -30,4 +30,6 @@
     <string name="obs_floating_short_resume">继续</string>
     <string name="obs_floating_short_replay">存回放</string>
     <string name="obs_floating_short_home">主界面</string>
+    <string name="obs_shortcut_safe_mode_short">安全模式</string>
+    <string name="obs_shortcut_safe_mode_long">以安全模式启动 OBS</string>
 </resources>

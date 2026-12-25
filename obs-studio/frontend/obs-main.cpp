@@ -557,8 +557,17 @@ static int run_program(fstream &logFile, int argc, char *argv[])
 			if (intent.isValid()) {
 				const QJniObject key =
 					QJniObject::fromString(QString::fromLatin1(kAndroidRestartSafeModeExtra));
-				if (intent.callMethod<jboolean>("getBooleanExtra", "(Ljava/lang/String;Z)Z",
-								key.object<jstring>(), jboolean(JNI_FALSE))) {
+				bool wantSafe = intent.callMethod<jboolean>("getBooleanExtra", "(Ljava/lang/String;Z)Z",
+									    key.object<jstring>(), jboolean(JNI_FALSE));
+				if (!wantSafe) {
+					const QJniObject strVal = intent.callObjectMethod(
+						"getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;",
+						key.object<jstring>());
+					if (strVal.isValid() &&
+					    strVal.toString().compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0)
+						wantSafe = true;
+				}
+				if (wantSafe) {
 					safe_mode = true;
 					intent.callMethod<void>("removeExtra", "(Ljava/lang/String;)V",
 								key.object<jstring>());

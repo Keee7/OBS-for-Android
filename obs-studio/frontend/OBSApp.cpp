@@ -24,6 +24,7 @@
 #include <utility/OBSProxyStyle.hpp>
 #ifdef __ANDROID__
 #include <utility/AndroidRuntimeBootstrap.hpp> /* EnsureAndroidPluginBinaries()：装载前解插件 .so */
+#include <utility/OBSAndroidPluginStore.hpp>
 #include <utility/OBSAndroidInput.hpp>
 #endif
 #if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
@@ -2209,6 +2210,10 @@ void OBSApp::loadAppModules()
 #ifdef __ANDROID__
 	if (!EnsureAndroidPluginBinaries())
 		throw "Could not prepare the Android plugin bundle. Check the app log and restart OBS.";
+	const OBSAndroidPlugin::BootRecoveryResult bootRecovery =
+		OBSAndroidPlugin::prepareAndroidPluginBoot(safe_mode || disable_3p_plugins);
+	if (bootRecovery.force_safe_mode)
+		safe_mode = true;
 #endif
 
 	using PluginMode = OBS::PluginManager::Mode;

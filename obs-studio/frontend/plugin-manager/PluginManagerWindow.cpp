@@ -19,6 +19,9 @@
 
 #include <OBSApp.hpp>
 #include <plugin-manager/InstalledPluginRow.hpp>
+#ifdef __ANDROID__
+#include <widgets/OBSAndroidPluginManager.hpp>
+#endif
 
 #include <Idian/ListHeader.hpp>
 #include <Idian/RowList.hpp>
@@ -140,6 +143,12 @@ void PluginManagerWindow::setupInstalledPage(std::vector<std::string> failedModu
 	ui->modulesList->layout()->addWidget(installedPluginList);
 	ui->modulesList->layout()->addWidget(errorPluginList);
 	ui->modulesList->layout()->addWidget(missingPluginList);
+#ifdef __ANDROID__
+	obsAndroidPluginAttachManagerUi(this, ui->modulesList, [this]() {
+		androidPluginStoreChanged_ = true;
+		ui->manageRestartLabel->setVisible(true);
+	});
+#endif
 
 	installedPluginEntries.reserve(modules_.size() + failedModules.size());
 	for (auto &metadata : modules_) {
@@ -305,6 +314,10 @@ void PluginManagerWindow::setSection(int sidebarRow)
 
 bool PluginManagerWindow::isEnabledPluginsChanged()
 {
+#ifdef __ANDROID__
+	if (androidPluginStoreChanged_)
+		return true;
+#endif
 	if (obs_frontend_is_safe_mode_enabled()) {
 		return false;
 	}

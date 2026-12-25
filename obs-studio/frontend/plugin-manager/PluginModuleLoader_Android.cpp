@@ -18,10 +18,13 @@
 #include "PluginManager.hpp"
 #include "PluginModuleLoader.hpp"
 
+#include <obs-android-plugin-abi.h>
 #include <obs-module.h>
 #include <util/base.h>
+#include <utility/OBSAndroidPluginStore.hpp>
 
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace {
@@ -39,17 +42,70 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 	if (!root || !*root || !bundle || !*bundle)
 		return State::Failure;
 
-	const std::string userPlugins = std::string(root) + "/lib";
-	const std::string data = std::string(root) + "/share/obs/obs-plugins/%module%";
-	ModuleLoadInfo info = {.path_info = {.binary = bundle, .data = data.c_str()},
-			       .type = OBS_MODULE_TYPE_PLUGIN,
-			       .name = nullptr};
+	const std::string bundledData = std::string(root) + "/share/obs/obs-plugins/%module%";
+	ModuleLoadInfo bundledInfo = {.path_info = {.binary = bundle, .data = bundledData.c_str()},
+				      .type = OBS_MODULE_TYPE_PLUGIN,
+				      .name = nullptr};
 
 	// Core plugins are loaded first by libobs. Optional bundled plugins
 	// take precedence over user plugins with the same module name.
-	int failed = loadPluginsByInfo(info, failedModules_);
-	info.path_info.binary = userPlugins.c_str();
-	failed += loadPluginsByInfo(info, failedModules_);
+	int failed = loadPluginsByInfo(bundledInfo, failedModules_);
+
+	// Third-party user plugins live in isolated immutable revision directories
+	// under $OBS_ROOT_PATH/user-plugins/store/<module>/<revision>/, indexed by
+	// index.json. Loading them one by one gives per-module crash attribution
+	// without modifying upstream libobs.
+	const std::filesystem::path userRoot = OBSAndroidPlugin::Store::defaultRootFromEnv();
+	if (!userRoot.empty()) {
+		OBSAndroidPlugin::Store store(userRoot);
+		const OBSAndroidPlugin::PluginIndex index = store.loadActiveIndex();
+		const uint32_t hostAbi = obs_android_host_plugin_abi_version();
+
+		for (const auto &[moduleName, rec] : index.plugins) {
+			if (!OBSAndroidPlugin::Store::isValidModuleName(moduleName) ||
+			    OBSAndroidPlugin::isReservedBundledModule(moduleName)) {
+				blog(LOG_WARNING, "[android] Skipping invalid or reserved user plugin '%s'",
+				     moduleName.c_str());
+				continue;
+			}
+			if (!rec.enabled) {
+				obs_add_disabled_module(moduleName.c_str());
+			}
+			if (rec.enabled && (rec.tier != "pure-c" || rec.abi_version != hostAbi)) {
+				blog(LOG_WARNING,
+				     "[android] Skipping user plugin '%s': incompatible tier='%s' or ABI=%u (host=%u)",
+				     moduleName.c_str(), rec.tier.c_str(), rec.abi_version, hostAbi);
+				failedModules_.push_back(moduleName);
+				++failed;
+				continue;
+			}
+
+			const std::filesystem::path binDir = store.binaryDir(moduleName, rec.revision);
+			const std::filesystem::path binFile = store.binaryFile(moduleName, rec.revision);
+			const std::filesystem::path dataDir = store.dataDir(moduleName, rec.revision);
+			if (!std::filesystem::is_regular_file(binFile)) {
+				blog(LOG_WARNING, "[android] Missing binary for user plugin '%s': %s",
+				     moduleName.c_str(), binFile.string().c_str());
+				failedModules_.push_back(moduleName);
+				++failed;
+				continue;
+			}
+
+			const std::string binDirStr = binDir.string();
+			const std::string dataDirStr = dataDir.string();
+			ModuleLoadInfo userInfo = {
+				.path_info = {.binary = binDirStr.c_str(), .data = dataDirStr.c_str()},
+				.type = OBS_MODULE_TYPE_PLUGIN,
+				.name = nullptr,
+			};
+
+			if (rec.enabled)
+				OBSAndroidPlugin::markAndroidPluginLoadingModule(moduleName);
+			failed += loadPluginsByInfo(userInfo, failedModules_);
+		}
+		OBSAndroidPlugin::markAndroidPluginPostLoad();
+	}
+
 	for (const std::string &m : failedModules_)
 		blog(LOG_WARNING, "[android] 插件装载失败 %s", m.c_str());
 

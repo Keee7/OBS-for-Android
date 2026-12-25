@@ -97,6 +97,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="application/octet-stream" android:pathPattern=".*\\.obsplugin" />
+                <data android:scheme="file" android:mimeType="application/octet-stream" android:pathPattern=".*\\.obsplugin" />
+            </intent-filter>
+
           <meta-data
                 android:name="android.app.lib_name"
                 android:value="obs" />
@@ -108,6 +116,10 @@
           <meta-data
                 android:name="android.app.background_running"
                 android:value="true" />
+
+          <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <provider

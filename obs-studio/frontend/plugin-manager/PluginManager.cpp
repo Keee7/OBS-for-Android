@@ -21,6 +21,9 @@
 #include <OBSApp.hpp>
 #include <qt-wrappers.hpp>
 #include <widgets/OBSBasic.hpp>
+#ifdef __ANDROID__
+#include <widgets/OBSAndroidPluginManager.hpp>
+#endif
 
 #include <QMessageBox>
 
@@ -321,6 +324,15 @@ void PluginManager::open()
 				 if (result == QDialog::Accepted) {
 					 modules_ = pluginManagerWindow->getModules();
 					 saveModules_();
+#ifdef __ANDROID__
+					 {
+						 std::vector<std::pair<std::string, bool>> states;
+						 states.reserve(modules_.size());
+						 for (const auto &m : modules_)
+							 states.emplace_back(m.module_name, m.enabled);
+						 obsAndroidPluginSyncEnabledStates(states);
+					 }
+#endif
 
 					 bool changed = pluginManagerWindow->isEnabledPluginsChanged();
 					 if (changed) {

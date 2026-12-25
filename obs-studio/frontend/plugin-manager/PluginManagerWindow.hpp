@@ -54,6 +54,9 @@ public:
 private:
 	std::vector<ModuleInfo> modules_;
 	std::vector<Entry> installedPluginEntries;
+#ifdef __ANDROID__
+	bool androidPluginStoreChanged_ = false;
+#endif
 
 	void setupInstalledPage(std::vector<std::string> failedModules);
 

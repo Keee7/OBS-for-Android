@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="obs_safe_mode"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/obs_shortcut_safe_mode_short"
+        android:shortcutLongLabel="@string/obs_shortcut_safe_mode_long">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetPackage="com.obsproject.studio"
+            android:targetClass="org.qtproject.qt.android.bindings.QtActivity">
+            <extra
+                android:name="org.obsproject.studio.RESTART_SAFE_MODE"
+                android:value="true" />
+        </intent>
+    </shortcut>
+</shortcuts>

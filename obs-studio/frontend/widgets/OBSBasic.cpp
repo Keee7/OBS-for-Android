@@ -35,6 +35,8 @@
 #include "OBSAndroidPermissions.hpp"
 #include "OBSAndroidUsb.hpp" // USB host bridge registration (logcat tag OBS-usb)
 #include "OBSAndroidNdi.hpp" // NDI output and runtime install menu
+#include "OBSAndroidPluginManager.hpp" // Third-party plugin import & boot health monitor
+#include <utility/OBSAndroidPluginStore.hpp>
 #include <QDir>
 #include <QJniEnvironment>
 #include <QListView> // Touch target sizing: list row height
@@ -1401,6 +1403,9 @@ void OBSBasic::OBSInit()
 	OBSAndroidRegisterCodecQuery();
 #endif
 	App()->loadAppModules();
+#ifdef __ANDROID__
+	OBSAndroidPlugin::markAndroidPluginSceneInit();
+#endif
 
 #ifdef BROWSER_AVAILABLE
 	cef = obs_browser_init_panel();
@@ -1783,6 +1788,9 @@ void OBSBasic::OBSInit()
 #endif
 
 	App()->handlePluginLoadState();
+#ifdef __ANDROID__
+	obsAndroidPluginAttachBootHealthMonitor(this);
+#endif
 }
 
 void OBSBasic::OnFirstLoad()

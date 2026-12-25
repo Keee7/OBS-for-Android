@@ -77,6 +77,16 @@ struct CaptureSources {
 	bool microphone = false;
 };
 
+static bool collectActiveExtraOutput(void *data, obs_output_t *output)
+{
+	auto *active = static_cast<bool *>(data);
+	if (output && obs_output_active(output)) {
+		*active = true;
+		return false;
+	}
+	return true;
+}
+
 static bool collectCaptureSource(void *data, obs_source_t *source)
 {
 	auto *sources = static_cast<CaptureSources *>(data);
@@ -198,6 +208,15 @@ bool obsAndroidKeepAliveSetRunning(bool running, const char *state, bool &captur
 	CaptureSources sources;
 	obs_enum_sources(collectCaptureSource, &sources);
 	captureActive = sources.camera || sources.microphone;
+	if (!running) {
+		bool extraOutputActive = false;
+		obs_enum_outputs(collectActiveExtraOutput, &extraOutputActive);
+		if (extraOutputActive) {
+			running = true;
+			state = "running";
+			captureActive = true;
+		}
+	}
 	return applyKeepAlive(running, state, sources, actionFlags);
 }
 

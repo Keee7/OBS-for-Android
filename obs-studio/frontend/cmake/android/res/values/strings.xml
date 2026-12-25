@@ -30,4 +30,6 @@
     <string name="obs_floating_short_resume">Resume</string>
     <string name="obs_floating_short_replay">Replay</string>
     <string name="obs_floating_short_home">OBS</string>
+    <string name="obs_shortcut_safe_mode_short">Safe Mode</string>
+    <string name="obs_shortcut_safe_mode_long">Launch OBS in Safe Mode</string>
 </resources>
