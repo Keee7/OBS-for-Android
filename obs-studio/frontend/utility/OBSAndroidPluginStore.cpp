@@ -178,6 +178,63 @@ fs::path Store::dataDir(const std::string &module, const std::string &revision) 
 	return revisionDir(module, revision) / "data";
 }
 
+fs::path Store::currentModuleLink(const std::string &module) const
+{
+	return rootDir_ / "current" / module;
+}
+
+fs::path Store::stableDataDir(const std::string &module, const std::string &revision) const
+{
+#ifndef _WIN32
+	const fs::path link = currentModuleLink(module);
+	std::error_code ec;
+	if (fs::is_symlink(link, ec) && fs::is_directory(link / "data", ec))
+		return link / "data";
+#endif
+	return dataDir(module, revision);
+}
+
+void Store::syncCurrentSymlinks(const PluginIndex &active) const
+{
+#ifndef _WIN32
+	const fs::path curRoot = rootDir_ / "current";
+	std::error_code ec;
+	fs::create_directories(curRoot, ec);
+	if (ec)
+		return;
+
+	/* Update/create stable symlinks for active modules: current/<mod> -> ../store/<mod>/<rev>. */
+	for (const auto &[mod, rec] : active.plugins) {
+		if (!isValidModuleName(mod) || rec.revision.empty())
+			continue;
+		const fs::path linkPath = curRoot / mod;
+		const fs::path tmpLink = curRoot / (".tmp-" + mod);
+		const fs::path relTarget = fs::path("..") / "store" / mod / rec.revision;
+		fs::remove(tmpLink, ec);
+		ec.clear();
+		fs::create_directory_symlink(relTarget, tmpLink, ec);
+		if (ec) {
+			fs::remove(tmpLink, ec);
+			continue;
+		}
+		fs::rename(tmpLink, linkPath, ec);
+		if (ec)
+			fs::remove(tmpLink, ec);
+	}
+
+	/* Remove stale symlinks for uninstalled modules. */
+	for (const auto &entry : fs::directory_iterator(curRoot, ec)) {
+		const std::string name = entry.path().filename().string();
+		if (active.plugins.count(name) == 0) {
+			std::error_code rmEc;
+			fs::remove(entry.path(), rmEc);
+		}
+	}
+#else
+	(void)active;
+#endif
+}
+
 bool Store::ensureLayout() const
 {
 	if (rootDir_.empty())
@@ -456,6 +513,7 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 
 	/* Only enter active boot tracking when there is at least one enabled user plugin. */
 	const PluginIndex effective = loadActiveIndex();
+	syncCurrentSymlinks(effective);
 	const bool hasEnabledUserPlugins = std::any_of(
 		effective.plugins.begin(), effective.plugins.end(),
 		[](const auto &kv) { return kv.second.enabled; });

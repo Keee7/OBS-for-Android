@@ -82,7 +82,7 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 
 			const std::filesystem::path binDir = store.binaryDir(moduleName, rec.revision);
 			const std::filesystem::path binFile = store.binaryFile(moduleName, rec.revision);
-			const std::filesystem::path dataDir = store.dataDir(moduleName, rec.revision);
+			const std::filesystem::path dataDir = store.stableDataDir(moduleName, rec.revision);
 			if (!std::filesystem::is_regular_file(binFile)) {
 				blog(LOG_WARNING, "[android] Missing binary for user plugin '%s': %s",
 				     moduleName.c_str(), binFile.string().c_str());

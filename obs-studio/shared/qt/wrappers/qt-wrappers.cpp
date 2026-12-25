@@ -27,6 +27,7 @@
 #include <QKeyEvent>
 #include <QFileDialog>
 #ifdef __ANDROID__
+#include "android-bundled-file-picker.hpp"
 #include <QUrl>
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -513,7 +514,15 @@ QString SaveFile(QWidget *parent, QString title, QString path, QString extension
 QString OpenFile(QWidget *parent, QString title, QString path, QString extensions)
 {
 #ifdef __ANDROID__
-	const QUrl file = QFileDialog::getOpenFileUrl(parent, title, androidStartUrl(path), extensions);
+	QStringList picked;
+	const AndroidPrivatePickResult pickRes =
+		androidPickPrivateAssetFiles(parent, title, path, extensions, false, picked);
+	if (pickRes == AndroidPrivatePickResult::Selected)
+		return picked.isEmpty() ? QString() : picked.first();
+	if (pickRes == AndroidPrivatePickResult::Cancelled)
+		return QString();
+	const QUrl startUrl = (pickRes == AndroidPrivatePickResult::FallbackToExternal) ? QUrl() : androidStartUrl(path);
+	const QUrl file = QFileDialog::getOpenFileUrl(parent, title, startUrl, extensions);
 	return androidUrlToPath(file);
 #else
 	QString file = QFileDialog::getOpenFileName(parent, title, path, extensions);
@@ -525,7 +534,15 @@ QString OpenFile(QWidget *parent, QString title, QString path, QString extension
 QStringList OpenFiles(QWidget *parent, QString title, QString path, QString extensions)
 {
 #ifdef __ANDROID__
-	const QList<QUrl> urls = QFileDialog::getOpenFileUrls(parent, title, androidStartUrl(path), extensions);
+	QStringList picked;
+	const AndroidPrivatePickResult pickRes =
+		androidPickPrivateAssetFiles(parent, title, path, extensions, true, picked);
+	if (pickRes == AndroidPrivatePickResult::Selected)
+		return picked;
+	if (pickRes == AndroidPrivatePickResult::Cancelled)
+		return {};
+	const QUrl startUrl = (pickRes == AndroidPrivatePickResult::FallbackToExternal) ? QUrl() : androidStartUrl(path);
+	const QList<QUrl> urls = QFileDialog::getOpenFileUrls(parent, title, startUrl, extensions);
 	QStringList files;
 	files.reserve(urls.size());
 	for (const QUrl &url : urls) {

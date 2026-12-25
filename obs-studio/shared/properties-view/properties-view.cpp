@@ -1893,9 +1893,16 @@ bool WidgetInfo::PathChanged(const char *setting)
 	QLineEdit *edit = static_cast<QLineEdit *>(widget);
 
 	QString startDir = edit->text();
+#ifdef __ANDROID__
+	if (startDir.isEmpty() ||
+	    (default_path && *default_path && startDir.startsWith(QLatin1String("content://")))) {
+		startDir = default_path;
+	}
+#else
 	if (startDir.isEmpty()) {
 		startDir = default_path;
 	}
+#endif
 
 	QString path;
 

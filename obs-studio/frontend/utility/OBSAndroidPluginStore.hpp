@@ -100,6 +100,9 @@ public:
 	std::filesystem::path binaryDir(const std::string &module, const std::string &revision) const;
 	std::filesystem::path binaryFile(const std::string &module, const std::string &revision) const;
 	std::filesystem::path dataDir(const std::string &module, const std::string &revision) const;
+	std::filesystem::path currentModuleLink(const std::string &module) const;
+	std::filesystem::path stableDataDir(const std::string &module, const std::string &revision) const;
+	void syncCurrentSymlinks(const PluginIndex &active) const;
 
 	bool ensureLayout() const;
 
