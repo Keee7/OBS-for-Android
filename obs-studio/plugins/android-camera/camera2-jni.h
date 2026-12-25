@@ -18,6 +18,16 @@ extern "C" {
 #define CAM_PATH_HIGH_SPEED  (1u << 2)
 #define CAM_PATH_CPU_YUV     (1u << 3)
 
+/* HDR capability bitmask & dynamic range enum kept in sync with ObsCameraHost.java. */
+#define CAM_HDR_HLG10 (1u << 0)
+#define CAM_HDR_HDR10 (1u << 1)
+
+enum camera2_dynamic_range {
+	CAM_DR_SDR = 0,
+	CAM_DR_HLG10 = 1,
+	CAM_DR_HDR10 = 2,
+};
+
 enum camera2_session_state {
 	CAM_SESSION_STARTING = 0,
 	CAM_SESSION_RETRY = 1,
@@ -33,6 +43,7 @@ struct camera2_device_info {
 	bool logical_multi;
 	float zoom_min;
 	float zoom_max;
+	uint32_t hdr_mask;
 };
 
 struct camera2_mode {
@@ -53,7 +64,7 @@ bool camera2_jni_ready(void);
 int camera2_jni_list_cameras(struct camera2_device_info *out, int max_cameras);
 bool camera2_jni_get_modes(const char *camera_id, struct camera2_mode_table *out);
 int64_t camera2_jni_start_session(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi,
-				  bool high_speed, bool fps_is_session_key, float zoom_ratio);
+				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range);
 void camera2_jni_stop_session(int64_t session_id, const char *reason);
 enum camera2_session_state camera2_jni_get_session_state(int64_t session_id, char *err_buf, size_t err_sz);
 void camera2_jni_set_zoom(int64_t session_id, float zoom_ratio);

@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.DynamicRangeProfiles;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -52,6 +53,14 @@ public final class ObsCameraHost {
     public static final int PATH_HIGH_SPEED = 1 << 2;
     public static final int PATH_CPU_YUV = 1 << 3;
 
+    // HDR capability bitmask & dynamic range enum kept in sync with camera2-jni.h
+    public static final int HDR_HLG10 = 1 << 0;
+    public static final int HDR_HDR10 = 1 << 1;
+
+    public static final int DR_SDR = 0;
+    public static final int DR_HLG10 = 1;
+    public static final int DR_HDR10 = 2;
+
     // Keep these values in sync with camera2_session_state.
     private static final int STARTING = 0;
     private static final int CAPTURING = 3;
@@ -83,6 +92,7 @@ public final class ObsCameraHost {
         final int fpsHi;
         final boolean highSpeed;
         final boolean fpsIsSessionKey;
+        final int dynamicRange;
         final Object lock = new Object();
 
         Surface surface;
@@ -94,7 +104,7 @@ public final class ObsCameraHost {
         volatile String error = "";
 
         SessionState(long id, CameraManager manager, String cameraId, Surface surface, int fpsLo, int fpsHi,
-                boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio) {
+                boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange) {
             this.id = id;
             this.manager = manager;
             this.cameraId = cameraId;
@@ -104,6 +114,7 @@ public final class ObsCameraHost {
             this.highSpeed = highSpeed;
             this.fpsIsSessionKey = fpsIsSessionKey;
             this.zoomRatio = zoomRatio > 0.0f ? zoomRatio : 1.0f;
+            this.dynamicRange = dynamicRange;
         }
     }
 
@@ -195,7 +206,7 @@ public final class ObsCameraHost {
 
     /**
      * Enumerates available cameras via Java CameraManager (cached until camera ID list changes).
-     * Each entry is formatted as: id\tfacing\torientation\tfocal35mm\tlogicalMulti\tzoomMin\tzoomMax
+     * Each entry is formatted as: id\tfacing\torientation\tfocal35mm\tlogicalMulti\tzoomMin\tzoomMax\thdrMask
      * Returns null if CameraManager cannot be queried.
      */
     public static String[] listCameras(Context ctx) {
@@ -225,6 +236,7 @@ public final class ObsCameraHost {
                 int logicalMulti = 0;
                 float zoomMin = 1.0f;
                 float zoomMax = 1.0f;
+                int hdrMask = 0;
                 try {
                     final CameraCharacteristics chars = manager.getCameraCharacteristics(id);
                     final Integer facingVal = chars.get(CameraCharacteristics.LENS_FACING);
@@ -244,12 +256,31 @@ public final class ObsCameraHost {
                             focal35mm = (int) Math.round((double) focals[0] * 43.2666 / diag);
                         }
                     }
+                    boolean hasTenBit = false;
                     final int[] caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
                     if (caps != null) {
                         for (int cap : caps) {
                             if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
                                 logicalMulti = 1;
-                                break;
+                            }
+                            if (Build.VERSION.SDK_INT >= 33
+                                    && cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT) {
+                                hasTenBit = true;
+                            }
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= 33 && hasTenBit) {
+                        final DynamicRangeProfiles drp =
+                                chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES);
+                        if (drp != null) {
+                            final java.util.Set<Long> supported = drp.getSupportedProfiles();
+                            if (supported != null) {
+                                if (supported.contains(DynamicRangeProfiles.HLG10)) {
+                                    hdrMask |= HDR_HLG10;
+                                }
+                                if (supported.contains(DynamicRangeProfiles.HDR10)) {
+                                    hdrMask |= HDR_HDR10;
+                                }
                             }
                         }
                     }
@@ -264,8 +295,8 @@ public final class ObsCameraHost {
                 } catch (Throwable t) {
                     Log.w(TAG, "listCameras(" + id + ") characteristics failed: " + t.getMessage());
                 }
-                out[i] = String.format(Locale.US, "%s\t%d\t%d\t%d\t%d\t%.4f\t%.4f",
-                        id, facing, orientation, focal35mm, logicalMulti, zoomMin, zoomMax);
+                out[i] = String.format(Locale.US, "%s\t%d\t%d\t%d\t%d\t%.4f\t%.4f\t%d",
+                        id, facing, orientation, focal35mm, logicalMulti, zoomMin, zoomMax, hdrMask);
             }
             synchronized (CACHE_LOCK) {
                 sLastRawIds = ids;
@@ -492,6 +523,12 @@ public final class ObsCameraHost {
         }
     }
 
+    private static String dynamicRangeName(int dr) {
+        if (dr == DR_HLG10) return "HLG10";
+        if (dr == DR_HDR10) return "HDR10";
+        return "SDR";
+    }
+
     /**
      * Starts an asynchronous capture session (regular or constrained high-speed) for one source.
      * Returns a positive session ID immediately without blocking the caller, or 0 on invalid arguments.
@@ -499,7 +536,7 @@ public final class ObsCameraHost {
      */
     @SuppressLint("MissingPermission")
     public static long start(Context ctx, String cameraId, Surface surface, int fpsLo, int fpsHi,
-            boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio) {
+            boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange) {
         if (ctx == null || cameraId == null || cameraId.isEmpty() || surface == null || !surface.isValid()) {
             Log.w(TAG, "start rejected: invalid arguments (ctx/cameraId/surface)");
             return 0L;
@@ -513,6 +550,7 @@ public final class ObsCameraHost {
             Log.w(TAG, "start rejected: invalid fps range " + fpsLo + "-" + fpsHi);
             return 0L;
         }
+        final int effectiveDr = (highSpeed || Build.VERSION.SDK_INT < 33) ? DR_SDR : dynamicRange;
 
         final CameraManager manager = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
         if (manager == null) {
@@ -523,7 +561,7 @@ public final class ObsCameraHost {
         final Handler handler = ensureHandler();
         final long id = NEXT_ID.incrementAndGet();
         final SessionState st = new SessionState(
-                id, manager, cameraId, surface, fpsLo, fpsHi, highSpeed, fpsIsSessionKey, zoomRatio);
+                id, manager, cameraId, surface, fpsLo, fpsHi, highSpeed, fpsIsSessionKey, zoomRatio, effectiveDr);
         SESSIONS.put(id, st);
 
         if (!handler.post(() -> startOnHandler(st, handler))) {
@@ -623,6 +661,12 @@ public final class ObsCameraHost {
         final Executor executor = handler::post;
         try {
             final OutputConfiguration outCfg = new OutputConfiguration(surface);
+            if (Build.VERSION.SDK_INT >= 33 && !st.highSpeed && st.dynamicRange != DR_SDR) {
+                final long profile = (st.dynamicRange == DR_HDR10)
+                        ? DynamicRangeProfiles.HDR10
+                        : DynamicRangeProfiles.HLG10;
+                outCfg.setDynamicRangeProfile(profile);
+            }
             final int sessionType = st.highSpeed
                     ? SessionConfiguration.SESSION_HIGH_SPEED
                     : SessionConfiguration.SESSION_REGULAR;
@@ -661,7 +705,8 @@ public final class ObsCameraHost {
                                 }
                                 Log.i(TAG, "session#" + st.id + (st.highSpeed ? " high-speed" : " regular")
                                         + " capture started: camera=" + st.cameraId
-                                        + " fps=" + st.fpsLo + "-" + st.fpsHi);
+                                        + " fps=" + st.fpsLo + "-" + st.fpsHi
+                                        + " dr=" + dynamicRangeName(st.dynamicRange));
                             } catch (CameraAccessException | RuntimeException e) {
                                 failSession(st, failureForRequest(e),
                                         "repeating(" + st.fpsLo + "-" + st.fpsHi + ") threw: " + e.getMessage());

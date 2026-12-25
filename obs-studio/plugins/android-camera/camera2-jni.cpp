@@ -82,7 +82,7 @@ struct CameraHost {
 		};
 		list_cameras = method("listCameras", "(Landroid/content/Context;)[Ljava/lang/String;");
 		get_modes = method("getCameraModes", "(Landroid/content/Context;Ljava/lang/String;)[I");
-		start = method("start", "(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;IIZZF)J");
+		start = method("start", "(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;IIZZFI)J");
 		stop = method("stop", "(JLjava/lang/String;)V");
 		get_state = method("getState", "(J)I");
 		last_error = method("lastError", "(J)Ljava/lang/String;");
@@ -157,7 +157,7 @@ static float parse_ascii_float(const char *s, float fallback)
 
 static bool parse_camera_line(const char *line, struct camera2_device_info *info)
 {
-	const char *fields[7];
+	const char *fields[8] = {nullptr};
 	const char *p = line;
 	for (int f = 0; f < 6; f++) {
 		const char *tab = strchr(p, '\t');
@@ -167,6 +167,9 @@ static bool parse_camera_line(const char *line, struct camera2_device_info *info
 		p = tab + 1;
 	}
 	fields[6] = p;
+	const char *tab7 = strchr(p, '\t');
+	if (tab7)
+		fields[7] = tab7 + 1;
 
 	const size_t id_len = (size_t)(strchr(fields[0], '\t') - fields[0]);
 	if (id_len == 0)
@@ -181,6 +184,7 @@ static bool parse_camera_line(const char *line, struct camera2_device_info *info
 	info->logical_multi = strtol(fields[4], NULL, 10) != 0;
 	info->zoom_min = parse_ascii_float(fields[5], 1.0f);
 	info->zoom_max = parse_ascii_float(fields[6], 1.0f);
+	info->hdr_mask = fields[7] ? (uint32_t)strtoul(fields[7], NULL, 10) : 0u;
 	return true;
 }
 
@@ -269,7 +273,7 @@ bool camera2_jni_get_modes(const char *camera_id, camera2_mode_table *out)
 }
 
 int64_t camera2_jni_start_session(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi,
-				  bool high_speed, bool fps_is_session_key, float zoom_ratio)
+				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range)
 {
 	if (!camera_id || !*camera_id || !native_window)
 		return 0;
@@ -291,12 +295,13 @@ int64_t camera2_jni_start_session(const char *camera_id, void *native_window, in
 	jlong session = env->CallStaticLongMethod(host->cls.value, host->start, env.context(), id, surface,
 						 static_cast<jint>(fps_lo), static_cast<jint>(fps_hi),
 						 static_cast<jboolean>(high_speed), static_cast<jboolean>(fps_is_session_key),
-						 static_cast<jfloat>(zoom_ratio));
+						 static_cast<jfloat>(zoom_ratio), static_cast<jint>(dynamic_range));
 	if (env.failed())
 		session = 0;
 	if (session <= 0) {
-		blog(LOG_WARNING, "android-camera: 相机启动被拒（id='%s' fps=%d-%d hs=%d）", camera_id,
-		     static_cast<int>(fps_lo), static_cast<int>(fps_hi), static_cast<int>(high_speed));
+		blog(LOG_WARNING, "android-camera: 相机启动被拒（id='%s' fps=%d-%d hs=%d dr=%d）", camera_id,
+		     static_cast<int>(fps_lo), static_cast<int>(fps_hi), static_cast<int>(high_speed),
+		     static_cast<int>(dynamic_range));
 		env->CallVoidMethod(surface, host->surface_release);
 		env.failed();
 	}

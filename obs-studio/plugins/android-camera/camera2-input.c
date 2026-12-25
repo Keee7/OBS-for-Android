@@ -63,6 +63,7 @@ struct camera2_info {
 	bool logical_multi;
 	float zoom_min;
 	float zoom_max;
+	uint32_t hdr_mask;
 };
 
 struct camera2_stream {
@@ -73,6 +74,7 @@ struct camera2_stream {
 	bool high_speed_mode;
 	int64_t session_id;
 	int32_t gpu_format;
+	int32_t dynamic_range;
 
 	int32_t width, height;
 	int32_t fps_lo, fps_hi;
@@ -89,6 +91,8 @@ struct camera2_source {
 	volatile long color_space_pref;
 	volatile long color_range_pref;
 	volatile long gpu_passthrough_pref;
+	volatile long dynamic_range_pref;
+	volatile long hdr_disabled;
 	volatile long high_speed_disabled;
 	float zoom_ratio_pref;
 	uint8_t *chroma;
@@ -111,6 +115,11 @@ struct camera2_source {
 	uint32_t gpu_height;
 	uint32_t gpu_tex_width;
 	uint32_t gpu_tex_height;
+	enum gs_color_format gpu_tex_format;
+	enum gs_android_external_color_mode gpu_color_mode;
+	enum gs_color_space gpu_color_space;
+	int32_t gpu_dynamic_range;
+	bool gpu_hdr_logged;
 	uint64_t gpu_last_render_ns;
 	bool gpu_external_stale;
 	volatile long gpu_active;
@@ -217,10 +226,11 @@ static int enum_cameras(struct camera2_info *out, int max)
 		c->logical_multi = raw[i].logical_multi;
 		c->zoom_min = raw[i].zoom_min;
 		c->zoom_max = raw[i].zoom_max;
+		c->hdr_mask = raw[i].hdr_mask;
 		blog(LOG_INFO,
-		     "android-camera: 相机[%d] id='%s'，%s（LENS_FACING=%d），等效=%dmm，多摄=%d，变焦=%.2fx-%.2fx，传感器方向=%d°",
+		     "android-camera: 相机[%d] id='%s'，%s（LENS_FACING=%d），等效=%dmm，多摄=%d，变焦=%.2fx-%.2fx，HDR=0x%x，传感器方向=%d°",
 		     i, c->id, facing_name(c->facing), c->facing, c->focal_35mm, c->logical_multi ? 1 : 0,
-		     c->zoom_min, c->zoom_max, c->orientation);
+		     c->zoom_min, c->zoom_max, (unsigned)c->hdr_mask, c->orientation);
 	}
 	return n;
 }
@@ -260,6 +270,39 @@ static void set_error_key(struct camera2_source *c, const char *key, const char 
 	char buf[512];
 	format_locale_args(buf, sizeof(buf), key, args, nargs);
 	set_error_text(c, buf);
+}
+
+static const char *dynamic_range_name(int32_t dr)
+{
+	switch (dr) {
+	case CAM_DR_HLG10:
+		return "HLG10";
+	case CAM_DR_HDR10:
+		return "HDR10";
+	default:
+		return "SDR";
+	}
+}
+
+static bool camera_supports_dynamic_range(uint32_t hdr_mask, int32_t dr)
+{
+	if (dr == CAM_DR_HLG10)
+		return (hdr_mask & CAM_HDR_HLG10) != 0;
+	if (dr == CAM_DR_HDR10)
+		return (hdr_mask & CAM_HDR_HDR10) != 0;
+	return true;
+}
+
+static int32_t resolve_dynamic_range(const struct camera2_source *c, uint32_t hdr_mask, bool gpu_allowed,
+				     int32_t pref_dr)
+{
+	if (!gpu_allowed || pref_dr == CAM_DR_SDR)
+		return CAM_DR_SDR;
+	if (c && os_atomic_load_long(&c->hdr_disabled))
+		return CAM_DR_SDR;
+	if (!camera_supports_dynamic_range(hdr_mask, pref_dr))
+		return CAM_DR_SDR;
+	return pref_dr;
 }
 
 static uint32_t compute_allowed_path_mask(bool gpu_allowed, bool allow_high_speed)
@@ -919,10 +962,15 @@ static void close_capture_locked(struct camera2_source *c, const char *why)
 	s->gpu_window = NULL;
 	s->gpu_mode = false;
 	s->gpu_format = 0;
+	s->dynamic_range = CAM_DR_SDR;
 	c->gpu_image = NULL;
 	os_atomic_set_long(&c->gpu_received_frame, 0);
 	c->gpu_width = 0;
 	c->gpu_height = 0;
+	c->gpu_color_mode = GS_ANDROID_EXT_COLOR_SRGB;
+	c->gpu_color_space = GS_CS_SRGB;
+	c->gpu_dynamic_range = CAM_DR_SDR;
+	c->gpu_hdr_logged = false;
 	c->gpu_last_render_ns = 0;
 	if (c->gpu_external)
 		c->gpu_external_stale = true;
@@ -976,10 +1024,23 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	}
 
 	const bool gpu_allowed = allow_gpu && should_use_gpu_passthrough(c);
-	const bool allow_high_speed = gpu_allowed && !os_atomic_load_long(&c->high_speed_disabled);
-	const uint32_t allowed_mask = compute_allowed_path_mask(gpu_allowed, allow_high_speed);
-	const struct camera2_resolved_mode plan =
+	int32_t eff_dr = resolve_dynamic_range(c, cam.hdr_mask, gpu_allowed,
+					       (int32_t)os_atomic_load_long(&c->dynamic_range_pref));
+	const bool allow_high_speed = gpu_allowed && (eff_dr == CAM_DR_SDR) && !os_atomic_load_long(&c->high_speed_disabled);
+	uint32_t allowed_mask = (eff_dr != CAM_DR_SDR) ? CAM_PATH_GPU_PRIVATE
+						       : compute_allowed_path_mask(gpu_allowed, allow_high_speed);
+	struct camera2_resolved_mode plan =
 		resolve_capture_mode(&tbl, allowed_mask, c->cap_w_pref, c->cap_h_pref, c->fps_lo_pref, c->fps_hi_pref);
+	if (eff_dr != CAM_DR_SDR && (plan.width <= 0 || plan.height <= 0 || plan.active_path == 0)) {
+		blog(LOG_WARNING,
+		     "android-camera: 相机 '%s' 无可用 GPU PRIVATE 档位用于 %s，回退 SDR",
+		     cam.id, dynamic_range_name(eff_dr));
+		eff_dr = CAM_DR_SDR;
+		allowed_mask = compute_allowed_path_mask(gpu_allowed,
+							 gpu_allowed && !os_atomic_load_long(&c->high_speed_disabled));
+		plan = resolve_capture_mode(&tbl, allowed_mask, c->cap_w_pref, c->cap_h_pref, c->fps_lo_pref,
+					    c->fps_hi_pref);
+	}
 	const int32_t w = plan.width, h = plan.height;
 	if (w <= 0 || h <= 0 || plan.active_path == 0) {
 		const char *args[] = {cam.id};
@@ -1044,12 +1105,28 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			s->gpu_window = win;
 			s->gpu_mode = true;
 			s->gpu_format = fmt;
+			s->dynamic_range = eff_dr;
 			c->gpu_width = (uint32_t)w;
 			c->gpu_height = (uint32_t)h;
 			c->gpu_image = NULL;
+			c->gpu_dynamic_range = eff_dr;
+			c->gpu_hdr_logged = false;
+			if (eff_dr == CAM_DR_HLG10) {
+				c->gpu_color_mode = GS_ANDROID_EXT_COLOR_HLG_16F;
+				c->gpu_color_space = GS_CS_709_EXTENDED;
+			} else if (eff_dr == CAM_DR_HDR10) {
+				c->gpu_color_mode = GS_ANDROID_EXT_COLOR_PQ_16F;
+				c->gpu_color_space = GS_CS_709_EXTENDED;
+			} else {
+				c->gpu_color_mode = GS_ANDROID_EXT_COLOR_SRGB;
+				c->gpu_color_space = GS_CS_SRGB;
+			}
 			c->gpu_last_render_ns = os_gettime_ns();
 			pthread_mutex_unlock(&c->gpu_mx);
 			target_window = win;
+		} else if (eff_dr != CAM_DR_SDR) {
+			os_atomic_set_long(&c->hdr_disabled, 1);
+			return open_capture_locked(c, allow_gpu);
 		} else if (use_high_speed) {
 			os_atomic_set_long(&c->high_speed_disabled, 1);
 			return open_capture_locked(c, allow_gpu);
@@ -1086,8 +1163,17 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 	}
 
 	const int64_t sid = camera2_jni_start_session(cam.raw, target_window, flo, fhi, use_high_speed,
-						      tbl.fps_is_session_key, can_zoom ? eff_zoom : 1.0f);
+						      tbl.fps_is_session_key, can_zoom ? eff_zoom : 1.0f,
+						      s->gpu_mode ? eff_dr : CAM_DR_SDR);
 	if (sid <= 0) {
+		if (s->gpu_mode && eff_dr != CAM_DR_SDR) {
+			blog(LOG_WARNING,
+			     "android-camera: HDR 会话（%s %dx%d @ %d-%d fps）启动失败，回退 SDR",
+			     dynamic_range_name(eff_dr), (int)w, (int)h, (int)flo, (int)fhi);
+			os_atomic_set_long(&c->hdr_disabled, 1);
+			close_capture_locked(c, "HDR会话失败回退SDR");
+			return open_capture_locked(c, allow_gpu);
+		}
 		if (use_high_speed) {
 			blog(LOG_WARNING,
 			     "android-camera: 高速会话（%dx%d @ %d-%d fps）启动失败，回退普通采集会话", (int)w,
@@ -1154,10 +1240,11 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 			 tbl.fps_is_session_key ? "会话参数 + 重复请求" : "只重复请求");
 
 	blog(LOG_INFO,
-	     "android-camera: 源 '%s' 开始采集 —— 会话=#%lld 路径=%s 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
+	     "android-camera: 源 '%s' 开始采集 —— 会话=#%lld 路径=%s 动态范围=%s 相机='%s' %s 转角=%d° 尺寸=%dx%d 帧率=%s "
 	     "格式=%s 缓冲 maxImages=%d 画面旋转=%d°",
 	     obs_source_get_name(c->source), (long long)sid,
-	     use_high_speed ? "GPU直通(高速)" : (s->gpu_mode ? "GPU直通" : "CPU转换"), cam.id,
+	     use_high_speed ? "GPU直通(高速)" : (s->gpu_mode ? "GPU直通" : "CPU转换"),
+	     dynamic_range_name(s->gpu_mode ? eff_dr : CAM_DR_SDR), cam.id,
 	     facing_name(cam.facing), cam.orientation, (int) w, (int) h, fps_text,
 	     s->gpu_mode ? gpu_format_name(s->gpu_format) : "YUV_420_888", MAX_IMAGES, c->rotation);
 
@@ -1219,7 +1306,11 @@ static void close_capture(struct camera2_source *c, const char *why)
 static void recover_capture(struct camera2_source *c, uint64_t now, bool output_failed, const char *why)
 {
 	pthread_mutex_lock(&c->mtx);
-	if (output_failed && c->s.high_speed_mode) {
+	if (output_failed && c->s.gpu_mode && c->s.dynamic_range != CAM_DR_SDR) {
+		blog(LOG_WARNING, "android-camera: %s 输出失败，自动回退 SDR",
+		     dynamic_range_name(c->s.dynamic_range));
+		os_atomic_set_long(&c->hdr_disabled, 1);
+	} else if (output_failed && c->s.high_speed_mode) {
 		os_atomic_set_long(&c->high_speed_disabled, 1);
 	} else if (output_failed && c->s.gpu_mode) {
 		os_atomic_set_long(&c->gpu_disabled, 1);
@@ -1259,6 +1350,114 @@ static uint32_t camera2_get_height(void *data)
 	return camera2_get_dim(data, true);
 }
 
+static void draw_camera_gpu_texture(gs_texture_t *tex, uint32_t width, uint32_t height,
+				    enum gs_color_space source_space, long rot)
+{
+	if (!tex || !width || !height)
+		return;
+	const enum gs_color_space current_space = gs_get_color_space();
+	const char *tech_name = "Draw";
+	float multiplier = 1.0f;
+	bool linear_srgb = false;
+
+	switch (source_space) {
+	case GS_CS_SRGB:
+		linear_srgb = (current_space != GS_CS_SRGB);
+		if (current_space == GS_CS_709_SCRGB) {
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+		}
+		break;
+	case GS_CS_SRGB_16F:
+		if (current_space == GS_CS_SRGB) {
+			linear_srgb = true;
+		} else if (current_space == GS_CS_709_SCRGB) {
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+		}
+		break;
+	case GS_CS_709_EXTENDED:
+		switch (current_space) {
+		case GS_CS_SRGB:
+		case GS_CS_SRGB_16F:
+			tech_name = "DrawTonemap";
+			linear_srgb = true;
+			break;
+		case GS_CS_709_SCRGB:
+			tech_name = "DrawMultiply";
+			multiplier = obs_get_video_sdr_white_level() / 80.0f;
+			break;
+		case GS_CS_709_EXTENDED:
+			break;
+		}
+		break;
+	case GS_CS_709_SCRGB:
+		switch (current_space) {
+		case GS_CS_SRGB:
+		case GS_CS_SRGB_16F:
+			tech_name = "DrawMultiplyTonemap";
+			multiplier = 80.0f / obs_get_video_sdr_white_level();
+			linear_srgb = true;
+			break;
+		case GS_CS_709_EXTENDED:
+			tech_name = "DrawMultiply";
+			multiplier = 80.0f / obs_get_video_sdr_white_level();
+			break;
+		case GS_CS_709_SCRGB:
+			break;
+		}
+		break;
+	}
+
+	const bool prev_linear = gs_set_linear_srgb(linear_srgb);
+	if (rot) {
+		float tx = 0.0f, ty = 0.0f;
+		switch (rot) {
+		case 90:
+			ty = (float)width;
+			break;
+		case 270:
+			tx = (float)height;
+			break;
+		case 180:
+			tx = (float)width;
+			ty = (float)height;
+			break;
+		}
+		gs_matrix_push();
+		gs_matrix_translate3f(tx, ty, 0.0f);
+		gs_matrix_rotaa4f(0.0f, 0.0f, -1.0f, RAD((float)rot));
+	}
+	gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *mult_param = gs_effect_get_param_by_name(draw, "multiplier");
+	if (mult_param)
+		gs_effect_set_float(mult_param, multiplier);
+	while (gs_effect_loop(draw, tech_name))
+		obs_source_draw(tex, 0, 0, width, height, false);
+	if (rot)
+		gs_matrix_pop();
+	gs_set_linear_srgb(prev_linear);
+}
+
+static enum gs_color_space camera2_get_color_space(void *data, size_t count,
+						   const enum gs_color_space *preferred_spaces)
+{
+	struct camera2_source *c = data;
+	enum gs_color_space src_space = GS_CS_SRGB;
+	if (os_atomic_load_long(&c->gpu_active)) {
+		pthread_mutex_lock(&c->gpu_mx);
+		src_space = c->gpu_color_space;
+		pthread_mutex_unlock(&c->gpu_mx);
+	}
+	enum gs_color_space space = src_space;
+	for (size_t i = 0; i < count; ++i) {
+		space = preferred_spaces[i];
+		if (space == src_space)
+			break;
+	}
+	return space;
+}
+
 static void camera2_video_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
@@ -1273,6 +1472,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 			c->gpu_image = NULL;
 			c->gpu_tex_width = 0;
 			c->gpu_tex_height = 0;
+			c->gpu_tex_format = GS_UNKNOWN;
 			c->gpu_external_stale = false;
 		}
 		pthread_mutex_unlock(&c->gpu_mx);
@@ -1285,10 +1485,11 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 
 	const uint64_t now_ns = os_gettime_ns();
 	bool gpu_failed = false;
+	bool hdr_failed = false;
 	bool first_frame = false;
 	bool log_milestone = false;
 	uint64_t milestone_num = 0;
-	int32_t log_iw = 0, log_ih = 0, log_fmt = 0;
+	int32_t log_iw = 0, log_ih = 0, log_fmt = 0, log_dr = CAM_DR_SDR;
 	uint32_t log_vw = 0, log_vh = 0;
 	AImageCropRect log_crop = {0};
 	bool log_had_acq_fence = false;
@@ -1303,6 +1504,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 		c->gpu_image = NULL;
 		c->gpu_tex_width = 0;
 		c->gpu_tex_height = 0;
+		c->gpu_tex_format = GS_UNKNOWN;
 		c->gpu_external_stale = false;
 	}
 
@@ -1344,16 +1546,25 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 			}
 			const uint32_t vis_w = (uint32_t)(crop.right - crop.left);
 			const uint32_t vis_h = (uint32_t)(crop.bottom - crop.top);
+			const enum gs_color_format desired_format =
+				(c->gpu_color_mode == GS_ANDROID_EXT_COLOR_SRGB) ? GS_RGBA : GS_RGBA16F;
 
-			if (c->gpu_external && (c->gpu_tex_width != vis_w || c->gpu_tex_height != vis_h)) {
+			if (c->gpu_external && (c->gpu_tex_width != vis_w || c->gpu_tex_height != vis_h ||
+						c->gpu_tex_format != desired_format)) {
 				gs_android_external_texture_t *replacement =
-					gs_android_external_texture_create(vis_w, vis_h);
+					gs_android_external_texture_create_ex(vis_w, vis_h, desired_format);
 				if (replacement) {
 					gs_android_external_texture_destroy(c->gpu_external);
 					c->gpu_external = replacement;
 					c->gpu_image = NULL;
 					c->gpu_tex_width = vis_w;
 					c->gpu_tex_height = vis_h;
+					c->gpu_tex_format = desired_format;
+				} else if (desired_format == GS_RGBA16F) {
+					blog(LOG_WARNING,
+					     "android-camera: GPU 直通创建 16F HDR 外部纹理(%ux%u)失败，回退 SDR",
+					     vis_w, vis_h);
+					hdr_failed = true;
 				} else {
 					blog(LOG_WARNING,
 					     "android-camera: GPU 直通调整外部纹理尺寸(%ux%u)失败，回退 CPU 路径",
@@ -1362,19 +1573,55 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 				}
 			}
 
-			if (!gpu_failed && !c->gpu_external) {
-				c->gpu_external = gs_android_external_texture_create(vis_w, vis_h);
+			if (!gpu_failed && !hdr_failed && !c->gpu_external) {
+				c->gpu_external = gs_android_external_texture_create_ex(vis_w, vis_h, desired_format);
 				c->gpu_tex_width = c->gpu_external ? vis_w : 0;
 				c->gpu_tex_height = c->gpu_external ? vis_h : 0;
+				c->gpu_tex_format = c->gpu_external ? desired_format : GS_UNKNOWN;
 				if (!c->gpu_external) {
-					blog(LOG_WARNING,
-					     "android-camera: GPU 直通创建外部纹理(%ux%u)失败，回退 CPU 路径", vis_w,
-					     vis_h);
-					gpu_failed = true;
+					if (desired_format == GS_RGBA16F) {
+						blog(LOG_WARNING,
+						     "android-camera: GPU 直通创建 16F HDR 外部纹理(%ux%u)失败，回退 SDR",
+						     vis_w, vis_h);
+						hdr_failed = true;
+					} else {
+						blog(LOG_WARNING,
+						     "android-camera: GPU 直通创建外部纹理(%ux%u)失败，回退 CPU 路径",
+						     vis_w, vis_h);
+						gpu_failed = true;
+					}
 				}
 			}
 
-			if (!gpu_failed && c->gpu_external) {
+			if (!gpu_failed && !hdr_failed && c->gpu_external && desired_format == GS_RGBA16F) {
+				const float sdr_white = obs_get_video_sdr_white_level();
+				const float hdr_peak = obs_get_video_hdr_nominal_peak_level();
+				float hlg_peak = hdr_peak > 1000.0f ? 1000.0f : hdr_peak;
+				if (hlg_peak < 1.0f)
+					hlg_peak = 1000.0f;
+				const float max_nits =
+					(c->gpu_color_mode == GS_ANDROID_EXT_COLOR_HLG_16F) ? hlg_peak : 10000.0f;
+				const float max_over_sdr =
+					(sdr_white > 0.0f) ? (max_nits / sdr_white) : (max_nits / 300.0f);
+				const float hlg_exp = 0.2f + (0.42f * log10f(hlg_peak / 1000.0f));
+				gs_android_external_texture_set_color_params(
+					c->gpu_external, c->gpu_color_mode, max_over_sdr, hlg_exp, 0.0f, hdr_peak);
+				if (!c->gpu_hdr_logged) {
+					c->gpu_hdr_logged = true;
+					AHardwareBuffer_Desc desc = {0};
+					AHardwareBuffer_describe(hb, &desc);
+					int32_t ds = ADATASPACE_UNKNOWN;
+					media_status_t ds_st = AMEDIA_ERROR_UNSUPPORTED;
+					if (get_image_dataspace)
+						ds_st = get_image_dataspace(new_img, &ds);
+					blog(LOG_INFO,
+					     "android-camera: 10-bit HDR GPU 管线已激活：dr=%s mode=%d %ux%u buf_fmt=%u img_ds=0x%x(st=%d) sdr_white=%.0f hdr_peak=%.0f",
+					     dynamic_range_name(c->gpu_dynamic_range), (int)c->gpu_color_mode, vis_w,
+					     vis_h, desc.format, (unsigned int)ds, (int)ds_st, sdr_white, hdr_peak);
+				}
+			}
+
+			if (!gpu_failed && !hdr_failed && c->gpu_external) {
 				const float u0 = (float)crop.left / (float)iw;
 				const float du = (float)vis_w / (float)iw;
 				const float v0 = (float)crop.top / (float)ih;
@@ -1406,9 +1653,15 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 						log_vh = vis_h;
 						log_crop = crop;
 						log_fmt = c->s.gpu_format;
+						log_dr = c->gpu_dynamic_range;
 						log_had_acq_fence = in_fence >= 0;
 						log_had_rel_fence = release_fence_fd >= 0;
 					}
+				} else if (desired_format == GS_RGBA16F) {
+					blog(LOG_WARNING,
+					     "android-camera: HDR GPU 直通 OES->2D 渲染失败（buf=%dx%d vis=%ux%u had_fence=%s），回退 SDR",
+					     iw, ih, vis_w, vis_h, in_fence >= 0 ? "yes" : "no");
+					hdr_failed = true;
 				} else {
 					blog(LOG_WARNING,
 					     "android-camera: GPU 直通 OES->2D 渲染失败（buf=%dx%d vis=%ux%u had_fence=%s），回退 CPU 路径",
@@ -1417,7 +1670,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 				}
 				AImage_deleteAsync(new_img, release_fence_fd);
 				new_img = NULL;
-			} else if (!gpu_failed) {
+			} else if (!gpu_failed && !hdr_failed) {
 				blog(LOG_WARNING,
 				     "android-camera: GPU 直通导入 AHardwareBuffer 失败（buf=%dx%d vis=%ux%u），回退 CPU 路径",
 				     iw, ih, vis_w, vis_h);
@@ -1436,7 +1689,11 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 		}
 	}
 
-	if (gpu_failed) {
+	if (hdr_failed) {
+		os_atomic_set_long(&c->hdr_disabled, 1);
+		os_atomic_set_long(&c->gpu_active, 0);
+		os_atomic_set_long(&c->gpu_fallback_pending, 1);
+	} else if (gpu_failed) {
 		os_atomic_set_long(&c->gpu_disabled, 1);
 		os_atomic_set_long(&c->gpu_active, 0);
 		os_atomic_set_long(&c->gpu_fallback_pending, 1);
@@ -1445,6 +1702,7 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 	gs_texture_t *tex = c->gpu_image;
 	const uint32_t draw_w = c->gpu_tex_width;
 	const uint32_t draw_h = c->gpu_tex_height;
+	const enum gs_color_space draw_cs = c->gpu_color_space;
 	pthread_mutex_unlock(&c->gpu_mx);
 
 	if (first_frame)
@@ -1453,39 +1711,15 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
 	const long rot = os_atomic_load_long(&c->rotation_atomic);
 	if (log_milestone) {
 		blog(LOG_INFO,
-		     "android-camera: 第 %llu 帧（GPU直通，输出=%ux%u，原始=%dx%d，裁剪=(%d,%d,%d,%d)，格式=%s，acquire_fence=%s，release_fence=%s，画面旋转=%ld°）",
-		     (unsigned long long)milestone_num, draw_w ? draw_w : log_vw, draw_h ? draw_h : log_vh, log_iw,
-		     log_ih, log_crop.left, log_crop.top, log_crop.right, log_crop.bottom, gpu_format_name(log_fmt),
-		     log_had_acq_fence ? "yes" : "no", log_had_rel_fence ? "yes" : "no", rot);
+		     "android-camera: 第 %llu 帧（GPU直通/%s，输出=%ux%u，原始=%dx%d，裁剪=(%d,%d,%d,%d)，格式=%s，acquire_fence=%s，release_fence=%s，画面旋转=%ld°）",
+		     (unsigned long long)milestone_num, dynamic_range_name(log_dr), draw_w ? draw_w : log_vw,
+		     draw_h ? draw_h : log_vh, log_iw, log_ih, log_crop.left, log_crop.top, log_crop.right,
+		     log_crop.bottom, gpu_format_name(log_fmt), log_had_acq_fence ? "yes" : "no",
+		     log_had_rel_fence ? "yes" : "no", rot);
 	}
 
-	if (tex && draw_w && draw_h) {
-		const bool prev_linear = gs_set_linear_srgb(false);
-		if (rot) {
-			float tx = 0.0f, ty = 0.0f;
-			switch (rot) {
-			case 90:
-				ty = (float)draw_w;
-				break;
-			case 270:
-				tx = (float)draw_h;
-				break;
-			case 180:
-				tx = (float)draw_w;
-				ty = (float)draw_h;
-				break;
-			}
-			gs_matrix_push();
-			gs_matrix_translate3f(tx, ty, 0.0f);
-			gs_matrix_rotaa4f(0.0f, 0.0f, -1.0f, RAD((float)rot));
-		}
-		gs_effect_t *draw = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-		while (gs_effect_loop(draw, "Draw"))
-			obs_source_draw(tex, 0, 0, draw_w, draw_h, false);
-		if (rot)
-			gs_matrix_pop();
-		gs_set_linear_srgb(prev_linear);
-	}
+	if (tex && draw_w && draw_h)
+		draw_camera_gpu_texture(tex, draw_w, draw_h, draw_cs, rot);
 }
 
 /* ---------------------------- 生命周期 ---------------------------- */
@@ -1632,6 +1866,7 @@ static void camera2_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "camera_id", "");
 	obs_data_set_default_bool(settings, "gpu_passthrough", true);
+	obs_data_set_default_int(settings, "dynamic_range", CAM_DR_SDR);
 	obs_data_set_default_int(settings, "colorspace", VIDEO_CS_DEFAULT);
 	obs_data_set_default_int(settings, "color_range", VIDEO_RANGE_DEFAULT);
 	/* d 腿：这两把都是**串**而不是拆成四个 int —— 属性下拉是一把 key 对一个控件，而串本身人眼可读
@@ -1647,6 +1882,10 @@ static void camera2_load_settings(struct camera2_source *data, obs_data_t *setti
 	scrub_id(data->camera_id, sizeof(data->camera_id), obs_data_get_string(settings, "camera_id"));
 
 	os_atomic_set_long(&data->gpu_passthrough_pref, obs_data_get_bool(settings, "gpu_passthrough") ? 1 : 0);
+
+	const long long dr = obs_data_get_int(settings, "dynamic_range");
+	os_atomic_set_long(&data->dynamic_range_pref,
+			   (dr == CAM_DR_HLG10 || dr == CAM_DR_HDR10) ? (long)dr : CAM_DR_SDR);
 
 	const long long cs = obs_data_get_int(settings, "colorspace");
 	os_atomic_set_long(&data->color_space_pref, cs == VIDEO_CS_601 || cs == VIDEO_CS_709 ? (long)cs : VIDEO_CS_DEFAULT);
@@ -1684,6 +1923,9 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 	pthread_once(&image_dataspace_once, load_image_dataspace);
 	struct camera2_source *data = bzalloc(sizeof(*data));
 	data->source = source;
+	data->gpu_tex_format = GS_UNKNOWN;
+	data->gpu_color_mode = GS_ANDROID_EXT_COLOR_SRGB;
+	data->gpu_color_space = GS_CS_SRGB;
 	/* 不用 PTHREAD_MUTEX_INITIALIZER 赋初值：那是 windows 的 pthread 移植层
 	 * 过不了初始化器（threading.h 就是为这件事提供 init_value 的）。 */
 	pthread_mutex_init_value(&data->mtx);
@@ -1724,6 +1966,7 @@ static void camera2_destroy(void *data)
 	c->gpu_image = NULL;
 	c->gpu_tex_width = 0;
 	c->gpu_tex_height = 0;
+	c->gpu_tex_format = GS_UNKNOWN;
 	c->gpu_external_stale = false;
 	pthread_mutex_unlock(&c->gpu_mx);
 	if (ext)
@@ -1796,6 +2039,7 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const int32_t old_flo = c->fps_lo_pref, old_fhi = c->fps_hi_pref;
 	const int old_rotation = c->rotation;
 	const float old_zoom = c->zoom_ratio_pref;
+	const long old_dr = os_atomic_load_long(&c->dynamic_range_pref);
 	const bool was_gpu = os_atomic_load_long(&c->gpu_active) != 0;
 
 	memcpy(old_id, c->camera_id, sizeof(old_id));
@@ -1810,31 +2054,36 @@ static void camera2_update(void *data, obs_data_t *settings)
 	const bool size_changed = old_w != c->cap_w_pref || old_h != c->cap_h_pref;
 	const bool fps_changed = old_flo != c->fps_lo_pref || old_fhi != c->fps_hi_pref;
 	const bool zoom_changed = fabsf(old_zoom - c->zoom_ratio_pref) > 0.001f;
+	const long new_dr = os_atomic_load_long(&c->dynamic_range_pref);
+	const bool dr_changed = old_dr != new_dr;
 
 	if (id_changed || size_changed)
 		os_atomic_set_long(&c->gpu_disabled, 0);
 	if (id_changed || size_changed || fps_changed)
 		os_atomic_set_long(&c->high_speed_disabled, 0);
+	if (id_changed || size_changed || fps_changed || dr_changed)
+		os_atomic_set_long(&c->hdr_disabled, 0);
 
 	const bool is_open = capture_is_open(c);
 	const bool want_gpu = is_open ? stream_wants_gpu_passthrough(c) : should_use_gpu_passthrough(c);
 	const bool mode_changed = is_open && (want_gpu != was_gpu);
 
-	if (!id_changed && !size_changed && !fps_changed && !mode_changed) {
+	if (!id_changed && !size_changed && !fps_changed && !mode_changed && !dr_changed) {
 		if (zoom_changed && capture_is_open(c))
 			apply_live_zoom(c);
 		return; // 旋转、变焦以及 CPU 路径下的色彩偏好调整不重建会话
 	}
 
 	/* 换相机要换那台独占设备，换尺寸要重配流（reader 和 session 都是按尺寸建的），换帧率虽然在
-	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上，切换 GPU 直通/CPU 路径也需要重配
-	 * AImageReader —— 并成一条"拆了重开"，日志里那句变了什么写全，别只报相机名。 */
+	 * 重复请求里就能改、但**会话参数**只有重开会话才谈得上，切换 GPU 直通/CPU 路径或 HDR 动态范围
+	 * 也需要重配会话 —— 并成一条"拆了重开"，日志里那句变了什么写全，别只报相机名。 */
 	blog(LOG_INFO,
 	     "android-camera: 采集配置已变更：相机 '%s'->'%s'，分辨率 %dx%d->%dx%d，帧率 %d-%d->%d-%d，"
-	     "GPU直通 %s->%s（0/空 = 自动）",
+	     "GPU直通 %s->%s，动态范围 %s->%s（0/空 = 自动）",
 	     old_id, c->camera_id, (int) old_w, (int) old_h, (int) c->cap_w_pref,
 	     (int) c->cap_h_pref, (int) old_flo, (int) old_fhi, (int) c->fps_lo_pref, (int) c->fps_hi_pref,
-	     was_gpu ? "开" : "关", want_gpu ? "开" : "关");
+	     was_gpu ? "开" : "关", want_gpu ? "开" : "关",
+	     dynamic_range_name((int32_t)old_dr), dynamic_range_name((int32_t)new_dr));
 
 	/* 换相机 = 换独占设备，只能拆了重开；正在采集才要重开，没 activate 的时候留着不动，
 	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
@@ -1891,11 +2140,12 @@ static void keep_camera_mode_selection(obs_property_t *list, const char *value)
 static void populate_camera_cap_props(obs_properties_t *props, struct camera2_source *c, obs_data_t *settings,
 				      const char *camera_id, int32_t want_w, int32_t want_h,
 				      int32_t want_lo, int32_t want_hi, bool gpu_enabled, long color_space,
-				      long color_range)
+				      long color_range, int32_t want_dr)
 {
 	obs_property_t *sizes = obs_properties_get(props, "cap_size");
 	obs_property_t *fpsl = obs_properties_get(props, "fps");
 	obs_property_t *zoom = obs_properties_get(props, "zoom_ratio");
+	obs_property_t *dr_prop = obs_properties_get(props, "dynamic_range");
 	if (!sizes || !fpsl)
 		return;
 
@@ -1904,6 +2154,7 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 
 	struct camera2_mode_table tbl;
 	struct camera2_info sel;
+	memset(&sel, 0, sizeof(sel));
 	bool have_sel = false;
 	bool have_modes = false;
 	if (choose_camera(camera_id, &sel, NULL)) {
@@ -1913,15 +2164,37 @@ static void populate_camera_cap_props(obs_properties_t *props, struct camera2_so
 			obs_data_set_string(settings, "camera_id", sel.id);
 	}
 	const bool gpu_allowed = can_use_gpu_passthrough(c, gpu_enabled, color_space, color_range);
+	const int32_t eff_dr = resolve_dynamic_range(NULL, have_sel ? sel.hdr_mask : 0u, gpu_allowed, want_dr);
 	bool high_speed_failed = c && os_atomic_load_long(&c->high_speed_disabled) != 0;
 	if (have_sel && c && pthread_mutex_trylock(&c->mtx) == 0) {
 		high_speed_failed = (strcmp(c->s.camera_id, sel.raw) == 0) && high_speed_failed;
 		pthread_mutex_unlock(&c->mtx);
 	}
-	const uint32_t ui_mask = compute_allowed_path_mask(gpu_allowed, gpu_allowed && !high_speed_failed);
+	const uint32_t ui_mask = (eff_dr != CAM_DR_SDR)
+					 ? CAM_PATH_GPU_PRIVATE
+					 : compute_allowed_path_mask(gpu_allowed, gpu_allowed && !high_speed_failed);
 	const struct camera2_resolved_mode plan =
 		have_modes ? resolve_capture_mode(&tbl, ui_mask, want_w, want_h, want_lo, want_hi)
 			   : (struct camera2_resolved_mode){0};
+
+	if (dr_prop) {
+		const bool has_hdr = have_sel && sel.hdr_mask != 0;
+		obs_property_list_clear(dr_prop);
+		obs_property_list_add_int(dr_prop, obs_module_text("DynamicRange.SDR"), CAM_DR_SDR);
+		if (have_sel && (sel.hdr_mask & CAM_HDR_HLG10)) {
+			const size_t idx =
+				obs_property_list_add_int(dr_prop, obs_module_text("DynamicRange.HLG10"), CAM_DR_HLG10);
+			if (!gpu_allowed)
+				obs_property_list_item_disable(dr_prop, idx, true);
+		}
+		if (have_sel && (sel.hdr_mask & CAM_HDR_HDR10)) {
+			const size_t idx =
+				obs_property_list_add_int(dr_prop, obs_module_text("DynamicRange.HDR10"), CAM_DR_HDR10);
+			if (!gpu_allowed)
+				obs_property_list_item_disable(dr_prop, idx, true);
+		}
+		obs_property_set_visible(dr_prop, has_hdr);
+	}
 
 	if (zoom) {
 		const bool can_zoom = have_sel && sel.zoom_max > sel.zoom_min + 0.01f;
@@ -2024,7 +2297,8 @@ static bool on_camera_prop_modified(void *priv, obs_properties_t *props, obs_pro
 	const bool gpu_enabled = obs_data_get_bool(settings, "gpu_passthrough");
 
 	populate_camera_cap_props(props, c, settings, cam_id, cw, ch, flo, fhi, gpu_enabled,
-				  obs_data_get_int(settings, "colorspace"), obs_data_get_int(settings, "color_range"));
+				  obs_data_get_int(settings, "colorspace"), obs_data_get_int(settings, "color_range"),
+				  (int32_t)obs_data_get_int(settings, "dynamic_range"));
 	return true;
 }
 
@@ -2095,6 +2369,11 @@ static obs_properties_t *camera2_properties(void *data)
 	obs_property_set_long_description(gpu, obs_module_text("GpuPassthrough.Description"));
 	obs_property_set_modified_callback2(gpu, on_camera_prop_modified, c);
 
+	obs_property_t *dr_prop = obs_properties_add_list(props, "dynamic_range", obs_module_text("DynamicRange"),
+							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_set_long_description(dr_prop, obs_module_text("DynamicRange.Description"));
+	obs_property_set_modified_callback2(dr_prop, on_camera_prop_modified, c);
+
 	obs_property_t *zoom = obs_properties_add_float_slider(props, "zoom_ratio", obs_module_text("ZoomRatio"), 1.0,
 							       1.0, 0.05);
 	obs_property_set_long_description(zoom, obs_module_text("ZoomRatio.Description"));
@@ -2105,7 +2384,8 @@ static obs_properties_t *camera2_properties(void *data)
 				  c ? c->fps_lo_pref : DEFAULT_TARGET_FPS, c ? c->fps_hi_pref : DEFAULT_TARGET_FPS,
 				  c ? (os_atomic_load_long(&c->gpu_passthrough_pref) != 0) : true,
 				  c ? os_atomic_load_long(&c->color_space_pref) : VIDEO_CS_DEFAULT,
-				  c ? os_atomic_load_long(&c->color_range_pref) : VIDEO_RANGE_DEFAULT);
+				  c ? os_atomic_load_long(&c->color_range_pref) : VIDEO_RANGE_DEFAULT,
+				  c ? (int32_t)os_atomic_load_long(&c->dynamic_range_pref) : CAM_DR_SDR);
 	if (live)
 		obs_data_release(live);
 
@@ -2129,7 +2409,7 @@ static obs_properties_t *camera2_properties(void *data)
 		char asked_fps[128];
 		char err_copy[512];
 		bool is_capturing = false;
-		int32_t snap_w = 0, snap_h = 0, snap_flo = 0, snap_fhi = 0;
+		int32_t snap_w = 0, snap_h = 0, snap_flo = 0, snap_fhi = 0, snap_dr = CAM_DR_SDR;
 
 		pthread_mutex_lock(&c->mtx);
 		is_capturing = (c->s.img.reader || c->s.gpu_reader) && c->s.session_id > 0;
@@ -2137,6 +2417,7 @@ static obs_properties_t *camera2_properties(void *data)
 		snap_h = c->s.height;
 		snap_flo = c->s.fps_lo;
 		snap_fhi = c->s.fps_hi;
+		snap_dr = c->s.gpu_mode ? c->s.dynamic_range : CAM_DR_SDR;
 		pthread_mutex_unlock(&c->mtx);
 
 		get_error_text(c, err_copy, sizeof(err_copy));
@@ -2145,12 +2426,22 @@ static obs_properties_t *camera2_properties(void *data)
 
 		const char *mode_text = os_atomic_load_long(&c->gpu_active) ? obs_module_text("Mode.Gpu")
 									    : obs_module_text("Mode.Cpu");
-		if (snap_fhi > 0)
-			snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s", (int) snap_flo, (int) snap_fhi,
-				 mode_text);
-		else
-			snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
-				 mode_text);
+		const char *dr_suffix = (snap_dr != CAM_DR_SDR) ? dynamic_range_name(snap_dr) : NULL;
+		if (snap_fhi > 0) {
+			if (dr_suffix)
+				snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s · %s", (int)snap_flo,
+					 (int)snap_fhi, mode_text, dr_suffix);
+			else
+				snprintf(asked_fps, sizeof(asked_fps), "%d-%dfps · %s", (int)snap_flo, (int)snap_fhi,
+					 mode_text);
+		} else {
+			if (dr_suffix)
+				snprintf(asked_fps, sizeof(asked_fps), "%s · %s · %s",
+					 obs_module_text("State.DefaultFps"), mode_text, dr_suffix);
+			else
+				snprintf(asked_fps, sizeof(asked_fps), "%s · %s", obs_module_text("State.DefaultFps"),
+					 mode_text);
+		}
 		if (is_capturing) {
 			char wb[16], hb[16], fob[24], fdb[24];
 			snprintf(wb, sizeof(wb), "%d", (int) snap_w);
@@ -2190,6 +2481,7 @@ struct obs_source_info camera2_input_info = {
 	/* f 腿的驱动：交还/重开/失联重建/GPU回退全在这一拍里（见 camera2_video_tick 上面那三条规矩）。 */
 	.video_tick = camera2_video_tick,
 	.video_render = camera2_video_render,
+	.video_get_color_space = camera2_get_color_space,
 	.get_width = camera2_get_width,
 	.get_height = camera2_get_height,
 	.update = camera2_update,
