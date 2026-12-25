@@ -1,0 +1,351 @@
+{
+  "abi_version": 1,
+  "ndk_major": 30,
+  "min_sdk": 29,
+  "arch": "arm64-v8a",
+  "sonames": {
+    "libobs": "liblibobs.so",
+    "frontend_api": "libobs-frontend-api.so"
+  },
+  "allowed_dt_needed": [
+    "liblibobs.so",
+    "libobs-frontend-api.so",
+    "libc++_shared.so",
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "liblog.so",
+    "libz.so",
+    "libGLESv2.so",
+    "libGLESv3.so",
+    "libEGL.so",
+    "libandroid.so",
+    "libmediandk.so",
+    "libaaudio.so",
+    "libcamera2ndk.so",
+    "libjnigraphics.so",
+    "libnativewindow.so",
+    "libOpenSLES.so"
+  ],
+  "allowed_frontend_api_symbols": [
+    "obs_frontend_add_canvas",
+    "obs_frontend_add_event_callback",
+    "obs_frontend_add_preload_callback",
+    "obs_frontend_add_save_callback",
+    "obs_frontend_add_scene_collection",
+    "obs_frontend_add_tools_menu_item",
+    "obs_frontend_add_undo_redo_action",
+    "obs_frontend_can_paste_sceneitem",
+    "obs_frontend_copy_sceneitem",
+    "obs_frontend_create_profile",
+    "obs_frontend_defer_save_begin",
+    "obs_frontend_defer_save_end",
+    "obs_frontend_delete_profile",
+    "obs_frontend_duplicate_profile",
+    "obs_frontend_get_app_config",
+    "obs_frontend_get_canvases",
+    "obs_frontend_get_current_preview_scene",
+    "obs_frontend_get_current_profile",
+    "obs_frontend_get_current_profile_path",
+    "obs_frontend_get_current_record_output_path",
+    "obs_frontend_get_current_scene",
+    "obs_frontend_get_current_scene_collection",
+    "obs_frontend_get_current_transition",
+    "obs_frontend_get_last_recording",
+    "obs_frontend_get_last_replay",
+    "obs_frontend_get_last_screenshot",
+    "obs_frontend_get_locale_string",
+    "obs_frontend_get_profile_config",
+    "obs_frontend_get_profiles",
+    "obs_frontend_get_recording_output",
+    "obs_frontend_get_replay_buffer_output",
+    "obs_frontend_get_scene_collections",
+    "obs_frontend_get_scene_names",
+    "obs_frontend_get_scenes",
+    "obs_frontend_get_streaming_output",
+    "obs_frontend_get_streaming_service",
+    "obs_frontend_get_tbar_position",
+    "obs_frontend_get_transition_duration",
+    "obs_frontend_get_transitions",
+    "obs_frontend_get_user_config",
+    "obs_frontend_is_safe_mode_enabled",
+    "obs_frontend_is_theme_dark",
+    "obs_frontend_paste_sceneitem",
+    "obs_frontend_preview_enabled",
+    "obs_frontend_preview_program_mode_active",
+    "obs_frontend_preview_program_trigger_transition",
+    "obs_frontend_recording_active",
+    "obs_frontend_recording_add_chapter",
+    "obs_frontend_recording_pause",
+    "obs_frontend_recording_paused",
+    "obs_frontend_recording_split_file",
+    "obs_frontend_recording_start",
+    "obs_frontend_recording_stop",
+    "obs_frontend_release_tbar",
+    "obs_frontend_remove_canvas",
+    "obs_frontend_remove_event_callback",
+    "obs_frontend_remove_preload_callback",
+    "obs_frontend_remove_save_callback",
+    "obs_frontend_replay_buffer_active",
+    "obs_frontend_replay_buffer_save",
+    "obs_frontend_replay_buffer_start",
+    "obs_frontend_replay_buffer_stop",
+    "obs_frontend_reset_video",
+    "obs_frontend_save",
+    "obs_frontend_save_streaming_service",
+    "obs_frontend_set_current_preview_scene",
+    "obs_frontend_set_current_profile",
+    "obs_frontend_set_current_scene",
+    "obs_frontend_set_current_scene_collection",
+    "obs_frontend_set_current_transition",
+    "obs_frontend_set_preview_enabled",
+    "obs_frontend_set_preview_program_mode",
+    "obs_frontend_set_streaming_service",
+    "obs_frontend_set_tbar_position",
+    "obs_frontend_set_transition_duration",
+    "obs_frontend_streaming_active",
+    "obs_frontend_streaming_start",
+    "obs_frontend_streaming_stop",
+    "obs_frontend_take_screenshot",
+    "obs_frontend_take_source_screenshot"
+  ],
+  "required_libobs_exports": [
+    "obs_android_host_plugin_abi_version",
+    "obs_android_get_java_vm",
+    "obs_android_get_app_context",
+    "obs_android_storage_open",
+    "obs_register_source_s",
+    "obs_register_encoder_s",
+    "obs_register_output_s",
+    "obs_register_service_s",
+    "obs_find_module_file",
+    "obs_properties_create"
+  ],
+  "struct_layouts": {
+    "struct obs_source_frame": {
+      "size": 248,
+      "offsets": {
+        "data": 0,
+        "linesize": 64,
+        "width": 96,
+        "height": 100,
+        "timestamp": 104,
+        "format": 112,
+        "color_matrix": 116,
+        "full_range": 180,
+        "max_luminance": 182,
+        "flip": 208,
+        "flags": 209,
+        "trc": 210,
+        "refs": 216,
+        "prev_frame": 224,
+        "android_ahb": 232,
+        "android_ahb_fence_fd": 240
+      }
+    },
+    "struct obs_source_frame2": {
+      "size": 216,
+      "offsets": {
+        "data": 0,
+        "linesize": 64,
+        "width": 96,
+        "height": 100,
+        "timestamp": 104,
+        "format": 112,
+        "range": 116,
+        "color_matrix": 120,
+        "flip": 208,
+        "flags": 209,
+        "trc": 210
+      }
+    },
+    "struct obs_source_audio": {
+      "size": 88,
+      "offsets": {
+        "data": 0,
+        "frames": 64,
+        "speakers": 68,
+        "format": 72,
+        "samples_per_sec": 76,
+        "timestamp": 80
+      }
+    },
+    "struct obs_audio_data": {
+      "size": 80,
+      "offsets": {
+        "data": 0,
+        "frames": 64,
+        "timestamp": 72
+      }
+    },
+    "struct obs_source_info": {
+      "size": 424,
+      "offsets": {
+        "id": 0,
+        "type": 8,
+        "output_flags": 12,
+        "get_name": 16,
+        "create": 24,
+        "destroy": 32,
+        "get_width": 40,
+        "get_height": 48,
+        "get_defaults": 56,
+        "get_properties": 64,
+        "update": 72,
+        "video_tick": 112,
+        "video_render": 120,
+        "filter_video": 128,
+        "filter_audio": 136,
+        "icon_type": 288,
+        "version": 368
+      }
+    },
+    "struct obs_encoder_info": {
+      "size": 200,
+      "offsets": {
+        "id": 0,
+        "type": 8,
+        "codec": 16,
+        "get_name": 24,
+        "create": 32,
+        "destroy": 40,
+        "encode": 48,
+        "get_frame_size": 56,
+        "get_defaults": 64,
+        "get_properties": 72,
+        "update": 80,
+        "get_extra_data": 88,
+        "get_sei_data": 96,
+        "get_audio_info": 104,
+        "get_video_info": 112,
+        "caps": 136,
+        "encode_texture": 160,
+        "encode_texture2": 168
+      }
+    },
+    "struct encoder_texture": {
+      "size": 48,
+      "offsets": {
+        "handle": 0,
+        "tex": 8,
+        "android_backlogged_repeat": 40,
+        "android_dropped_overload": 41
+      }
+    },
+    "struct encoder_packet": {
+      "size": 88,
+      "offsets": {
+        "data": 0,
+        "size": 8,
+        "pts": 16,
+        "dts": 24,
+        "timebase_num": 32,
+        "timebase_den": 36,
+        "type": 40,
+        "keyframe": 44,
+        "dts_usec": 48,
+        "sys_dts_usec": 56,
+        "priority": 64,
+        "drop_priority": 68,
+        "track_idx": 72,
+        "encoder": 80
+      }
+    },
+    "struct obs_output_info": {
+      "size": 192,
+      "offsets": {
+        "id": 0,
+        "flags": 8,
+        "get_name": 16,
+        "create": 24,
+        "destroy": 32,
+        "start": 40,
+        "stop": 48,
+        "raw_video": 56,
+        "raw_audio": 64,
+        "encoded_packet": 72,
+        "update": 80,
+        "get_defaults": 88,
+        "get_properties": 96,
+        "encoded_video_codecs": 160,
+        "encoded_audio_codecs": 168,
+        "protocols": 184
+      }
+    },
+    "struct obs_service_info": {
+      "size": 216,
+      "offsets": {
+        "id": 0,
+        "get_name": 8,
+        "create": 16,
+        "destroy": 24,
+        "get_defaults": 56,
+        "get_properties": 64,
+        "update": 48,
+        "get_url": 80,
+        "get_key": 88,
+        "get_protocol": 184
+      }
+    },
+    "struct obs_video_info": {
+      "size": 56,
+      "offsets": {
+        "graphics_module": 0,
+        "fps_num": 8,
+        "fps_den": 12,
+        "base_width": 16,
+        "base_height": 20,
+        "output_width": 24,
+        "output_height": 28,
+        "output_format": 32,
+        "adapter": 36,
+        "gpu_conversion": 40,
+        "colorspace": 44,
+        "range": 48,
+        "scale_type": 52
+      }
+    },
+    "struct obs_audio_info": {
+      "size": 8,
+      "offsets": {
+        "samples_per_sec": 0,
+        "speakers": 4
+      }
+    },
+    "struct obs_frontend_source_list": {
+      "size": 24,
+      "offsets": {
+        "sources": 0
+      }
+    },
+    "struct obs_frontend_canvas_list": {
+      "size": 24,
+      "offsets": {
+        "canvases": 0
+      }
+    },
+    "struct obs_android_plugin_abi_note_desc": {
+      "size": 32,
+      "offsets": {
+        "magic": 0,
+        "struct_version": 4,
+        "abi_version": 8,
+        "tier": 12,
+        "ndk_major": 16,
+        "min_sdk": 20,
+        "libobs_api_ver": 24,
+        "reserved": 28
+      }
+    },
+    "struct obs_android_plugin_abi_elf_note": {
+      "size": 60,
+      "offsets": {
+        "namesz": 0,
+        "descsz": 4,
+        "type": 8,
+        "name": 12,
+        "desc": 28
+      }
+    }
+  }
+}

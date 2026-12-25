@@ -15,6 +15,7 @@ from zipfile import BadZipFile, ZipFile
 REQUIRED = {
     'libobs_arm64-v8a.so': set(),
     'liblibobs.so': {'obs_android_get_java_vm', 'obs_android_set_java_vm',
+                     'obs_android_host_plugin_abi_version',
                      'obs_source_draw_async_frame', 'obs_android_screen_request_consent',
                      'obs_android_storage_open', 'obs_android_set_storage_open',
                      'gs_android_encoder_surface_create',
@@ -54,7 +55,8 @@ CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/st
            b'Lcom/obsproject/studio/ObsProjectionSession;',
            b'Lcom/obsproject/studio/ObsCameraHost;',
            b'Lcom/obsproject/studio/ObsForegroundService;', b'Lcom/obsproject/studio/ObsFloatingControlsHost;',
-           b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
+           b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;',
+           b'Lcom/obsproject/studio/ObsPluginInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
 QUICK_CONTROL_DEX_SYMBOLS = (
     b'nativeOnNotificationAction', b'setNativeActionReady', b'setQuickActionsEnabled',
     b'setAppForeground', b'needsRetry', b'postBackgroundAlert',

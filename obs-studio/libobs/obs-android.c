@@ -20,6 +20,7 @@
 #include "obsconfig.h"
 
 #include "obs-android.h"
+#include "obs-android-plugin-abi.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -597,3 +598,8 @@ void obs_android_set_java_vm(void *vm) { android_java_vm = vm; }
 void *obs_android_get_java_vm(void) { return android_java_vm; }
 void obs_android_set_app_context(void *app_context) { android_app_context = app_context; }
 void *obs_android_get_app_context(void) { return android_app_context; }
+
+uint32_t obs_android_host_plugin_abi_version(void)
+{
+	return OBS_ANDROID_PLUGIN_ABI_VERSION;
+}

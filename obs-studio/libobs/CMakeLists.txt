@@ -384,7 +384,7 @@ elseif(OS_MACOS)
 endif()
 
 if(OS_ANDROID)
-  list(APPEND public_headers obs-android.h)
+  list(APPEND public_headers obs-android.h obs-android-plugin-abi.h)
 endif()
 
 if(ENABLE_HEVC)
