@@ -737,6 +737,10 @@ void obs_source_frame_init(struct obs_source_frame *frame, enum video_format for
 		frame->data[i] = vid_frame.data[i];
 		frame->linesize[i] = vid_frame.linesize[i];
 	}
+#ifdef __ANDROID__
+	frame->android_ahb = NULL;
+	frame->android_ahb_fence_fd = -1;
+#endif
 }
 
 static inline void obs_source_frame_decref(struct obs_source_frame *frame)
@@ -4085,6 +4089,9 @@ void obs_source_output_video2(obs_source_t *source, const struct obs_source_fram
 	}
 
 	struct obs_source_frame new_frame = {0};
+#ifdef __ANDROID__
+	new_frame.android_ahb_fence_fd = -1;
+#endif
 	enum video_range_type range = resolve_video_range(frame->format, frame->range);
 
 	for (size_t i = 0; i < MAX_AV_PLANES; i++) {
@@ -4368,6 +4375,9 @@ void obs_source_preload_video2(obs_source_t *source, const struct obs_source_fra
 	}
 
 	struct obs_source_frame new_frame = {0};
+#ifdef __ANDROID__
+	new_frame.android_ahb_fence_fd = -1;
+#endif
 	enum video_range_type range = resolve_video_range(frame->format, frame->range);
 
 	for (size_t i = 0; i < MAX_AV_PLANES; i++) {
@@ -4466,6 +4476,9 @@ void obs_source_set_video_frame2(obs_source_t *source, const struct obs_source_f
 	}
 
 	struct obs_source_frame new_frame = {0};
+#ifdef __ANDROID__
+	new_frame.android_ahb_fence_fd = -1;
+#endif
 	enum video_range_type range = resolve_video_range(frame->format, frame->range);
 
 	for (size_t i = 0; i < MAX_AV_PLANES; i++) {
