@@ -124,7 +124,8 @@ public:
 
 	/* Boot lifecycle & crash recovery.
 	 * Freezes the boot-loaded index snapshot; Safe Mode never promotes LKG. */
-	BootRecoveryResult prepareBootBeforePluginLoad(bool alreadySafeMode);
+	BootRecoveryResult prepareBootBeforePluginLoad(bool alreadySafeMode, uint32_t hostAbi = kHostAbiVersion,
+						       std::string_view hostQtVersion = {});
 	const PluginIndex &frozenBootIndex() const { return bootFrozenIndex_; }
 	void markLoadingModule(const std::string &moduleName);
 	void markModuleLoadVerified(const std::string &moduleName);
@@ -177,7 +178,8 @@ bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, s
 /* Global process-level store helpers used by Android frontend hooks. */
 bool isReservedBundledModule(std::string_view moduleName);
 void setReservedBundledModulesForTest(std::set<std::string> names);
-BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode);
+BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode, uint32_t hostAbi = kHostAbiVersion,
+					    std::string_view hostQtVersion = {});
 PluginIndex getAndroidFrozenBootIndex();
 void markAndroidPluginLoadingModule(const std::string &moduleName);
 void markAndroidPluginModuleVerified(const std::string &moduleName);

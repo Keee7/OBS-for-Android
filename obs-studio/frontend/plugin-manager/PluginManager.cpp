@@ -71,6 +71,9 @@ constexpr std::string_view OBSPluginManagerModulesFile = "modules.json";
 void PluginManager::preLoad()
 {
 	loadModuleConfiguration_();
+#ifdef __ANDROID__
+	reconcileAndroidUserPlugins_();
+#endif
 	disableModules_();
 }
 
@@ -322,15 +325,25 @@ void PluginManager::open()
 	QObject::connect(pluginManagerWindow, &QDialog::finished, pluginManagerWindow,
 			 [this, pluginManagerWindow, main](int result) {
 				 if (result == QDialog::Accepted) {
+#ifdef __ANDROID__
+					 const std::vector<ModuleInfo> prevModules = modules_;
+#endif
 					 modules_ = pluginManagerWindow->getModules();
 					 saveModules_();
 #ifdef __ANDROID__
 					 {
-						 std::vector<std::pair<std::string, bool>> states;
-						 states.reserve(modules_.size());
-						 for (const auto &m : modules_)
-							 states.emplace_back(m.module_name, m.enabled);
-						 obsAndroidPluginSyncEnabledStates(states);
+						 std::vector<std::pair<std::string, bool>> changedStates;
+						 for (const auto &m : modules_) {
+							 auto it = std::find_if(
+								 prevModules.begin(), prevModules.end(),
+								 [&m](const ModuleInfo &p) {
+									 return p.module_name == m.module_name;
+								 });
+							 if (it != prevModules.end() && it->enabled != m.enabled)
+								 changedStates.emplace_back(m.module_name, m.enabled);
+						 }
+						 if (!changedStates.empty())
+							 obsAndroidPluginSyncEnabledStates(changedStates);
 					 }
 #endif
 

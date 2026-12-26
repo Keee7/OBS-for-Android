@@ -60,6 +60,9 @@ private:
 	ModuleList disabledEncoders_ = {};
 	std::filesystem::path getConfigFilePath_();
 	void loadModuleConfiguration_();
+#ifdef __ANDROID__
+	void reconcileAndroidUserPlugins_();
+#endif
 	void saveModules_();
 	void disableModules_();
 	void addModuleTypes_();

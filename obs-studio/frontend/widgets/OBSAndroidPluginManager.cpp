@@ -114,17 +114,17 @@ bool copyTreeRecursive(const fs::path &src, const fs::path &dst, std::string &er
 {
 	std::error_code ec;
 	if (!fs::is_directory(src, ec)) {
-		errOut = "源目录不存在";
+		errOut = "Source directory does not exist";
 		return false;
 	}
 	fs::create_directories(dst, ec);
 	if (ec) {
-		errOut = "创建目标目录失败：" + ec.message();
+		errOut = "Failed to create destination directory: " + ec.message();
 		return false;
 	}
 	for (const auto &entry : fs::recursive_directory_iterator(src, ec)) {
 		if (ec) {
-			errOut = "遍历源目录失败：" + ec.message();
+			errOut = "Failed to traverse source directory: " + ec.message();
 			return false;
 		}
 		const fs::path rel = fs::relative(entry.path(), src, ec);
@@ -136,11 +136,60 @@ bool copyTreeRecursive(const fs::path &src, const fs::path &dst, std::string &er
 			fs::copy_file(entry.path(), target, fs::copy_options::overwrite_existing, ec);
 		}
 		if (ec) {
-			errOut = "复制文件失败：" + ec.message();
+			errOut = "Failed to copy file: " + ec.message();
 			return false;
 		}
 	}
 	return true;
+}
+
+QString formatRecoveryNotice(const std::string &raw)
+{
+	constexpr std::string_view kRollbackMod = "@rollback_module:";
+	constexpr std::string_view kDisableMod = "@disable_module:";
+	if (raw.rfind(kRollbackMod, 0) == 0) {
+		return QTStr("PluginManager.Android.Recovery.RolledBackModule")
+			.arg(QString::fromStdString(raw.substr(kRollbackMod.size())));
+	}
+	if (raw.rfind(kDisableMod, 0) == 0) {
+		return QTStr("PluginManager.Android.Recovery.DisabledModule")
+			.arg(QString::fromStdString(raw.substr(kDisableMod.size())));
+	}
+	if (raw == "@rollback_lkg")
+		return QTStr("PluginManager.Android.Recovery.RolledBackLkg");
+	if (raw == "@safe_mode")
+		return QTStr("PluginManager.Android.Recovery.SafeMode");
+	return QString::fromStdString(raw);
+}
+
+QString formatIncompatReasonUi(const OBSAndroidPlugin::UserPluginRecord &rec, uint32_t hostAbi,
+			       std::string_view hostQtVersion, const std::string &fallbackReason)
+{
+	if (rec.abi_version != hostAbi)
+		return QTStr("PluginManager.Android.Compat.AbiMismatch");
+	if (rec.tier == "qt-ui") {
+		uint32_t pluginQt = 0;
+		uint32_t hostQt = 0;
+		if (!OBSAndroidPlugin::parseQtVersionString(hostQtVersion, hostQt) ||
+		    !OBSAndroidPlugin::parseQtVersionString(rec.qt_version, pluginQt) ||
+		    !OBSAndroidPlugin::isQtVersionCompatible(pluginQt, hostQt)) {
+			if (rec.qt_version.empty())
+				return QTStr("PluginManager.Android.Compat.QtMissing");
+			if (pluginQt != 0) {
+				const uint32_t maj = (pluginQt >> 16) & 0xFFu;
+				const uint32_t min = (pluginQt >> 8) & 0xFFu;
+				return QTStr("PluginManager.Android.Compat.QtSeries")
+					.arg(maj)
+					.arg(min)
+					.arg(QString::fromStdString(rec.qt_version));
+			}
+			return QTStr("PluginManager.Android.Compat.QtVersion")
+				.arg(QString::fromStdString(rec.qt_version));
+		}
+	}
+	if (rec.tier != "pure-c" && rec.tier != "qt-ui")
+		return QTStr("PluginManager.Android.Compat.UnsupportedTier");
+	return QString::fromStdString(fallbackReason);
 }
 
 bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroidPlugin::StagedPluginValidation &val,
@@ -172,7 +221,7 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 	const fs::path tmpDataDir = tempRevDir / "data";
 	fs::create_directories(tmpBinDir, ec);
 	if (ec) {
-		errOut = "创建插件临时目录失败：" + ec.message();
+		errOut = "Failed to create temporary plugin directory: " + ec.message();
 		return false;
 	}
 
@@ -180,7 +229,7 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 	fs::copy_file(val.staged_binary, tmpBinFile, fs::copy_options::overwrite_existing, ec);
 	if (ec) {
 		fs::remove_all(tempRevDir, ec);
-		errOut = "复制插件二进制失败：" + ec.message();
+		errOut = "Failed to copy plugin binary: " + ec.message();
 		return false;
 	}
 
@@ -191,7 +240,7 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 
 	if (!writeFileAll(tempRevDir / ".revision-seal", expectedSeal)) {
 		fs::remove_all(tempRevDir, ec);
-		errOut = "写入插件版本校验标记失败";
+		errOut = "Failed to write plugin revision seal";
 		return false;
 	}
 
@@ -207,14 +256,14 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 	fs::rename(tempRevDir, finalRevDir, ec);
 	if (ec) {
 		fs::remove_all(tempRevDir, ec);
-		errOut = "发布插件版本目录失败：" + ec.message();
+		errOut = "Failed to publish plugin revision directory: " + ec.message();
 		return false;
 	}
 
 	::chmod(finalBinFile.c_str(), 0444);
 
 	if (!store.registerInstalledRevision(rec)) {
-		errOut = "写入插件索引 index.json 失败";
+		errOut = "Failed to update plugin index.json";
 		return false;
 	}
 	return true;
@@ -228,7 +277,8 @@ bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPlu
 	const bool idMismatch = isUpgrade && !oldId.isEmpty() && oldId != QString::fromStdString(rec.id);
 
 	QDialog dlg(parent);
-	dlg.setWindowTitle(isUpgrade ? QStringLiteral("升级插件") : QStringLiteral("安装插件"));
+	dlg.setWindowTitle(
+		QTStr(isUpgrade ? "PluginManager.Android.Upgrade.Title" : "PluginManager.Android.Install.Title"));
 	dlg.setMinimumWidth(460);
 
 	auto *layout = new QVBoxLayout(&dlg);
@@ -241,17 +291,23 @@ bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPlu
 
 	QString details;
 	if (isUpgrade) {
-		details += QStringLiteral("版本：%1 → %2\n")
-				   .arg(oldVersion.isEmpty() ? QStringLiteral("未知") : oldVersion,
-					QString::fromStdString(rec.version));
+		details += QTStr("PluginManager.Android.Install.VersionUpgrade")
+				   .arg(oldVersion.isEmpty() ? QTStr("PluginManager.Android.Install.UnknownVersion")
+							     : oldVersion,
+					QString::fromStdString(rec.version)) +
+			   QLatin1Char('\n');
 	} else {
-		details += QStringLiteral("版本：%1\n").arg(QString::fromStdString(rec.version));
+		details += QTStr("PluginManager.Android.Install.Version").arg(QString::fromStdString(rec.version)) +
+			   QLatin1Char('\n');
 	}
 	if (!rec.author.empty())
-		details += QStringLiteral("作者：%1\n").arg(QString::fromStdString(rec.author));
+		details += QTStr("PluginManager.Android.Install.Author").arg(QString::fromStdString(rec.author)) +
+			   QLatin1Char('\n');
 	if (!rec.repository_url.empty())
-		details += QStringLiteral("来源：%1\n").arg(QString::fromStdString(rec.repository_url));
-	details += QStringLiteral("SHA-256：%1").arg(QString::fromStdString(rec.package_sha256));
+		details += QTStr("PluginManager.Android.Install.Source")
+				   .arg(QString::fromStdString(rec.repository_url)) +
+			   QLatin1Char('\n');
+	details += QTStr("PluginManager.Android.Install.Sha256").arg(QString::fromStdString(rec.package_sha256));
 
 	auto *infoLabel = new QLabel(details, &dlg);
 	infoLabel->setWordWrap(true);
@@ -259,23 +315,21 @@ bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPlu
 	layout->addWidget(infoLabel);
 
 	if (idMismatch) {
-		auto *idWarn = new QLabel(
-			QStringLiteral("<b>警告：</b>插件 ID 与已安装版本不一致，请确认来源可信。"), &dlg);
+		auto *idWarn = new QLabel(QTStr("PluginManager.Android.Install.IdMismatchWarning"), &dlg);
 		idWarn->setWordWrap(true);
 		idWarn->setStyleSheet(QStringLiteral("padding: 8px; border: 2px solid #dc2626; border-radius: 4px;"));
 		layout->addWidget(idWarn);
 	}
 
-	auto *warnLabel = new QLabel(
-		QStringLiteral("第三方插件将在 OBS 进程中运行，仅安装可信来源。安装后需重启生效。"), &dlg);
+	auto *warnLabel = new QLabel(QTStr("PluginManager.Android.Install.SecurityWarning"), &dlg);
 	warnLabel->setWordWrap(true);
 	warnLabel->setStyleSheet(QStringLiteral("padding: 8px; border: 1px solid #d97706; border-radius: 4px;"));
 	layout->addWidget(warnLabel);
 
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dlg);
-	QPushButton *installBtn =
-		buttons->addButton(isUpgrade ? QStringLiteral("升级") : QStringLiteral("安装"),
-				   QDialogButtonBox::AcceptRole);
+	QPushButton *installBtn = buttons->addButton(
+		QTStr(isUpgrade ? "PluginManager.Android.Upgrade.Button" : "PluginManager.Android.Install.Button"),
+		QDialogButtonBox::AcceptRole);
 	QObject::connect(installBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
 	QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
 	layout->addWidget(buttons);
@@ -312,8 +366,8 @@ void triggerPendingUriImportOnUiThread(QPointer<QWidget> guard, const QString &u
 
 	if (installed && guard) {
 		const QMessageBox::StandardButton btn =
-			QMessageBox::question(guard, QStringLiteral("插件已安装"),
-					      QStringLiteral("插件已安装，是否立即重启 OBS？"));
+			QMessageBox::question(guard, QTStr("PluginManager.Android.Install.DoneTitle"),
+					      QTStr("PluginManager.Android.Install.DonePrompt"));
 		if (btn == QMessageBox::Yes) {
 			restart = true;
 			guard->close();
@@ -358,8 +412,8 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 	QString picked = preselectedUri.trimmed();
 	if (picked.isEmpty()) {
 		const QUrl pickedUrl = QFileDialog::getOpenFileUrl(
-			parent, QStringLiteral("选择插件包"), QUrl(),
-			QStringLiteral("OBS 插件 (*.obsplugin *.zip);;所有文件 (*.*)"));
+			parent, QTStr("PluginManager.Android.Install.FileDialogTitle"), QUrl(),
+			QTStr("PluginManager.Android.Install.FileDialogFilter"));
 		if (pickedUrl.isEmpty())
 			return false;
 		picked = pickedUrl.isLocalFile() ? pickedUrl.toLocalFile() : pickedUrl.toString(QUrl::FullyEncoded);
@@ -369,15 +423,15 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 
 	const fs::path storeRoot = OBSAndroidPlugin::Store::defaultRootFromEnv();
 	if (storeRoot.empty()) {
-		QMessageBox::warning(parent, QStringLiteral("导入插件失败"),
-				     QStringLiteral("OBS_ROOT_PATH 未初始化，无法访问插件存储目录。"));
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.ImportTitle"),
+				     QTStr("PluginManager.Android.Error.RootMissing"));
 		return false;
 	}
 
 	OBSAndroidPlugin::Store store(storeRoot);
 	if (!store.ensureLayout()) {
-		QMessageBox::warning(parent, QStringLiteral("导入插件失败"),
-				     QStringLiteral("无法创建用户插件存储目录。"));
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.ImportTitle"),
+				     QTStr("PluginManager.Android.Error.CreateStoreFailed"));
 		return false;
 	}
 
@@ -389,16 +443,17 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 		"(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
 		obsAndroidAppContext().object<jobject>(), srcObj.object<jstring>(), dstObj.object<jstring>());
 
-	const QString res = resObj.isValid() ? resObj.toString() : QStringLiteral("ERR:JNI 调用失败");
+	const QString res = resObj.isValid() ? resObj.toString() : QStringLiteral("ERR:JNI call failed");
 	if (!res.startsWith(QLatin1String("OK:"))) {
-		QMessageBox::warning(parent, QStringLiteral("导入插件失败"),
-				     QStringLiteral("无法解包插件归档：\n%1").arg(res.mid(4)));
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.ImportTitle"),
+				     QTStr("PluginManager.Android.Error.ExtractFailed").arg(res.mid(4)));
 		return false;
 	}
 
 	const QStringList parts = res.mid(3).split(QLatin1Char('|'));
 	if (parts.size() < 3) {
-		QMessageBox::warning(parent, QStringLiteral("导入插件失败"), QStringLiteral("解包结果格式异常。"));
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.ImportTitle"),
+				     QTStr("PluginManager.Android.Error.ExtractFormat"));
 		return false;
 	}
 
@@ -429,13 +484,13 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 			fs::path(stagingDir.toStdString()), packageSha256.toStdString(), opts);
 	} catch (const std::exception &e) {
 		validation.ok = false;
-		validation.error = std::string("插件校验异常：") + e.what();
+		validation.error = std::string("Exception while validating plugin: ") + e.what();
 	}
 
 	if (!validation.ok) {
 		discardStage();
-		QMessageBox::warning(parent, QStringLiteral("插件校验未通过"),
-				     QStringLiteral("无法安装该插件：\n\n%1")
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.ValidationTitle"),
+				     QTStr("PluginManager.Android.Error.ValidationBody")
 					     .arg(QString::fromStdString(validation.error)));
 		return false;
 	}
@@ -456,8 +511,8 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 	discardStage();
 
 	if (!committed) {
-		QMessageBox::warning(parent, QStringLiteral("安装插件失败"),
-				     QStringLiteral("校验已通过，但写入插件目录失败：\n%1")
+		QMessageBox::warning(parent, QTStr("PluginManager.Android.Error.CommitTitle"),
+				     QTStr("PluginManager.Android.Error.CommitBody")
 					     .arg(QString::fromStdString(commitErr)));
 		return false;
 	}
@@ -529,8 +584,8 @@ void obsAndroidPluginAttachBootHealthMonitor(QWidget *mainWindow)
 			return;
 		const std::string notice = OBSAndroidPlugin::consumeAndroidPluginRecoveryNotice();
 		if (!notice.empty()) {
-			QMessageBox::warning(guard, QStringLiteral("插件启动恢复"),
-					     QString::fromStdString(notice));
+			QMessageBox::warning(guard, QTStr("PluginManager.Android.Recovery.Title"),
+					     formatRecoveryNotice(notice));
 		}
 
 		const QJniObject act = obsAndroidActivity();
@@ -555,9 +610,9 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 		return;
 
 	auto *userPluginList = new idian::RowList(modulesList);
-	auto *header = new idian::ListHeader(userPluginList, QStringLiteral("第三方插件"),
-					     QStringLiteral("管理已导入的第三方插件"));
-	auto *importBtn = new QPushButton(QStringLiteral("导入插件"), header);
+	auto *header = new idian::ListHeader(userPluginList, QTStr("PluginManager.Android.ThirdParty.Title"),
+					     QTStr("PluginManager.Android.ThirdParty.Description"));
+	auto *importBtn = new QPushButton(QTStr("PluginManager.Android.ThirdParty.Import"), header);
 	importBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
 	if (auto *headerLayout = qobject_cast<QHBoxLayout *>(header->layout())) {
 		headerLayout->addWidget(importBtn, 0, Qt::AlignRight | Qt::AlignVCenter);
@@ -565,21 +620,22 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 	userPluginList->addHeader(header);
 
 	auto rebuildList = std::make_shared<std::function<void()>>();
-	*rebuildList = [dialog, userPluginList, header, onStoreMutated, rebuildList]() {
+	std::weak_ptr<std::function<void()>> weakRebuild = rebuildList;
+	*rebuildList = [dialog, userPluginList, header, onStoreMutated, weakRebuild]() {
 		userPluginList->clear();
 
 		const fs::path root = OBSAndroidPlugin::Store::defaultRootFromEnv();
 		if (root.empty()) {
-			header->setDescription(QStringLiteral("尚未安装第三方插件"));
+			header->setDescription(QTStr("PluginManager.Android.ThirdParty.Empty"));
 			return;
 		}
 		OBSAndroidPlugin::Store store(root);
 		const auto plugins = store.listInstalledPlugins();
 		if (plugins.empty()) {
-			header->setDescription(QStringLiteral("尚未安装第三方插件"));
+			header->setDescription(QTStr("PluginManager.Android.ThirdParty.Empty"));
 			return;
 		}
-		header->setDescription(QStringLiteral("管理已导入的第三方插件"));
+		header->setDescription(QTStr("PluginManager.Android.ThirdParty.Description"));
 
 		const uint32_t hostAbi = obs_android_host_plugin_abi_version();
 		const std::string hostQt = hostQtVersionString();
@@ -621,12 +677,13 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 			}
 
 			if (!compatible) {
-				auto *compatChip = new InfoChip(QString::fromStdString(incompatReason), moduleText);
+				auto *compatChip = new InfoChip(
+					formatIncompatReasonUi(rec, hostAbi, hostQt, incompatReason), moduleText);
 				idian::Utils::addClass(compatChip, "bg-warning");
 				idian::Utils::addClass(compatChip, "text-warning");
 				headerRow->addWidget(compatChip);
 			} else if (!rec.enabled) {
-				auto *statusChip = new InfoChip(QStringLiteral("已禁用"), moduleText);
+				auto *statusChip = new InfoChip(QTStr("PluginManager.Status.Disabled"), moduleText);
 				idian::Utils::addClass(statusChip, "bg-info");
 				idian::Utils::addClass(statusChip, "text-muted");
 				headerRow->addWidget(statusChip);
@@ -636,42 +693,45 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 
 			if (const auto rollbackTarget = store.rollbackTargetFor(rec.module, hostAbi, hostQt);
 			    rollbackTarget.has_value()) {
-				const QString rbLabel = rollbackTarget->version.empty()
-								? QStringLiteral("回滚")
-								: QStringLiteral("回滚至 %1")
-									  .arg(QString::fromStdString(rollbackTarget->version));
+				const QString rbLabel =
+					rollbackTarget->version.empty()
+						? QTStr("PluginManager.Android.Rollback.Button")
+						: QTStr("PluginManager.Android.Rollback.ButtonVersion")
+							  .arg(QString::fromStdString(rollbackTarget->version));
 				auto *rollbackBtn = new QPushButton(rbLabel, row);
 				rollbackBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
 				const std::string modName = rec.module;
 				QObject::connect(rollbackBtn, &QPushButton::clicked, dialog,
-						 [dialog, modName, hostAbi, hostQt, onStoreMutated, rebuildList]() {
+						 [dialog, modName, hostAbi, hostQt, onStoreMutated, weakRebuild]() {
 							 OBSAndroidPlugin::Store st(
 								 OBSAndroidPlugin::Store::defaultRootFromEnv());
 							 if (st.rollbackPluginToLkg(modName, hostAbi, hostQt)) {
 								 if (onStoreMutated)
 									 onStoreMutated();
-								 (*rebuildList)();
+								 if (auto fn = weakRebuild.lock())
+									 (*fn)();
 								 QMessageBox::information(
-									 dialog, QStringLiteral("已安排回滚"),
-									 QStringLiteral("已回滚至上一版本，保存并重启后生效。"));
+									 dialog,
+									 QTStr("PluginManager.Android.Rollback.ScheduledTitle"),
+									 QTStr("PluginManager.Android.Rollback.ScheduledBody"));
 							 }
 						 });
 				row->addWidget(rollbackBtn);
 			}
 
 			auto *removeBtn = new idian::InlineButton(row);
-			removeBtn->setAccessibleName(QStringLiteral("卸载"));
-			removeBtn->setToolTip(QStringLiteral("卸载"));
+			removeBtn->setAccessibleName(QTStr("PluginManager.Android.Uninstall.Button"));
+			removeBtn->setToolTip(QTStr("PluginManager.Android.Uninstall.Button"));
 			removeBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Maximum);
 			removeBtn->setIcon(trashIcon);
 			idian::Utils::addClass(removeBtn, "icon-trash");
 
 			const std::string modName = rec.module;
 			QObject::connect(removeBtn, &QAbstractButton::clicked, dialog,
-					 [dialog, modName, dispName, onStoreMutated, rebuildList]() {
+					 [dialog, modName, dispName, onStoreMutated, weakRebuild]() {
 						 const auto ans = QMessageBox::question(
-							 dialog, QStringLiteral("卸载插件"),
-							 QStringLiteral("确定卸载 \"%1\"？重启后生效。").arg(dispName));
+							 dialog, QTStr("PluginManager.Android.Uninstall.Title"),
+							 QTStr("PluginManager.Android.Uninstall.Prompt").arg(dispName));
 						 if (ans != QMessageBox::Yes)
 							 return;
 						 OBSAndroidPlugin::Store st(
@@ -679,7 +739,8 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 						 if (st.uninstallPlugin(modName)) {
 							 if (onStoreMutated)
 								 onStoreMutated();
-							 (*rebuildList)();
+							 if (auto fn = weakRebuild.lock())
+								 (*fn)();
 						 }
 					 });
 			row->addWidget(removeBtn);

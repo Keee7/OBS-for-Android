@@ -363,7 +363,31 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		assert(qtStore.rollbackTargetFor(rNew.module, 1u, "6.12.1").has_value());
 		assert(!qtStore.rollbackTargetFor(rNew.module, 1u, "6.13.0").has_value());
 		assert(!qtStore.rollbackPluginToLkg(rNew.module, 1u, "6.13.0"));
-		std::cout << "  OK host Qt minor upgrade pauses incompatible qt-ui while patch upgrade stays compatible\n";
+
+		// Automatic Loading-stage crash recovery MUST roll back qt-ui to compatible LKG rev
+		fs::create_directories(qtStore.binaryDir(rNew.module, rNew.revision));
+		std::ofstream(qtStore.binaryFile(rNew.module, rNew.revision)) << "ELF-NEW";
+		auto qtBoot1 = qtStore.prepareBootBeforePluginLoad(false, 1u, "6.12.1");
+		assert(!qtBoot1.force_safe_mode);
+		qtStore.markLoadingModule(rNew.module);
+		// Simulate crash during qt-ui Loading
+		auto qtBoot2 = qtStore.prepareBootBeforePluginLoad(false, 1u, "6.12.1");
+		assert(qtBoot2.rolled_back_module == rNew.module);
+		assert(qtBoot2.disabled_module.empty());
+		assert(qtStore.loadActiveIndex().plugins.at(rNew.module).revision == rOld.revision);
+		assert(qtStore.loadActiveIndex().plugins.at(rNew.module).enabled);
+
+		// On an incompatible host Qt minor version (6.13.0), crash recovery MUST NOT roll back
+		// to an incompatible 6.12.0 LKG target; it must disable the crashing module instead.
+		assert(qtStore.registerInstalledRevision(rNew));
+		auto qtBoot3 = qtStore.prepareBootBeforePluginLoad(false, 1u, "6.13.0");
+		assert(!qtBoot3.force_safe_mode);
+		qtStore.markLoadingModule(rNew.module);
+		auto qtBoot4 = qtStore.prepareBootBeforePluginLoad(false, 1u, "6.13.0");
+		assert(qtBoot4.rolled_back_module.empty());
+		assert(qtBoot4.disabled_module == rNew.module);
+		assert(!qtStore.loadActiveIndex().plugins.at(rNew.module).enabled);
+		std::cout << "  OK host Qt minor upgrade pauses incompatible qt-ui while patch upgrade & auto-rollback stay compatible\n";
 	}
 
 	const char *badCases[] = {
@@ -429,7 +453,7 @@ def build_synthetic_so(clang: Path, src_text: str, out_so: Path, extra_flags: li
         cmd.append(f"-I{inc}")
     cmd.extend(extra_flags)
     cmd.extend(["-o", str(out_so), str(src)])
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         raise RuntimeError(f"Compile {out_so.name} failed:\n{res.stderr}\n{res.stdout}")
 
@@ -710,7 +734,7 @@ bool obs_module_load(void) {
                 "--output", str(tmp / f"{mod}.obsplugin"),
                 "--contract", str(ABI_CONTRACT),
                 "--host-symbols", str(host_sym_file),
-            ], capture_output=True, text=True)
+            ], capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode == 0:
                 raise AssertionError(f"pack-obsplugin.py unexpectedly accepted bad fixture '{bad_folder}'")
         print("PASS: pack-obsplugin.py host accept/reject matrix passed (pure-c + qt-ui)")
@@ -736,7 +760,7 @@ bool obs_module_load(void) {
                 str(REPO_ROOT / "obs-studio/frontend/utility/OBSAndroidPluginValidator.cpp"),
                 "-o", str(test_bin),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
             if res.returncode != 0:
                 raise RuntimeError(f"C++ unit test compile failed:\n{res.stderr}\n{res.stdout}")
 
@@ -748,7 +772,7 @@ bool obs_module_load(void) {
             run_out = subprocess.run(
                 ["adb", "-s", args.device, "shell",
                  f"{remote}/obs_plugin_unit_test {remote}/work {remote}/fixtures"],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
             )
             print(run_out.stdout.strip())
             subprocess.run(["adb", "-s", args.device, "shell", f"rm -rf {remote}"], check=True)

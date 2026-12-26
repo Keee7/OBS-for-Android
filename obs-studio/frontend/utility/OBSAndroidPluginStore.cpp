@@ -507,7 +507,8 @@ bool Store::saveBootStateAtomic(const BootState &state) const
 	return ensureLayout() && writeFileAtomic(bootStatePath(), serializeBootStateJson(state));
 }
 
-BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
+BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode, uint32_t hostAbi,
+						      std::string_view hostQtVersion)
 {
 	BootRecoveryResult res;
 	bootVerifiedModules_.clear();
@@ -545,33 +546,33 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 		if (prev.stage == BootStage::Loading && !prev.loading_module.empty()) {
 			const std::string &mod = prev.loading_module;
 			auto itActive = active.plugins.find(mod);
-			const auto fallback = rollbackTargetFor(mod);
+			const auto fallback = rollbackTargetFor(mod, hostAbi, hostQtVersion);
 			if (itActive != active.plugins.end() && fallback.has_value()) {
 				itActive->second = *fallback;
 				saveActiveIndexAtomic(active);
 				res.rolled_back_module = mod;
-				res.notice = "插件 \"" + mod + "\" 上次加载异常，已自动回滚到上一个可用版本。";
+				res.notice = "@rollback_module:" + mod;
 			} else if (itActive != active.plugins.end() && itActive->second.enabled) {
 				itActive->second.enabled = false;
 				saveActiveIndexAtomic(active);
 				res.disabled_module = mod;
-				res.notice = "插件 \"" + mod + "\" 上次加载异常，已自动禁用以保护主程序启动。";
+				res.notice = "@disable_module:" + mod;
 			}
 		} else {
 			/* Late startup crash (post_load / scene_init / pre-healthy window). */
 			if (active.plugins != lkg.plugins) {
 				saveActiveIndexAtomic(lkg);
 				res.rolled_back_to_lkg = true;
-				res.notice = "上次启动在插件生效阶段异常退出，已自动回滚到上一个健康插件配置。";
+				res.notice = "@rollback_lkg";
 			} else if (next.consecutive_failures >= 2) {
 				res.force_safe_mode = true;
-				res.notice = "检测到启动连续异常，已进入安全模式并暂停第三方插件。";
+				res.notice = "@safe_mode";
 			}
 		}
 
 		if (next.consecutive_failures >= 3 && !res.force_safe_mode) {
 			res.force_safe_mode = true;
-			res.notice = "检测到启动连续异常，已进入安全模式并暂停第三方插件。";
+			res.notice = "@safe_mode";
 		}
 
 		if (!res.notice.empty())
@@ -965,7 +966,7 @@ bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, s
 {
 	if (rec.abi_version != hostAbi) {
 		if (reasonOut)
-			*reasonOut = "ABI 不匹配";
+			*reasonOut = "ABI mismatch";
 		return false;
 	}
 	if (rec.tier == "pure-c")
@@ -977,14 +978,14 @@ bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, s
 		    !isQtVersionCompatible(pluginQt, hostQt)) {
 			if (reasonOut) {
 				if (rec.qt_version.empty()) {
-					*reasonOut = "Qt 版本缺失";
+					*reasonOut = "Missing Qt version";
 				} else if (pluginQt != 0) {
 					const uint32_t maj = (pluginQt >> 16) & 0xFFu;
 					const uint32_t min = (pluginQt >> 8) & 0xFFu;
-					*reasonOut = "需 Qt " + std::to_string(maj) + "." + std::to_string(min) +
-						     ".x（插件 " + rec.qt_version + "）";
+					*reasonOut = "Requires Qt " + std::to_string(maj) + "." + std::to_string(min) +
+						     ".x (plugin " + rec.qt_version + ")";
 				} else {
-					*reasonOut = "需 Qt " + rec.qt_version;
+					*reasonOut = "Requires Qt " + rec.qt_version;
 				}
 			}
 			return false;
@@ -992,11 +993,12 @@ bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, s
 		return true;
 	}
 	if (reasonOut)
-		*reasonOut = "不支持的插件类型";
+		*reasonOut = "Unsupported plugin tier";
 	return false;
 }
 
-BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode)
+BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode, uint32_t hostAbi,
+					    std::string_view hostQtVersion)
 {
 	const fs::path root = Store::defaultRootFromEnv();
 	if (root.empty())
@@ -1005,7 +1007,8 @@ BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode)
 	g_bootStore = std::make_unique<Store>(root);
 	if (!alreadySafeMode)
 		g_bootStore->gcUnusedRevisions();
-	const BootRecoveryResult res = g_bootStore->prepareBootBeforePluginLoad(alreadySafeMode);
+	const BootRecoveryResult res =
+		g_bootStore->prepareBootBeforePluginLoad(alreadySafeMode, hostAbi, hostQtVersion);
 	g_bootActive = !alreadySafeMode && !res.force_safe_mode;
 	return res;
 }

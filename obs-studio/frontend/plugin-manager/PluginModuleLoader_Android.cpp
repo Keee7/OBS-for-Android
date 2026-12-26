@@ -38,6 +38,18 @@ using State = OBS::PluginManager::State;
 
 namespace OBS {
 
+void PluginManager::reconcileAndroidUserPlugins_()
+{
+	const OBSAndroidPlugin::PluginIndex index = OBSAndroidPlugin::getAndroidFrozenBootIndex();
+	for (auto &m : modules_) {
+		auto it = index.plugins.find(m.module_name);
+		if (it != index.plugins.end()) {
+			m.enabled = it->second.enabled;
+			m.enabledAtLaunch = it->second.enabled;
+		}
+	}
+}
+
 State PluginManager::loadPlugins(bool /*usePortableMode*/)
 {
 	const char *root = std::getenv("OBS_ROOT_PATH");
@@ -73,8 +85,28 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 				     moduleName.c_str());
 				continue;
 			}
+			const std::filesystem::path binDir = store.binaryDir(moduleName, rec.revision);
+			const std::filesystem::path binFile = store.binaryFile(moduleName, rec.revision);
+			const std::filesystem::path dataDir = store.stableDataDir(moduleName, rec.revision);
+
+			auto registerDisabledWithLibobs = [&](const std::string &modName) {
+				obs_add_disabled_module(modName.c_str());
+				if (std::filesystem::is_regular_file(binFile)) {
+					/* Let libobs record a disabled module entry without calling dlopen()
+					 * so PluginManager classifies it as Disabled instead of Missing. */
+					const std::string binDirStr = binDir.string();
+					const std::string dataDirStr = dataDir.string();
+					ModuleLoadInfo disabledInfo = {
+						.path_info = {.binary = binDirStr.c_str(), .data = dataDirStr.c_str()},
+						.type = OBS_MODULE_TYPE_PLUGIN,
+						.name = nullptr,
+					};
+					loadPluginsByInfo(disabledInfo, failedModules_);
+				}
+			};
+
 			if (!rec.enabled) {
-				obs_add_disabled_module(moduleName.c_str());
+				registerDisabledWithLibobs(moduleName);
 				continue;
 			}
 			std::string incompatReason;
@@ -86,13 +118,10 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 				     "[android] Pausing incompatible user plugin '%s' (tier='%s', abi=%u, qt='%s'; host abi=%u, qt='%s'): %s",
 				     moduleName.c_str(), rec.tier.c_str(), rec.abi_version, rec.qt_version.c_str(),
 				     hostAbi, hostQtVersion.c_str(), incompatReason.c_str());
-				obs_add_disabled_module(moduleName.c_str());
+				registerDisabledWithLibobs(moduleName);
 				continue;
 			}
 
-			const std::filesystem::path binDir = store.binaryDir(moduleName, rec.revision);
-			const std::filesystem::path binFile = store.binaryFile(moduleName, rec.revision);
-			const std::filesystem::path dataDir = store.stableDataDir(moduleName, rec.revision);
 			if (!std::filesystem::is_regular_file(binFile)) {
 				blog(LOG_WARNING, "[android] Missing binary for user plugin '%s': %s",
 				     moduleName.c_str(), binFile.string().c_str());

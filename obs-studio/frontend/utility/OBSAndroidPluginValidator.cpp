@@ -216,12 +216,12 @@ bool readOptionalString(const json &obj, const char *key, size_t maxLen, std::st
 	if (it == obj.end() || it->is_null())
 		return true;
 	if (!it->is_string()) {
-		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 类型错误（必须为字符串）";
+		errOut = std::string("data/manifest.json field \"") + key + "\" must be a string";
 		return false;
 	}
 	const std::string val = it->get<std::string>();
 	if (val.size() > maxLen) {
-		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 长度超出限制";
+		errOut = std::string("data/manifest.json field \"") + key + "\" exceeds maximum length";
 		return false;
 	}
 	outVal = val;
@@ -232,12 +232,12 @@ bool readRequiredString(const json &obj, const char *key, size_t maxLen, std::st
 {
 	auto it = obj.find(key);
 	if (it == obj.end() || !it->is_string()) {
-		errOut = std::string("data/manifest.json 缺少必需字符串字段 \"") + key + "\"";
+		errOut = std::string("data/manifest.json is missing required string field \"") + key + "\"";
 		return false;
 	}
 	const std::string val = it->get<std::string>();
 	if (val.empty() || val.size() > maxLen) {
-		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 为空或长度超限";
+		errOut = std::string("data/manifest.json field \"") + key + "\" is empty or exceeds maximum length";
 		return false;
 	}
 	outVal = val;
@@ -248,12 +248,12 @@ bool readRequiredUint32(const json &obj, const char *key, uint32_t &outVal, std:
 {
 	auto it = obj.find(key);
 	if (it == obj.end() || !it->is_number_unsigned()) {
-		errOut = std::string("data/manifest.json 缺少必需无符号整数字段 \"") + key + "\"";
+		errOut = std::string("data/manifest.json is missing required unsigned integer field \"") + key + "\"";
 		return false;
 	}
 	const uint64_t raw = it->get<uint64_t>();
 	if (raw > UINT32_MAX) {
-		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 数值越界";
+		errOut = std::string("data/manifest.json field \"") + key + "\" is out of uint32 range";
 		return false;
 	}
 	outVal = static_cast<uint32_t>(raw);
@@ -277,13 +277,13 @@ bool computeStagedContentSha256(const std::vector<uint8_t> &elfBytes, const fs::
 	std::vector<std::pair<std::string, fs::path>> dataFiles;
 	for (const auto &entry : fs::recursive_directory_iterator(dataDir, ec)) {
 		if (ec) {
-			errOut = "计算资源摘要时遍历 data/ 失败";
+			errOut = "Failed to traverse data/ while hashing plugin resources";
 			return false;
 		}
 		if (entry.is_regular_file(ec)) {
 			const std::string rel = fs::relative(entry.path(), dataDir, ec).generic_string();
 			if (ec) {
-				errOut = "计算资源相对路径失败";
+				errOut = "Failed to compute relative resource path";
 				return false;
 			}
 			dataFiles.emplace_back(rel, entry.path());
@@ -299,7 +299,7 @@ bool computeStagedContentSha256(const std::vector<uint8_t> &elfBytes, const fs::
 		sha.update(reinterpret_cast<const uint8_t *>(rel.data()), rel.size() + 1);
 		std::ifstream ifs(path, std::ios::binary | std::ios::ate);
 		if (!ifs.is_open()) {
-			errOut = "计算资源摘要时无法读取文件：" + rel;
+			errOut = "Failed to open resource file while hashing: " + rel;
 			return false;
 		}
 		const uint64_t fsz = static_cast<uint64_t>(ifs.tellg());
@@ -314,7 +314,7 @@ bool computeStagedContentSha256(const std::vector<uint8_t> &elfBytes, const fs::
 				sha.update(buf.data(), static_cast<size_t>(n));
 		}
 		if (!ifs.eof() && ifs.fail()) {
-			errOut = "计算资源摘要时读取文件失败：" + rel;
+			errOut = "Failed to read resource file while hashing: " + rel;
 			return false;
 		}
 	}
@@ -335,12 +335,12 @@ bool parseElfVerneedMap(const std::vector<uint8_t> &elf, const std::vector<ElfSe
 	if (!verneedSec || verneedSec->size == 0)
 		return true;
 	if (verneedSec->link >= sections.size() || !readRangeOk(elf, verneedSec->offset, verneedSec->size)) {
-		errOut = "ELF .gnu.version_r 段损坏";
+		errOut = "Corrupted ELF .gnu.version_r section";
 		return false;
 	}
 	const ElfSection &strSec = sections[verneedSec->link];
 	if (strSec.type != kShtStrtab || !readRangeOk(elf, strSec.offset, strSec.size)) {
-		errOut = "ELF .gnu.version_r 字符串表损坏";
+		errOut = "Corrupted ELF .gnu.version_r string table";
 		return false;
 	}
 
@@ -449,7 +449,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	std::error_code ec;
 
 	if (!fs::is_directory(stagingDir, ec)) {
-		out.error = "暂存目录不存在";
+		out.error = "Staging directory does not exist";
 		return out;
 	}
 
@@ -457,11 +457,11 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	std::vector<fs::path> allSoFiles;
 	for (const auto &entry : fs::recursive_directory_iterator(stagingDir, ec)) {
 		if (ec) {
-			out.error = "扫描暂存目录失败";
+			out.error = "Failed to scan staging directory";
 			return out;
 		}
 		if (entry.is_symlink(ec)) {
-			out.error = "插件包禁止包含符号链接";
+			out.error = "Plugin packages must not contain symbolic links";
 			return out;
 		}
 		if (entry.is_regular_file(ec) && entry.path().extension() == ".so")
@@ -469,12 +469,13 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	}
 
 	if (allSoFiles.empty()) {
-		out.error = "插件包中未找到 arm64-v8a .so 二进制文件（应位于 bin/arm64-v8a/<module>.so）";
+		out.error = "No arm64-v8a .so binary found (expected bin/arm64-v8a/<module>.so)";
 		return out;
 	}
 	if (allSoFiles.size() > 1) {
-		out.error = "v1 插件规范禁止携带额外私有 .so（检测到 " + std::to_string(allSoFiles.size()) +
-			    " 个 .so 文件）；第三方依赖请静态链接并隐藏符号";
+		out.error = "Extra private .so libraries are not allowed (found " +
+			    std::to_string(allSoFiles.size()) +
+			    " .so files); statically link third-party dependencies with hidden visibility";
 		return out;
 	}
 
@@ -482,42 +483,43 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	const fs::path relSo = fs::relative(soPath, stagingDir, ec);
 	const std::string relStr = relSo.generic_string();
 	if (!startsWith(relStr, "bin/arm64-v8a/") || relStr.find('/', 14) != std::string::npos) {
-		out.error = "入口二进制路径不规范（应为 bin/arm64-v8a/<module>.so，实际为 " + relStr + "）";
+		out.error = "Invalid entry binary path (expected bin/arm64-v8a/<module>.so, got " + relStr + ")";
 		return out;
 	}
 
 	const std::string moduleName = soPath.stem().string();
 	if (!Store::isValidModuleName(moduleName)) {
-		out.error = "无效的模块名 \"" + moduleName + "\"（仅允许字母/数字/连字符/下划线，且不能包含点号 '.'）";
+		out.error = "Invalid module name \"" + moduleName +
+			    "\" (only ASCII letters, digits, hyphens, and underscores are allowed; dots '.' are forbidden)";
 		return out;
 	}
 	if (isReservedBundledModule(moduleName)) {
-		out.error = "模块名 \"" + moduleName + "\" 与 OBS 内置插件冲突，禁止覆盖内置模块";
+		out.error = "Module name \"" + moduleName + "\" conflicts with a bundled OBS plugin";
 		return out;
 	}
 
 	const fs::path dataDir = stagingDir / "data";
 	const fs::path manifestPath = dataDir / "manifest.json";
 	if (!fs::is_regular_file(manifestPath, ec)) {
-		out.error = "缺少必需的 data/manifest.json 元数据文件";
+		out.error = "Missing required data/manifest.json metadata file";
 		return out;
 	}
 
 	/* Step 2: Parse and validate data/manifest.json. */
 	std::ifstream mfs(manifestPath, std::ios::binary);
 	if (!mfs.is_open()) {
-		out.error = "无法读取 data/manifest.json";
+		out.error = "Failed to open data/manifest.json";
 		return out;
 	}
 	json manifest;
 	try {
 		manifest = json::parse(mfs);
 	} catch (const std::exception &e) {
-		out.error = std::string("data/manifest.json JSON 解析失败：") + e.what();
+		out.error = std::string("Failed to parse data/manifest.json: ") + e.what();
 		return out;
 	}
 	if (!manifest.is_object() || !manifest.contains("android") || !manifest["android"].is_object()) {
-		out.error = "data/manifest.json 缺少 \"android\" 节点";
+		out.error = "data/manifest.json is missing the \"android\" object";
 		return out;
 	}
 
@@ -552,7 +554,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	}
 	if (auto itUrls = manifest.find("urls"); itUrls != manifest.end() && !itUrls->is_null()) {
 		if (!itUrls->is_object()) {
-			out.error = "data/manifest.json 字段 \"urls\" 必须为对象";
+			out.error = "data/manifest.json field \"urls\" must be an object";
 			return out;
 		}
 		if (!readOptionalString(*itUrls, "repository", 512, manifestRepo, out.error))
@@ -566,78 +568,79 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 
 	const bool isQtUi = (tier == "qt-ui");
 	if (tier != "pure-c" && !isQtUi) {
-		out.error = "不支持的插件类型 tier=\"" + tier + "\"";
+		out.error = "Unsupported plugin tier=\"" + tier + "\"";
 		return out;
 	}
 	if (isQtUi) {
 		if (options.host_qt_version == 0) {
-			out.error = "当前宿主未启用 Qt UI 插件支持";
+			out.error = "Host does not support Qt UI plugins";
 			return out;
 		}
 		if (!parseQtVersionString(manifestQtVersionStr, manifestQtVersion)) {
-			out.error = "Qt UI 插件缺少有效的 android.qt_version 字段";
+			out.error = "Qt UI plugin is missing a valid android.qt_version field";
 			return out;
 		}
 		if (!isQtVersionCompatible(manifestQtVersion, options.host_qt_version)) {
-			out.error = "Qt 主次版本不匹配：插件需要 Qt " + manifestQtVersionStr + "，当前宿主为 Qt " +
-				    formatQtVersion(options.host_qt_version);
+			out.error = "Qt major.minor version mismatch: plugin requires Qt " + manifestQtVersionStr +
+				    ", host has Qt " + formatQtVersion(options.host_qt_version);
 			return out;
 		}
 	}
 	if (arch != "arm64-v8a") {
-		out.error = "不支持的 CPU 架构 arch=\"" + arch + "\"（仅支持 arm64-v8a）";
+		out.error = "Unsupported CPU architecture arch=\"" + arch + "\" (only arm64-v8a is supported)";
 		return out;
 	}
 	if (manifestAbi != options.host_abi_version) {
-		out.error = "插件 ABI 版本不匹配：manifest 声明 ABI=" + std::to_string(manifestAbi) +
-			    "，当前 OBS 宿主仅兼容 ABI=" + std::to_string(options.host_abi_version);
+		out.error = "Plugin ABI mismatch: manifest declares ABI=" + std::to_string(manifestAbi) +
+			    ", host supports ABI=" + std::to_string(options.host_abi_version);
 		return out;
 	}
 	if (manifestNdk != options.host_ndk_major) {
-		out.error = "插件 NDK 主版本不匹配：manifest 声明 NDK r" + std::to_string(manifestNdk) +
-			    "，当前宿主为 NDK r" + std::to_string(options.host_ndk_major);
+		out.error = "Plugin NDK major mismatch: manifest declares NDK r" + std::to_string(manifestNdk) +
+			    ", host uses NDK r" + std::to_string(options.host_ndk_major);
 		return out;
 	}
 	if (manifestMinSdk == 0 || manifestMinSdk > options.host_min_sdk) {
-		out.error = "插件最低 Android SDK 要求过高（min_sdk=" + std::to_string(manifestMinSdk) +
-			    "，宿主支持 <=" + std::to_string(options.host_min_sdk) + "）";
+		out.error = "Plugin min_sdk=" + std::to_string(manifestMinSdk) +
+			    " exceeds host supported range (<=" + std::to_string(options.host_min_sdk) + ")";
 		return out;
 	}
 
 	/* Step 3: Read ELF binary and validate ELF64 / AArch64 / ET_DYN / 16 KB page alignment. */
 	std::ifstream bfs(soPath, std::ios::binary | std::ios::ate);
 	if (!bfs.is_open()) {
-		out.error = "无法读取插件二进制文件";
+		out.error = "Failed to open plugin binary";
 		return out;
 	}
 	const std::streamsize fileSize = bfs.tellg();
 	if (fileSize < 64 || fileSize > 64 * 1024 * 1024) {
-		out.error = "插件 .so 文件大小异常";
+		out.error = "Invalid plugin .so file size";
 		return out;
 	}
 	std::vector<uint8_t> elf(static_cast<size_t>(fileSize));
 	bfs.seekg(0, std::ios::beg);
 	if (!bfs.read(reinterpret_cast<char *>(elf.data()), fileSize)) {
-		out.error = "读取插件 .so 内容失败";
+		out.error = "Failed to read plugin .so binary";
 		return out;
 	}
 
 	if (elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') {
-		out.error = "不是有效的 ELF 二进制文件";
+		out.error = "Not a valid ELF binary";
 		return out;
 	}
 	if (elf[4] != 2 || elf[5] != 1) {
-		out.error = "必须为 64 位小端 ELF（ELF64 LSB）";
+		out.error = "Binary must be 64-bit little-endian ELF (ELF64 LSB)";
 		return out;
 	}
 	const uint16_t eType = readU16LE(elf, 16);
 	const uint16_t eMachine = readU16LE(elf, 18);
 	if (eType != 3) {
-		out.error = "插件必须编译为共享库（ET_DYN），当前 e_type=" + std::to_string(eType);
+		out.error = "Plugin must be a shared library (ET_DYN), got e_type=" + std::to_string(eType);
 		return out;
 	}
 	if (eMachine != 183) {
-		out.error = "CPU 架构不匹配（需要 AArch64 / EM_AARCH64=183，实际=" + std::to_string(eMachine) + "）";
+		out.error = "CPU architecture mismatch (expected EM_AARCH64=183, got " + std::to_string(eMachine) +
+			    ")";
 		return out;
 	}
 
@@ -651,7 +654,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 
 	if (phentsize < 56 || phnum == 0 || phnum > 256 ||
 	    !readRangeOk(elf, phoff, static_cast<uint64_t>(phentsize) * phnum)) {
-		out.error = "ELF Program Header 表损坏";
+		out.error = "Corrupted ELF Program Header table";
 		return out;
 	}
 
@@ -664,19 +667,19 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		}
 	}
 	if (minAlign == UINT64_MAX) {
-		out.error = "ELF 缺少 PT_LOAD 段";
+		out.error = "ELF binary has no PT_LOAD segments";
 		return out;
 	}
 	if (minAlign < 16384u) {
-		out.error = "插件未满足 16 KB 页对齐（p_align=" + std::to_string(minAlign) +
-			    "），请使用 -Wl,-z,max-page-size=16384 重新编译";
+		out.error = "Plugin is not 16 KB page-aligned (p_align=" + std::to_string(minAlign) +
+			    "); rebuild with -Wl,-z,max-page-size=16384";
 		return out;
 	}
 	out.min_load_align = minAlign;
 
 	if (shentsize < 64 || shnum == 0 || shnum > 4096 || shstrndx >= shnum ||
 	    !readRangeOk(elf, shoff, static_cast<uint64_t>(shentsize) * shnum)) {
-		out.error = "ELF Section Header 表损坏或缺失";
+		out.error = "Corrupted or missing ELF Section Header table";
 		return out;
 	}
 
@@ -692,7 +695,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	}
 	const ElfSection &shstr = sections[shstrndx];
 	if (!readRangeOk(elf, shstr.offset, shstr.size)) {
-		out.error = "ELF .shstrtab 越界";
+		out.error = "ELF .shstrtab is out of bounds";
 		return out;
 	}
 	for (uint16_t i = 0; i < shnum; ++i) {
@@ -722,8 +725,8 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 
 	if (!abiNoteSec || abiNoteSec->size < 12 + kAbiNoteNameSz + kAbiNoteDescSz ||
 	    !readRangeOk(elf, abiNoteSec->offset, abiNoteSec->size)) {
-		out.error = "插件缺少 .note.obs.android.abi 段（请使用 OBS for Android Plugin SDK 的 "
-			    "OBS_DECLARE_ANDROID_PLUGIN_ABI() 重新编译）";
+		out.error = "Missing .note.obs.android.abi section (rebuild using OBS_DECLARE_ANDROID_PLUGIN_ABI() "
+			    "from the OBS for Android Plugin SDK)";
 		return out;
 	}
 
@@ -735,7 +738,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	const uint8_t nnameNul = elf[nBase + 12 + 15];
 	if (namesz != kAbiNoteNameSz || descsz != kAbiNoteDescSz || ntype != kAbiNoteType ||
 	    nname != kAbiNoteName || nnameNul != 0) {
-		out.error = ".note.obs.android.abi 段头格式无效";
+		out.error = "Invalid .note.obs.android.abi header";
 		return out;
 	}
 
@@ -750,60 +753,61 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	out.elf_qt_version = readU32LE(elf, dBase + 28);
 
 	if (magic != kAbiNoteMagic || structVer != kAbiNoteStructVer) {
-		out.error = ".note.obs.android.abi 魔数或结构版本无效";
+		out.error = "Invalid .note.obs.android.abi magic or struct version";
 		return out;
 	}
 	const uint32_t expectedElfTier = isQtUi ? kTierQtUi : kTierPureC;
 	if (out.elf_tier != expectedElfTier) {
-		out.error = "ELF ABI 段 tier 与 manifest.json 声明不一致";
+		out.error = "ELF ABI note tier does not match data/manifest.json";
 		return out;
 	}
 	if (isQtUi) {
 		if (out.elf_qt_version != manifestQtVersion ||
 		    !isQtVersionCompatible(out.elf_qt_version, options.host_qt_version)) {
-			out.error = "ELF Qt 版本不匹配：插件编译自 Qt " +
-				    (out.elf_qt_version ? formatQtVersion(out.elf_qt_version) : std::string("未知")) +
-				    "，当前宿主为 Qt " + formatQtVersion(options.host_qt_version);
+			out.error = "ELF Qt version mismatch: plugin built with Qt " +
+				    (out.elf_qt_version ? formatQtVersion(out.elf_qt_version) : std::string("unknown")) +
+				    ", host has Qt " + formatQtVersion(options.host_qt_version);
 			return out;
 		}
 	} else if (out.elf_qt_version != 0) {
-		out.error = "Pure-C 插件的 ELF qt_version 必须为 0";
+		out.error = "Pure-C plugin ELF qt_version must be 0";
 		return out;
 	}
 	if (out.elf_abi_version != options.host_abi_version || out.elf_abi_version != manifestAbi) {
-		out.error = "ELF ABI 版本不匹配（ELF=" + std::to_string(out.elf_abi_version) +
-			    "，manifest=" + std::to_string(manifestAbi) +
-			    "，宿主=" + std::to_string(options.host_abi_version) + "）";
+		out.error = "ELF ABI version mismatch (ELF=" + std::to_string(out.elf_abi_version) +
+			    ", manifest=" + std::to_string(manifestAbi) +
+			    ", host=" + std::to_string(options.host_abi_version) + ")";
 		return out;
 	}
 	if (out.elf_ndk_major != options.host_ndk_major) {
-		out.error = "ELF NDK 主版本不匹配（ELF=r" + std::to_string(out.elf_ndk_major) +
-			    "，宿主=r" + std::to_string(options.host_ndk_major) + "）";
+		out.error = "ELF NDK major mismatch (ELF=r" + std::to_string(out.elf_ndk_major) +
+			    ", host=r" + std::to_string(options.host_ndk_major) + ")";
 		return out;
 	}
 	if (out.elf_min_sdk == 0 || out.elf_min_sdk > options.host_min_sdk) {
-		out.error = "ELF 声明 min_sdk=" + std::to_string(out.elf_min_sdk) + " 超出宿主支持范围";
+		out.error = "ELF declares min_sdk=" + std::to_string(out.elf_min_sdk) +
+			    " which exceeds host supported range";
 		return out;
 	}
 	if (options.host_libobs_api_ver != 0 &&
 	    (out.elf_libobs_api_ver & 0xFFFF0000u) > (options.host_libobs_api_ver & 0xFFFF0000u)) {
-		out.error = "插件编译所用的 LIBOBS_API_VER 高于当前宿主版本";
+		out.error = "Plugin requires a newer LIBOBS_API_VER than this OBS build";
 		return out;
 	}
 
 	/* Step 5: Verify DT_NEEDED whitelist. */
 	if (!dynSec || dynSec->link >= shnum || !readRangeOk(elf, dynSec->offset, dynSec->size)) {
-		out.error = "ELF 缺少 .dynamic 段";
+		out.error = "ELF is missing the .dynamic section";
 		return out;
 	}
 	const ElfSection &dynstr = sections[dynSec->link];
 	if (dynstr.type != kShtStrtab || !readRangeOk(elf, dynstr.offset, dynstr.size)) {
-		out.error = "ELF 缺少 .dynstr 段";
+		out.error = "ELF is missing the .dynstr section";
 		return out;
 	}
 	const uint64_t dynEntSz = dynSec->entsize ? dynSec->entsize : 16u;
 	if (dynEntSz < 16u) {
-		out.error = "ELF .dynamic 表项大小无效";
+		out.error = "Invalid ELF .dynamic entry size";
 		return out;
 	}
 	for (uint64_t pos = 0; pos + 16u <= dynSec->size; pos += dynEntSz) {
@@ -819,9 +823,9 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 						    : OBSAndroidPluginContract::isAllowedDtNeeded(dep);
 			if (!allowed) {
 				out.error = isQtUi
-						    ? ("插件依赖了未放行的动态库：\"" + dep + "\"")
-						    : ("插件依赖了 v1 未放行的动态库：\"" + dep +
-						       "\"（v1 禁止 Qt6 及私有 .so，请静态链接第三方库）");
+						    ? ("Disallowed shared library dependency: \"" + dep + "\"")
+						    : ("Disallowed shared library dependency for pure-c tier: \"" + dep +
+						       "\" (Qt6 and private .so libraries are forbidden; statically link third-party libraries)");
 				return out;
 			}
 		}
@@ -834,23 +838,24 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		return out;
 	for (const auto &[_, vn] : verneedMap) {
 		if (vn.version == "Qt_6_PRIVATE_API" || endsWith(vn.version, "_PRIVATE_API")) {
-			out.error = "插件依赖了禁止使用的 Qt 私有 API 版本：" + vn.version + "（来自 " + vn.library + "）";
+			out.error = "Disallowed Qt private API symbol version: " + vn.version + " (from " +
+				    vn.library + ")";
 			return out;
 		}
 	}
 
 	if (!dynsymSec || dynsymSec->link >= shnum || !readRangeOk(elf, dynsymSec->offset, dynsymSec->size)) {
-		out.error = "ELF 缺少 .dynsym 符号表";
+		out.error = "ELF is missing the .dynsym symbol table";
 		return out;
 	}
 	const ElfSection &symStr = sections[dynsymSec->link];
 	if (symStr.type != kShtStrtab || !readRangeOk(elf, symStr.offset, symStr.size)) {
-		out.error = "ELF .dynsym 字符串表损坏";
+		out.error = "Corrupted ELF .dynsym string table";
 		return out;
 	}
 	const uint64_t symEntSz = dynsymSec->entsize ? dynsymSec->entsize : 24u;
 	if (symEntSz < 24u) {
-		out.error = "ELF .dynsym 表项大小无效";
+		out.error = "Invalid ELF .dynsym entry size";
 		return out;
 	}
 
@@ -925,20 +930,20 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	};
 	for (const char *req : kRequiredExports) {
 		if (exported.count(req) == 0) {
-			out.error = std::string("插件缺少必需导出符号：") + req;
+			out.error = std::string("Missing required exported symbol: ") + req;
 			return out;
 		}
 	}
 	if (!forbiddenPrivateSyms.empty()) {
-		out.error = "插件引用了禁止使用的 Qt 私有符号：" + forbiddenPrivateSyms.front();
+		out.error = "Plugin references forbidden Qt private symbol: " + forbiddenPrivateSyms.front();
 		return out;
 	}
 	if (!forbiddenFrontendSyms.empty()) {
-		out.error = "插件调用了未放行的 obs-frontend-api 符号：" + forbiddenFrontendSyms.front();
+		out.error = "Plugin calls disallowed obs-frontend-api symbol: " + forbiddenFrontendSyms.front();
 		return out;
 	}
 	if (!missingHostSyms.empty()) {
-		out.error = "宿主 APK 缺少插件所需的符号：" + missingHostSyms.front();
+		out.error = "Host APK does not export required symbol: " + missingHostSyms.front();
 		return out;
 	}
 
@@ -985,7 +990,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	return out;
 	} catch (const std::exception &e) {
 		out.ok = false;
-		out.error = std::string("校验插件包时发生异常：") + e.what();
+		out.error = std::string("Exception while validating plugin package: ") + e.what();
 		return out;
 	}
 }
