@@ -468,6 +468,63 @@ static bool dialogHasCrushedControls(QDialog *dlg)
 	return false;
 }
 
+/* Expand master-detail QDialogs (containing a horizontal QSplitter with a QScrollArea)
+ * when dynamic content (e.g. switching from an empty placeholder to a form page) overflows
+ * the detail pane horizontally while plenty of screen width remains available. */
+static void expandMasterDetailDialogIfClipped(QDialog *dlg)
+{
+	if (!dlg || !dlg->isVisible())
+		return;
+	const QRect avail = androidAvailableWindowRect(dlg);
+	if (avail.isEmpty())
+		return;
+	const int maxW = OBSAndroidLayout::fitLimit(avail.width(), 8);
+	const int maxH = OBSAndroidLayout::fitLimit(avail.height(), 8);
+	if (dlg->width() >= maxW && dlg->height() >= maxH)
+		return;
+
+	QSplitter *horizSplitter = nullptr;
+	int extraW = 0;
+	int extraH = 0;
+	for (QSplitter *sp : dlg->findChildren<QSplitter *>()) {
+		if (!sp || !sp->isVisibleTo(dlg) || sp->orientation() != Qt::Horizontal)
+			continue;
+		for (QScrollArea *sa : sp->findChildren<QScrollArea *>()) {
+			if (!sa || !sa->isVisibleTo(dlg) || !sa->widget() || !sa->viewport())
+				continue;
+			const QSize hint = sa->widget()->sizeHint();
+			const QSize vp = sa->viewport()->size();
+			if (vp.width() > 0 && hint.width() > vp.width() + 4) {
+				extraW = qMax(extraW, hint.width() - vp.width() + 24);
+				horizSplitter = sp;
+			}
+			if (vp.height() > 0 && hint.height() > vp.height() + 4) {
+				extraH = qMax(extraH, hint.height() - vp.height() + 16);
+				horizSplitter = sp;
+			}
+		}
+	}
+	if (!horizSplitter || (extraW <= 0 && extraH <= 0))
+		return;
+
+	const int targetW = qMin(maxW, dlg->width() + extraW);
+	const int targetH = qMin(maxH, dlg->height() + extraH);
+	const int addedW = targetW - dlg->width();
+	if (targetW == dlg->width() && targetH == dlg->height())
+		return;
+
+	dlg->resize(targetW, targetH);
+	if (addedW > 0 && horizSplitter->count() == 2) {
+		QList<int> sizes = horizSplitter->sizes();
+		if (sizes.size() == 2 && sizes[1] > 0) {
+			sizes[1] += addedW;
+			horizSplitter->setSizes(sizes);
+		}
+	}
+	if (dlg->width() <= avail.width() && dlg->height() <= avail.height())
+		dlg->move(avail.center() - QPoint(dlg->width() / 2, dlg->height() / 2));
+}
+
 static void clampTopLevelToScreen(QWidget *w)
 {
 	if (!w || w->property("_obsAndroidClamping").toBool())
@@ -500,6 +557,8 @@ static void clampTopLevelToScreen(QWidget *w)
 	AndroidFitResult r = androidFitTopLevelToScreen(w);
 
 	auto *dlg = qobject_cast<QDialog *>(w);
+	if (dlg)
+		expandMasterDetailDialogIfClipped(dlg);
 	const bool needsScrollWrap = (r.resized && r.actual != r.target) || (dlg && dialogHasCrushedControls(dlg));
 	if (needsScrollWrap && wrapOversizedDialogInScrollArea(w)) {
 		r = androidFitTopLevelToScreen(w);
@@ -1247,6 +1306,20 @@ protected:
 			QWidget *pw = static_cast<QWidget *>(watched);
 			if (longPressMenuShown && ev->type() == QEvent::Show && qobject_cast<QMenu *>(pw))
 				*longPressMenuShown = true;
+			if (ev->type() == QEvent::Show && qobject_cast<QScrollArea *>(pw)) {
+				if (auto *dlg = qobject_cast<QDialog *>(pw->window());
+				    dlg && dlg->isVisible() && !dlg->property("_obsAndroidExpandScheduled").toBool()) {
+					dlg->setProperty("_obsAndroidExpandScheduled", true);
+					QPointer<QDialog> safeDlg(dlg);
+					QTimer::singleShot(0, dlg, [safeDlg] {
+						if (!safeDlg)
+							return;
+						safeDlg->setProperty("_obsAndroidExpandScheduled", false);
+						if (safeDlg->isVisible())
+							expandMasterDetailDialogIfClipped(safeDlg);
+					});
+				}
+			}
 			if (!pw->isWindow() || pw == static_cast<OBSApp *>(qApp)->GetMainWindow())
 				break;
 			const Qt::WindowFlags flags = pw->windowFlags();
@@ -1276,6 +1349,27 @@ protected:
 						return;
 					}
 					clampTopLevelToScreen(safePw);
+				});
+			}
+			break;
+		}
+		case QEvent::LayoutRequest: {
+			QDialog *dlg = qobject_cast<QDialog *>(watched);
+			if (!dlg) {
+				if (auto *sa = qobject_cast<QScrollArea *>(watched); sa && sa->isVisible())
+					dlg = qobject_cast<QDialog *>(sa->window());
+			}
+			if (dlg && dlg->isWindow() && dlg->isVisible() &&
+			    !dlg->property("_obsAndroidClamping").toBool() &&
+			    !dlg->property("_obsAndroidExpandScheduled").toBool()) {
+				dlg->setProperty("_obsAndroidExpandScheduled", true);
+				QPointer<QDialog> safeDlg(dlg);
+				QTimer::singleShot(0, dlg, [safeDlg] {
+					if (!safeDlg)
+						return;
+					safeDlg->setProperty("_obsAndroidExpandScheduled", false);
+					if (safeDlg->isVisible())
+						expandMasterDetailDialogIfClipped(safeDlg);
 				});
 			}
 			break;

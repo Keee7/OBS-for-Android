@@ -335,9 +335,19 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 				statsDock->setVisible(false);
 			}
 			for (const auto &extra : extraDocks) {
-				if (extra && extra->isFloating())
+				if (!extra)
+					continue;
+				if (extra->isFloating())
 					extra->setFloating(false);
+				extra->setMinimumSize(0, 0);
+				const Qt::DockWidgetArea a = dockWidgetArea(extra.get());
+				if (ui->mixerDock && (a == Qt::BottomDockWidgetArea || a == Qt::TopDockWidgetArea ||
+						      a == Qt::NoDockWidgetArea)) {
+					tabifyDockWidget(ui->mixerDock, extra.get());
+				}
 			}
+			if (ui->mixerDock && !ui->mixerDock->isHidden())
+				ui->mixerDock->raise();
 			androidRestoredPhoneDockState = true;
 			on_lockDocks_toggled(ui->lockDocks->isChecked());
 			return;
@@ -378,6 +388,12 @@ void OBSBasic::ConfigureAndroidExtraDock(QDockWidget *dock)
 		if (visible) {
 			if (dock->isFloating())
 				dock->setFloating(false);
+			const Qt::DockWidgetArea a = dockWidgetArea(dock);
+			if (!androidRegularDockLayout.isEmpty() && ui->mixerDock &&
+			    (a == Qt::BottomDockWidgetArea || a == Qt::TopDockWidgetArea ||
+			     a == Qt::NoDockWidgetArea)) {
+				tabifyDockWidget(ui->mixerDock, dock);
+			}
 			dock->raise();
 			if (androidLayoutResizeTimer)
 				androidLayoutResizeTimer->start();
@@ -386,6 +402,8 @@ void OBSBasic::ConfigureAndroidExtraDock(QDockWidget *dock)
 
 	if (ui->mixerDock) {
 		tabifyDockWidget(ui->mixerDock, dock);
+		if (!ui->mixerDock->isHidden())
+			ui->mixerDock->raise();
 	}
 }
 
