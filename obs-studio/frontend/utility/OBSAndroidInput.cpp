@@ -19,6 +19,7 @@
 #include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFormLayout>
 #include <QGestureEvent>
@@ -1436,10 +1437,13 @@ protected:
 		}
 
 		/* Android 的返回键 = Escape。必须在 isWidgetType() 过滤之前拦截：
-		 * 当模态对话框（如 NameDialog / OBSBasicSettings / QMessageBox）打开而 Qt 的
-		 * focusWindow 仍指向主窗 QWidgetWindow 时，QWidgetWindow::handleKeyEvent 会因
-		 * modalState() 直接吞掉事件且不转发给任何 QWidget，导致 Key_Back 未被 accept、
-		 * Qt 6.12.1 的 keyUp() 将整个 Activity 退回后台。 */
+		 * 1) 模态对话框（OBSBasicSettings / NameDialog / QMessageBox 等）打开而 Qt 的
+		 *    focusWindow 仍指向主窗 QWidgetWindow 时，QWidgetWindow::handleKeyEvent 会因
+		 *    modalState() 吞掉事件且不转发给任何 QWidget；
+		 * 2) 非模态对话框（OBSBasicProperties / OBSBasicFilters / OBSBasicTransform 等）在
+		 *    Qt 6.12.1 下常因主窗触摸产生的延迟 windowFocusChanged 丢失 focusWindow，或其内部
+		 *    原生子 QWindow（OBSQTDisplay 预览）接收按键而未直接命中顶层 QWidgetWindow。
+		 * 统一在此按优先级定位当前前景对话框并转派 Key_Escape，避免 Key_Back 漏给 Activity 退回后台。 */
 		if (ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) {
 			auto *ke = static_cast<QKeyEvent *>(ev);
 			if (ke->key() == Qt::Key_Back && !QApplication::activePopupWidget()) {
@@ -1451,31 +1455,17 @@ protected:
 					}
 				} else {
 					QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
-					QWidget *top = watched->isWidgetType() ? static_cast<QWidget *>(watched)->window()
-									       : nullptr;
-					if (!top || top == mainWin) {
-						if (QWidget *modal = QApplication::activeModalWidget();
-						    modal && modal != mainWin) {
-							top = modal->window();
-						} else if (auto *win = qobject_cast<QWindow *>(watched)) {
-							for (QWidget *tlw : QApplication::topLevelWidgets()) {
-								if (tlw && tlw->isVisible() && tlw != mainWin &&
-								    tlw->windowHandle() == win) {
-									top = tlw;
-									break;
-								}
-							}
-						}
-					}
+					QWidget *top = resolveBackTarget(watched, mainWin);
 					if (top && top != mainWin) {
+						const QByteArray clsName = top->metaObject()->className();
+						const bool wasModal = top->isModal();
 						backEaten = true;
 						ke->accept();
 						QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
 						QApplication::sendEvent(top, &esc);
 						blog(LOG_DEBUG,
 						     "AndroidInputFilter: Back 键转换为 Escape 发送至 %s（modal=%d，accepted=%d）",
-						     top->metaObject()->className(), (int)top->isModal(),
-						     (int)esc.isAccepted());
+						     clsName.constData(), (int)wasModal, (int)esc.isAccepted());
 						return true;
 					}
 				}
@@ -1486,6 +1476,12 @@ protected:
 			return false;
 
 		switch (ev->type()) {
+		case QEvent::WindowActivate: {
+			if (auto *dlg = qobject_cast<QDialog *>(watched);
+			    dlg && dlg->isWindow() && static_cast<QWidget *>(dlg) != static_cast<OBSApp *>(qApp)->GetMainWindow())
+				recordRecentDialog(dlg);
+			break;
+		}
 		case QEvent::WindowDeactivate:
 			if (!obsAndroidShouldCancelOnWindowDeactivate(qobject_cast<QWidget *>(watched)))
 				break;
@@ -1570,6 +1566,12 @@ protected:
 			}
 			if (!pw->isWindow() || pw == static_cast<OBSApp *>(qApp)->GetMainWindow())
 				break;
+			if (auto *dlg = qobject_cast<QDialog *>(pw)) {
+				if (ev->type() == QEvent::Show)
+					recordRecentDialog(dlg);
+				else if (ev->type() == QEvent::Hide || ev->type() == QEvent::Close)
+					forgetRecentDialog(dlg);
+			}
 			const Qt::WindowFlags flags = pw->windowFlags();
 			const QRect geo = pw->geometry();
 			const char *kind = ev->type() == QEvent::Show
@@ -1884,8 +1886,77 @@ private:
 		modal->activateWindow();
 	}
 
+	void recordRecentDialog(QDialog *dlg)
+	{
+		if (!dlg)
+			return;
+		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
+			if (!recentDialogs.at(i) || recentDialogs.at(i) == dlg)
+				recentDialogs.removeAt(i);
+		}
+		recentDialogs.append(dlg);
+	}
+
+	void forgetRecentDialog(QDialog *dlg)
+	{
+		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
+			if (!recentDialogs.at(i) || recentDialogs.at(i) == dlg)
+				recentDialogs.removeAt(i);
+		}
+	}
+
+	QWidget *resolveBackTarget(QObject *watched, QWidget *mainWin)
+	{
+		/* 1. Active modal dialog always wins (Settings, Plugin Manager, ConfirmQuit, NameDialog, etc.). */
+		if (QWidget *modal = QApplication::activeModalWidget(); modal && modal->isVisible()) {
+			QWidget *modalTop = modal->window();
+			if (modalTop && modalTop != mainWin)
+				return modalTop;
+		}
+
+		/* 2. Top-level secondary window owning `watched` (including native child QWindows like OBSQTDisplay). */
+		if (watched->isWidgetType()) {
+			QWidget *wTop = static_cast<QWidget *>(watched)->window();
+			if (wTop && wTop->isVisible() && wTop != mainWin && !qobject_cast<QDockWidget *>(wTop))
+				return wTop;
+		} else if (auto *win = qobject_cast<QWindow *>(watched)) {
+			for (QWidget *tlw : QApplication::topLevelWidgets()) {
+				if (!tlw || !tlw->isVisible() || tlw == mainWin || qobject_cast<QDockWidget *>(tlw))
+					continue;
+				QWindow *tlwWin = tlw->windowHandle();
+				if (tlwWin &&
+				    (tlwWin == win || tlwWin->isAncestorOf(win, QWindow::IncludeTransients)))
+					return tlw;
+			}
+		}
+
+		/* 3. Active secondary top-level window (e.g. non-modal QDialog or floating projector). */
+		if (QWidget *active = QApplication::activeWindow();
+		    active && active->isVisible() && active != mainWin && !qobject_cast<QDockWidget *>(active))
+			return active;
+
+		/* 4. Fallback when Qt 6.12.1 delayed touch focus stole focusWindow() back to mainWin
+		 *    while a non-modal QDialog (e.g. OBSBasicProperties / OBSBasicFilters) is visible. */
+		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
+			QDialog *dlg = recentDialogs.at(i);
+			if (!dlg) {
+				recentDialogs.removeAt(i);
+				continue;
+			}
+			if (dlg->isWindow() && dlg->isVisible() && !dlg->isMinimized() && dlg != mainWin)
+				return dlg;
+		}
+		for (QWidget *tlw : QApplication::topLevelWidgets()) {
+			auto *dlg = qobject_cast<QDialog *>(tlw);
+			if (dlg && dlg->isWindow() && dlg->isVisible() && !dlg->isMinimized() && dlg != mainWin)
+				return dlg;
+		}
+		return nullptr;
+	}
+
 	QTimer timer{this};
 	QTimer refitTimer{this};
+	QList<QPointer<QDialog>> recentDialogs;
 	QPointer<QScreen> observedScreen;
 	QMetaObject::Connection screenAvailConn;
 	QMetaObject::Connection screenGeoConn;
