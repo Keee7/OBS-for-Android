@@ -23,6 +23,7 @@
 #include <util/base.h>
 #include <utility/OBSAndroidPluginStore.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -52,13 +53,14 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 	int failed = loadPluginsByInfo(bundledInfo, failedModules_);
 
 	// Third-party user plugins live in isolated immutable revision directories
-	// under $OBS_ROOT_PATH/user-plugins/store/<module>/<revision>/, indexed by
-	// index.json. Loading them one by one gives per-module crash attribution
-	// without modifying upstream libobs.
+	// under $OBS_ROOT_PATH/user-plugins/store/<module>/<revision>/, frozen for
+	// this boot session by prepareAndroidPluginBoot(). Loading them one by one
+	// gives per-module crash attribution and post-init verification without
+	// modifying upstream libobs.
 	const std::filesystem::path userRoot = OBSAndroidPlugin::Store::defaultRootFromEnv();
 	if (!userRoot.empty()) {
 		OBSAndroidPlugin::Store store(userRoot);
-		const OBSAndroidPlugin::PluginIndex index = store.loadActiveIndex();
+		const OBSAndroidPlugin::PluginIndex index = OBSAndroidPlugin::getAndroidFrozenBootIndex();
 		const uint32_t hostAbi = obs_android_host_plugin_abi_version();
 
 		for (const auto &[moduleName, rec] : index.plugins) {
@@ -75,6 +77,7 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 				blog(LOG_WARNING,
 				     "[android] Skipping user plugin '%s': incompatible tier='%s' or ABI=%u (host=%u)",
 				     moduleName.c_str(), rec.tier.c_str(), rec.abi_version, hostAbi);
+				OBSAndroidPlugin::markAndroidPluginModuleFailed(moduleName);
 				failedModules_.push_back(moduleName);
 				++failed;
 				continue;
@@ -86,6 +89,8 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 			if (!std::filesystem::is_regular_file(binFile)) {
 				blog(LOG_WARNING, "[android] Missing binary for user plugin '%s': %s",
 				     moduleName.c_str(), binFile.string().c_str());
+				if (rec.enabled)
+					OBSAndroidPlugin::markAndroidPluginModuleFailed(moduleName);
 				failedModules_.push_back(moduleName);
 				++failed;
 				continue;
@@ -101,7 +106,32 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 
 			if (rec.enabled)
 				OBSAndroidPlugin::markAndroidPluginLoadingModule(moduleName);
-			failed += loadPluginsByInfo(userInfo, failedModules_);
+			const int loadFailed = loadPluginsByInfo(userInfo, failedModules_);
+			failed += loadFailed;
+
+			if (rec.enabled) {
+				/* libobs does not increment fail_count when obs_module_load() returns false
+				 * (OBS_MODULE_FAILED_TO_INITIALIZE). Verify that the module actually loaded
+				 * cleanly before allowing it to be promoted to Last-Known-Good. */
+				const std::string &modKey = moduleName;
+				const bool disabledInManager = std::any_of(
+					modules_.begin(), modules_.end(),
+					[&modKey](const ModuleInfo &m) { return m.module_name == modKey && !m.enabled; });
+				obs_module_t *loadedMod = obs_get_module(moduleName.c_str());
+				if (loadedMod != nullptr && loadFailed == 0) {
+					OBSAndroidPlugin::markAndroidPluginModuleVerified(moduleName);
+				} else if (!disabledInManager) {
+					blog(LOG_WARNING,
+					     "[android] User plugin '%s' (rev=%s) failed to load or initialize; preserving prior LKG",
+					     moduleName.c_str(), rec.revision.c_str());
+					OBSAndroidPlugin::markAndroidPluginModuleFailed(moduleName);
+					if (std::find(failedModules_.begin(), failedModules_.end(), moduleName) ==
+					    failedModules_.end()) {
+						failedModules_.push_back(moduleName);
+						++failed;
+					}
+				}
+			}
 		}
 		OBSAndroidPlugin::markAndroidPluginPostLoad();
 	}

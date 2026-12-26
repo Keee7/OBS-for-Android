@@ -32,6 +32,7 @@ struct UserPluginRecord {
 	std::string revision;
 	std::string package_sha256;
 	std::string binary_sha256;
+	std::string content_sha256;
 	int64_t installed_at = 0;
 	bool enabled = true;
 	std::string source_label = "local";
@@ -43,8 +44,8 @@ struct UserPluginRecord {
 		       repository_url == other.repository_url && tier == other.tier && abi_version == other.abi_version &&
 		       ndk_major == other.ndk_major && min_sdk == other.min_sdk && revision == other.revision &&
 		       package_sha256 == other.package_sha256 && binary_sha256 == other.binary_sha256 &&
-		       installed_at == other.installed_at && enabled == other.enabled &&
-		       source_label == other.source_label;
+		       content_sha256 == other.content_sha256 && installed_at == other.installed_at &&
+		       enabled == other.enabled && source_label == other.source_label;
 	}
 	bool operator!=(const UserPluginRecord &other) const { return !(*this == other); }
 };
@@ -52,10 +53,14 @@ struct UserPluginRecord {
 struct PluginIndex {
 	int schema_version = kPluginIndexSchemaVersion;
 	std::map<std::string, UserPluginRecord> plugins;
+	/* Stored in index.lkg.json to retain one independent prior known-good revision
+	 * per module so users can still roll back manually after an upgrade succeeds. */
+	std::map<std::string, UserPluginRecord> previous_revisions;
 
 	bool operator==(const PluginIndex &other) const
 	{
-		return schema_version == other.schema_version && plugins == other.plugins;
+		return schema_version == other.schema_version && plugins == other.plugins &&
+		       previous_revisions == other.previous_revisions;
 	}
 	bool operator!=(const PluginIndex &other) const { return !(*this == other); }
 };
@@ -100,6 +105,7 @@ public:
 	std::filesystem::path binaryDir(const std::string &module, const std::string &revision) const;
 	std::filesystem::path binaryFile(const std::string &module, const std::string &revision) const;
 	std::filesystem::path dataDir(const std::string &module, const std::string &revision) const;
+	std::filesystem::path revisionSealFile(const std::string &module, const std::string &revision) const;
 	std::filesystem::path currentModuleLink(const std::string &module) const;
 	std::filesystem::path stableDataDir(const std::string &module, const std::string &revision) const;
 	void syncCurrentSymlinks(const PluginIndex &active) const;
@@ -115,12 +121,16 @@ public:
 	bool saveBootStateAtomic(const BootState &state) const;
 
 	/* Boot lifecycle & crash recovery.
-	 * If alreadySafeMode is true, user-plugin boot state is left untouched. */
+	 * Freezes the boot-loaded index snapshot; Safe Mode never promotes LKG. */
 	BootRecoveryResult prepareBootBeforePluginLoad(bool alreadySafeMode);
+	const PluginIndex &frozenBootIndex() const { return bootFrozenIndex_; }
 	void markLoadingModule(const std::string &moduleName);
+	void markModuleLoadVerified(const std::string &moduleName);
+	void markModuleLoadFailed(const std::string &moduleName);
 	void markPostLoadStage();
 	void markSceneInitStage();
 	void markAppBackgroundedDuringBoot();
+	void markAppForegroundedDuringBoot();
 	bool markBootHealthy();
 	std::string consumeRecoveryNotice();
 
@@ -129,12 +139,18 @@ public:
 	bool uninstallPlugin(const std::string &moduleName) const;
 	bool rollbackPluginToLkg(const std::string &moduleName) const;
 	bool hasRollbackRevision(const std::string &moduleName) const;
+	std::optional<UserPluginRecord> rollbackTargetFor(const std::string &moduleName) const;
 	bool setPluginEnabled(const std::string &moduleName, bool enabled) const;
 	std::vector<UserPluginRecord> listInstalledPlugins() const;
 	int gcUnusedRevisions() const;
 
 private:
 	std::filesystem::path rootDir_;
+	bool bootSessionActive_ = false;
+	bool bootSessionSafeMode_ = false;
+	PluginIndex bootFrozenIndex_;
+	std::set<std::string> bootVerifiedModules_;
+	std::set<std::string> bootFailedModules_;
 
 	static bool writeFileAtomic(const std::filesystem::path &target, const std::string &content);
 	static std::optional<std::string> readFileText(const std::filesystem::path &path);
@@ -148,11 +164,16 @@ private:
 bool isReservedBundledModule(std::string_view moduleName);
 void setReservedBundledModulesForTest(std::set<std::string> names);
 BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode);
+PluginIndex getAndroidFrozenBootIndex();
 void markAndroidPluginLoadingModule(const std::string &moduleName);
+void markAndroidPluginModuleVerified(const std::string &moduleName);
+void markAndroidPluginModuleFailed(const std::string &moduleName);
 void markAndroidPluginPostLoad();
 void markAndroidPluginSceneInit();
 void markAndroidPluginAppBackgrounded();
-void markAndroidPluginBootHealthy();
+void markAndroidPluginAppForegrounded();
+bool markAndroidPluginBootHealthy();
+bool isAndroidPluginBootActive();
 std::string consumeAndroidPluginRecoveryNotice();
 
 } // namespace OBSAndroidPlugin

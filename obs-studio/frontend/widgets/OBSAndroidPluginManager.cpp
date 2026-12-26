@@ -14,6 +14,7 @@
 #include <QApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFrame>
 #include <QGroupBox>
@@ -26,9 +27,14 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QtCore/private/qjnihelpers_p.h>
 
 #include <dlfcn.h>
 #include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
 #include <sys/stat.h>
 
 extern bool restart;
@@ -37,6 +43,37 @@ namespace {
 
 constexpr const char *kInstallerClass = "com/obsproject/studio/ObsPluginInstaller";
 namespace fs = std::filesystem;
+
+std::mutex g_openIntentMutex;
+bool g_importInProgress = false;
+QString g_lastIntentUri;
+QElapsedTimer g_lastIntentTimer;
+
+std::string buildRevisionSeal(const OBSAndroidPlugin::UserPluginRecord &rec)
+{
+	return "v1\ncontent=" + rec.content_sha256 + "\nbinary=" + rec.binary_sha256 + "\n";
+}
+
+bool readFileAll(const fs::path &path, std::string &out)
+{
+	std::ifstream ifs(path, std::ios::binary);
+	if (!ifs.is_open())
+		return false;
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	out = oss.str();
+	return true;
+}
+
+bool writeFileAll(const fs::path &path, const std::string &content)
+{
+	std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+	if (!ofs.is_open())
+		return false;
+	ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+	ofs.flush();
+	return ofs.good();
+}
 
 bool copyTreeRecursive(const fs::path &src, const fs::path &dst, std::string &errOut)
 {
@@ -78,12 +115,19 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 	const fs::path finalRevDir = store.revisionDir(rec.module, rec.revision);
 	const fs::path tempRevDir = store.rootDir() / "store" / rec.module / (".tmp-" + rec.revision);
 	const fs::path finalBinFile = store.binaryFile(rec.module, rec.revision);
+	const fs::path finalManifestFile = store.dataDir(rec.module, rec.revision) / "manifest.json";
+	const fs::path finalSealFile = store.revisionSealFile(rec.module, rec.revision);
+	const std::string expectedSeal = buildRevisionSeal(rec);
 
 	std::error_code ec;
-	/* If this exact immutable revision already exists with matching SHA-256, reuse it safely. */
-	if (fs::is_regular_file(finalBinFile, ec)) {
-		std::string existingSha;
-		if (OBSAndroidPlugin::computeFileSha256(finalBinFile, existingSha) && existingSha == rec.binary_sha256) {
+	/* Reuse an existing immutable revision directory ONLY when the seal proves both
+	 * binary_sha256 AND full content_sha256 (manifest + all data files) match. */
+	if (fs::is_regular_file(finalBinFile, ec) && fs::is_regular_file(finalManifestFile, ec)) {
+		std::string existingSeal;
+		std::string existingBinSha;
+		if (readFileAll(finalSealFile, existingSeal) && existingSeal == expectedSeal &&
+		    OBSAndroidPlugin::computeFileSha256(finalBinFile, existingBinSha) &&
+		    existingBinSha == rec.binary_sha256) {
 			return store.registerInstalledRevision(rec);
 		}
 	}
@@ -107,6 +151,12 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 
 	if (!copyTreeRecursive(val.staged_data_dir, tmpDataDir, errOut)) {
 		fs::remove_all(tempRevDir, ec);
+		return false;
+	}
+
+	if (!writeFileAll(tempRevDir / ".revision-seal", expectedSeal)) {
+		fs::remove_all(tempRevDir, ec);
+		errOut = "写入插件版本校验标记失败";
 		return false;
 	}
 
@@ -136,9 +186,12 @@ bool commitStagedRevision(const OBSAndroidPlugin::Store &store, const OBSAndroid
 }
 
 bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPluginValidation &val,
-			      const QString &fileName, bool isUpgrade, const QString &oldVersion)
+			      const QString &fileName, bool isUpgrade, const QString &oldVersion,
+			      const QString &oldId)
 {
 	const auto &rec = val.record;
+	const bool idMismatch = isUpgrade && !oldId.isEmpty() && oldId != QString::fromStdString(rec.id);
+
 	QDialog dlg(parent);
 	dlg.setWindowTitle(isUpgrade ? QStringLiteral("确认升级第三方插件") : QStringLiteral("确认安装第三方插件"));
 	dlg.setMinimumWidth(480);
@@ -169,12 +222,27 @@ bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPlu
 			   .arg(rec.abi_version)
 			   .arg(rec.ndk_major);
 	details += QStringLiteral("• 插件包 SHA-256：\n  %1\n").arg(QString::fromStdString(rec.package_sha256));
+	details += QStringLiteral("• 内容摘要（版本 %1）：\n  %2\n")
+			   .arg(QString::fromStdString(rec.revision), QString::fromStdString(rec.content_sha256));
 	details += QStringLiteral("• 二进制 SHA-256：\n  %1").arg(QString::fromStdString(rec.binary_sha256));
 
 	auto *infoLabel = new QLabel(details, &dlg);
 	infoLabel->setWordWrap(true);
 	infoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
 	layout->addWidget(infoLabel);
+
+	if (idMismatch) {
+		auto *idWarn = new QLabel(
+			QStringLiteral(
+				"<b>高风险警告：</b>该插件与已安装的同名模块 <b>%1</b> 的插件 ID 不一致"
+				"（旧 ID：%2 → 新 ID：%3），可能来自不同发布者，请谨慎确认！")
+				.arg(QString::fromStdString(rec.module).toHtmlEscaped(), oldId.toHtmlEscaped(),
+				     QString::fromStdString(rec.id).toHtmlEscaped()),
+			&dlg);
+		idWarn->setWordWrap(true);
+		idWarn->setStyleSheet(QStringLiteral("padding: 8px; border: 2px solid #dc2626; border-radius: 4px;"));
+		layout->addWidget(idWarn);
+	}
 
 	auto *warnLabel = new QLabel(
 		QStringLiteral(
@@ -195,6 +263,74 @@ bool showInstallConfirmDialog(QWidget *parent, const OBSAndroidPlugin::StagedPlu
 
 	return dlg.exec() == QDialog::Accepted;
 }
+
+void triggerPendingUriImportOnUiThread(QPointer<QWidget> guard, const QString &uri)
+{
+	if (!guard || uri.isEmpty())
+		return;
+
+	{
+		std::lock_guard<std::mutex> lk(g_openIntentMutex);
+		if (g_importInProgress) {
+			blog(LOG_INFO, "[android-plugins] Ignoring concurrent plugin open intent while import dialog is open");
+			return;
+		}
+		if (g_lastIntentTimer.isValid() && g_lastIntentTimer.elapsed() < 1500 && g_lastIntentUri == uri) {
+			blog(LOG_INFO, "[android-plugins] Deduplicated repeated plugin open intent");
+			return;
+		}
+		g_importInProgress = true;
+		g_lastIntentUri = uri;
+		g_lastIntentTimer.start();
+	}
+
+	const bool installed = obsAndroidPluginImportInteractive(guard, uri);
+
+	{
+		std::lock_guard<std::mutex> lk(g_openIntentMutex);
+		g_importInProgress = false;
+	}
+
+	if (installed && guard) {
+		const QMessageBox::StandardButton btn = QMessageBox::question(
+			guard, QStringLiteral("插件已安装"),
+			QStringLiteral("插件已安装成功，需要重启 OBS 后生效。是否立即重启？"));
+		if (btn == QMessageBox::Yes) {
+			restart = true;
+			guard->close();
+		}
+	}
+}
+
+class ObsPluginNewIntentListener : public QtAndroidPrivate::NewIntentListener {
+public:
+	explicit ObsPluginNewIntentListener(QPointer<QWidget> mainWindow) : mainWindow_(std::move(mainWindow)) {}
+
+	bool handleNewIntent(JNIEnv *, jobject intent) override
+	{
+		if (!intent || !mainWindow_)
+			return false;
+		const QJniObject ctx = obsAndroidAppContext();
+		if (!ctx.isValid())
+			return false;
+		const QJniObject uriObj = QJniObject::callStaticObjectMethod(
+			kInstallerClass, "extractOpenPluginUriFromIntent",
+			"(Landroid/content/Context;Landroid/content/Intent;)Ljava/lang/String;",
+			ctx.object<jobject>(), intent);
+		const QString uri = uriObj.isValid() ? uriObj.toString().trimmed() : QString();
+		if (uri.isEmpty())
+			return false;
+
+		QPointer<QWidget> guard = mainWindow_;
+		QMetaObject::invokeMethod(
+			guard, [guard, uri]() { triggerPendingUriImportOnUiThread(guard, uri); },
+			Qt::QueuedConnection);
+		return true;
+	}
+
+private:
+	QPointer<QWidget> mainWindow_;
+};
 
 } // namespace
 
@@ -264,8 +400,14 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 	opts.host_libobs_api_ver = LIBOBS_API_VER;
 	opts.host_symbol_exists = [](const std::string &sym) { return dlsym(RTLD_DEFAULT, sym.c_str()) != nullptr; };
 
-	const OBSAndroidPlugin::StagedPluginValidation validation = OBSAndroidPlugin::validateStagedPackage(
-		fs::path(stagingDir.toStdString()), packageSha256.toStdString(), opts);
+	OBSAndroidPlugin::StagedPluginValidation validation;
+	try {
+		validation = OBSAndroidPlugin::validateStagedPackage(
+			fs::path(stagingDir.toStdString()), packageSha256.toStdString(), opts);
+	} catch (const std::exception &e) {
+		validation.ok = false;
+		validation.error = std::string("插件校验异常：") + e.what();
+	}
 
 	if (!validation.ok) {
 		discardStage();
@@ -280,8 +422,9 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 	const auto itExisting = currentIdx.plugins.find(validation.record.module);
 	const bool isUpgrade = (itExisting != currentIdx.plugins.end());
 	const QString oldVersion = isUpgrade ? QString::fromStdString(itExisting->second.version) : QString();
+	const QString oldId = isUpgrade ? QString::fromStdString(itExisting->second.id) : QString();
 
-	if (!showInstallConfirmDialog(parent, validation, displayFileName, isUpgrade, oldVersion)) {
+	if (!showInstallConfirmDialog(parent, validation, displayFileName, isUpgrade, oldVersion, oldId)) {
 		discardStage();
 		return false;
 	}
@@ -310,26 +453,55 @@ void obsAndroidPluginAttachBootHealthMonitor(QWidget *mainWindow)
 
 	QPointer<QWidget> guard(mainWindow);
 
-	/* Mark app backgrounding during startup so Android LMK / recents swipe does not
-	 * falsely trigger a plugin crash rollback on next launch. */
-	QObject::connect(qApp, &QGuiApplication::applicationStateChanged, mainWindow, [](Qt::ApplicationState state) {
-		if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden)
-			OBSAndroidPlugin::markAndroidPluginAppBackgrounded();
+	/* Register warm onNewIntent listener so opening a .obsplugin while OBS is
+	 * already running immediately launches the install confirmation flow. */
+	auto intentListener = std::make_shared<ObsPluginNewIntentListener>(guard);
+	QtAndroidPrivate::registerNewIntentListener(intentListener.get());
+	QObject::connect(mainWindow, &QObject::destroyed, mainWindow, [intentListener]() {
+		QtAndroidPrivate::unregisterNewIntentListener(intentListener.get());
 	});
 
-	/* Promote active plugin index to Last-Known-Good after a short healthy uptime window. */
-	QTimer::singleShot(6000, mainWindow, [guard] {
-		if (!guard)
-			return;
+	/* Reusable foreground health promotion timer: pauses if a permission dialog or
+	 * background switch interrupts startup, and automatically re-arms on return to
+	 * Qt::ApplicationActive so boot-state never stalls in scene_init. */
+	if (OBSAndroidPlugin::isAndroidPluginBootActive()) {
+		auto *healthTimer = new QTimer(mainWindow);
+		healthTimer->setSingleShot(true);
+		healthTimer->setInterval(6000);
+
+		QObject::connect(healthTimer, &QTimer::timeout, mainWindow, [guard, healthTimer]() {
+			if (!guard || !OBSAndroidPlugin::isAndroidPluginBootActive())
+				return;
+			if (qApp->applicationState() == Qt::ApplicationActive) {
+				OBSAndroidPlugin::markAndroidPluginBootHealthy();
+				healthTimer->stop();
+			} else {
+				OBSAndroidPlugin::markAndroidPluginAppBackgrounded();
+			}
+		});
+
+		QObject::connect(qApp, &QGuiApplication::applicationStateChanged, mainWindow,
+				 [healthTimer](Qt::ApplicationState state) {
+					 if (!OBSAndroidPlugin::isAndroidPluginBootActive())
+						 return;
+					 if (state == Qt::ApplicationActive) {
+						 OBSAndroidPlugin::markAndroidPluginAppForegrounded();
+						 if (!healthTimer->isActive())
+							 healthTimer->start();
+					 } else {
+						 healthTimer->stop();
+						 OBSAndroidPlugin::markAndroidPluginAppBackgrounded();
+					 }
+				 });
+
 		if (qApp->applicationState() == Qt::ApplicationActive) {
-			OBSAndroidPlugin::markAndroidPluginBootHealthy();
+			healthTimer->start();
 		} else {
-			/* App was backgrounded before 6s elapsed; avoid false rollback and promote when active. */
 			OBSAndroidPlugin::markAndroidPluginAppBackgrounded();
 		}
-	});
+	}
 
-	/* Surface any crash-recovery rollback/auto-disable notice after window expose. */
+	/* Surface any crash-recovery notice and cold-launch .obsplugin intent after expose. */
 	QTimer::singleShot(900, mainWindow, [guard] {
 		if (!guard)
 			return;
@@ -339,7 +511,6 @@ void obsAndroidPluginAttachBootHealthMonitor(QWidget *mainWindow)
 					     QString::fromStdString(notice));
 		}
 
-		/* Check if OBS was launched via "Open with OBS" on a .obsplugin file. */
 		const QJniObject act = obsAndroidActivity();
 		if (!act.isValid())
 			return;
@@ -348,15 +519,7 @@ void obsAndroidPluginAttachBootHealthMonitor(QWidget *mainWindow)
 			"(Landroid/app/Activity;)Ljava/lang/String;", act.object<jobject>());
 		const QString pendingUri = uriObj.isValid() ? uriObj.toString().trimmed() : QString();
 		if (!pendingUri.isEmpty()) {
-			if (obsAndroidPluginImportInteractive(guard, pendingUri)) {
-				const QMessageBox::StandardButton btn = QMessageBox::question(
-					guard, QStringLiteral("插件已安装"),
-					QStringLiteral("插件已安装成功，需要重启 OBS 后生效。是否立即重启？"));
-				if (btn == QMessageBox::Yes) {
-					restart = true;
-					guard->close();
-				}
-			}
+			triggerPendingUriImportOnUiThread(guard, pendingUri);
 		}
 	});
 }
@@ -428,8 +591,12 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 			label->setWordWrap(true);
 			rowLayout->addWidget(label, 1);
 
-			if (store.hasRollbackRevision(rec.module)) {
-				auto *rollbackBtn = new QPushButton(QStringLiteral("回滚"), rowFrame);
+			if (const auto rollbackTarget = store.rollbackTargetFor(rec.module); rollbackTarget.has_value()) {
+				const QString rbLabel = rollbackTarget->version.empty()
+								? QStringLiteral("回滚")
+								: QStringLiteral("回滚至 v%1")
+									  .arg(QString::fromStdString(rollbackTarget->version));
+				auto *rollbackBtn = new QPushButton(rbLabel, rowFrame);
 				const std::string modName = rec.module;
 				QObject::connect(rollbackBtn, &QPushButton::clicked, dialog,
 						 [dialog, modName, onStoreMutated, rebuildList]() {

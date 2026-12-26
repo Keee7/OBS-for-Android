@@ -86,12 +86,69 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	auto boot1 = store.prepareBootBeforePluginLoad(false);
 	assert(!boot1.force_safe_mode && !boot1.rolled_back_to_lkg && boot1.disabled_module.empty());
 	store.markLoadingModule(r1.module);
+	store.markModuleLoadVerified(r1.module);
 	store.markPostLoadStage();
 	store.markSceneInitStage();
 	assert(store.markBootHealthy());
 	assert(store.loadLkgIndex().plugins.at("alpha-filter").revision == "rev11111");
 
-	// 3. Upgrade to rev2, simulate crash DURING loading alpha-filter -> auto-rollback to rev1!
+	// 2b. P0-1 regression: upgrade to rev_fail whose obs_module_load() returns false ->
+	// markBootHealthy() MUST NOT overwrite LKG with rev_fail and MUST NOT GC rev11111!
+	UserPluginRecord rFail = r1;
+	rFail.version = "2.0.0-bad";
+	rFail.revision = "revfail2";
+	writeText(store.binaryFile(rFail.module, rFail.revision), "elf-v2-fail");
+	assert(store.registerInstalledRevision(rFail));
+	assert(store.hasRollbackRevision(rFail.module));
+
+	auto bootFail = store.prepareBootBeforePluginLoad(false);
+	assert(!bootFail.force_safe_mode);
+	store.markLoadingModule(rFail.module);
+	store.markModuleLoadFailed(rFail.module);
+	store.markPostLoadStage();
+	store.markSceneInitStage();
+	assert(store.markBootHealthy());
+	assert(store.loadLkgIndex().plugins.at("alpha-filter").revision == "rev11111");
+	assert(fs::exists(store.revisionDir("alpha-filter", "rev11111")));
+	assert(store.hasRollbackRevision("alpha-filter"));
+	assert(store.rollbackPluginToLkg("alpha-filter"));
+	assert(store.loadActiveIndex().plugins.at("alpha-filter").revision == "rev11111");
+
+	// 2c. P0-1b regression: successful upgrade rev11111 -> rev15000 preserves rev11111 in previous_revisions!
+	UserPluginRecord r15 = r1;
+	r15.version = "1.5.0";
+	r15.revision = "rev15000";
+	writeText(store.binaryFile(r15.module, r15.revision), "elf-v15");
+	assert(store.registerInstalledRevision(r15));
+
+	auto boot15 = store.prepareBootBeforePluginLoad(false);
+	assert(!boot15.force_safe_mode);
+	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
+	store.markPostLoadStage();
+	store.markSceneInitStage();
+
+	// 2d. P0-1c regression: installing a brand-new revision DURING the 6s boot window MUST NOT
+	// promote the never-loaded revision to LKG and MUST NOT GC it!
+	UserPluginRecord rPending = r1;
+	rPending.version = "1.6.0-pending";
+	rPending.revision = "rev16000";
+	writeText(store.binaryFile(rPending.module, rPending.revision), "elf-v16");
+	assert(store.registerInstalledRevision(rPending));
+
+	assert(store.markBootHealthy());
+	assert(store.loadLkgIndex().plugins.at("alpha-filter").revision == "rev15000");
+	assert(store.loadLkgIndex().previous_revisions.at("alpha-filter").revision == "rev11111");
+	assert(fs::exists(store.revisionDir("alpha-filter", "rev11111")));
+	assert(fs::exists(store.revisionDir("alpha-filter", "rev16000"))); // pending active rev preserved!
+
+	// Roll back active to rev15000 for subsequent crash tests
+	assert(store.registerInstalledRevision(r15));
+	// Also test manual rollback from healthy rev15000 back to previous rev11111
+	assert(store.hasRollbackRevision("alpha-filter"));
+	assert(store.rollbackTargetFor("alpha-filter")->revision == "rev11111");
+
+	// 3. Upgrade to rev2, simulate crash DURING loading alpha-filter -> auto-rollback to LKG rev15000!
 	UserPluginRecord r2 = r1;
 	r2.version = "2.0.0";
 	r2.revision = "rev22222";
@@ -107,10 +164,15 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	auto boot3 = store.prepareBootBeforePluginLoad(false);
 	assert(boot3.rolled_back_module == "alpha-filter");
 	assert(!boot3.force_safe_mode);
-	assert(store.loadActiveIndex().plugins.at("alpha-filter").revision == "rev11111");
+	assert(store.loadActiveIndex().plugins.at("alpha-filter").revision == "rev15000");
+	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
+	store.markPostLoadStage();
+	store.markSceneInitStage();
 	assert(store.markBootHealthy());
-	// GC should have cleaned rev22222 after rev11111 became both active & LKG
+	// GC should have cleaned crashed rev22222 while keeping rev15000 (LKG) and rev11111 (previous)
 	assert(!fs::exists(store.revisionDir("alpha-filter", "rev22222")));
+	assert(fs::exists(store.revisionDir("alpha-filter", "rev15000")));
 	assert(fs::exists(store.revisionDir("alpha-filter", "rev11111")));
 
 	// 4. Install brand-new plugin beta-filter, crash during loading -> auto-disabled (alpha stays enabled)
@@ -132,6 +194,10 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	assert(boot4.disabled_module == "beta-filter");
 	assert(!store.loadActiveIndex().plugins.at("beta-filter").enabled);
 	assert(store.loadActiveIndex().plugins.at("alpha-filter").enabled);
+	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
+	store.markPostLoadStage();
+	store.markSceneInitStage();
 	assert(store.markBootHealthy());
 
 	// 5. Late startup crash (scene_init) after index change -> full rollback to LKG
@@ -144,6 +210,7 @@ static void testStoreLifecycle(const fs::path &baseDir)
 
 	store.prepareBootBeforePluginLoad(false);
 	store.markLoadingModule("gamma-filter");
+	store.markModuleLoadVerified("gamma-filter");
 	store.markPostLoadStage();
 	store.markSceneInitStage();
 	// Crash in scene_init!
@@ -151,17 +218,28 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	auto boot5 = store.prepareBootBeforePluginLoad(false);
 	assert(boot5.rolled_back_to_lkg);
 	assert(store.loadActiveIndex().plugins.count("gamma-filter") == 0);
+	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
+	store.markPostLoadStage();
+	store.markSceneInitStage();
 	assert(store.markBootHealthy());
 
-	// 6. Backgrounded during boot -> MUST NOT trigger rollback or safe mode!
+	// 6. Backgrounded during boot + foreground resume -> MUST NOT trigger rollback, and healthy works on resume!
 	store.prepareBootBeforePluginLoad(false);
 	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
 	store.markSceneInitStage();
 	store.markAppBackgroundedDuringBoot();
 	// Process reclaimed by Android LMK!
 
 	auto boot6 = store.prepareBootBeforePluginLoad(false);
 	assert(!boot6.force_safe_mode && !boot6.rolled_back_to_lkg && boot6.disabled_module.empty());
+	store.markLoadingModule("alpha-filter");
+	store.markModuleLoadVerified("alpha-filter");
+	store.markSceneInitStage();
+	store.markAppBackgroundedDuringBoot();
+	store.markAppForegroundedDuringBoot();
+	assert(!store.loadBootState().backgrounded_during_boot);
 	assert(store.markBootHealthy());
 
 	// 7. Repeated late crashes on LKG -> force Safe Mode!
@@ -175,14 +253,21 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	auto boot8 = store.prepareBootBeforePluginLoad(false);
 	assert(boot8.force_safe_mode);
 
-	// 8. Manual Safe Mode does not mutate active index
+	// 8. P0-1d regression: Safe Mode MUST NOT promote any pending plugin to LKG!
+	UserPluginRecord s1 = r1;
+	s1.version = "9.9.9-safe-unverified";
+	s1.revision = "rev99999";
+	writeText(store.binaryFile(s1.module, s1.revision), "elf-v999");
+	assert(store.registerInstalledRevision(s1));
 	auto boot9 = store.prepareBootBeforePluginLoad(true);
 	assert(!boot9.force_safe_mode);
+	assert(!store.markBootHealthy());
+	assert(store.loadLkgIndex().plugins.at("alpha-filter").revision == "rev15000");
 
-	// 9. Uninstall removes from active index; GC cleans after healthy boot
+	// 9. Uninstall removes from active index; LKG rev stays on disk until next healthy boot
 	assert(store.uninstallPlugin("alpha-filter"));
 	assert(store.loadActiveIndex().plugins.count("alpha-filter") == 0);
-	assert(fs::exists(store.revisionDir("alpha-filter", "rev11111"))); // still kept for LKG until next healthy boot
+	assert(fs::exists(store.revisionDir("alpha-filter", "rev15000")));
 
 	std::cout << "PASS: OBSAndroidPluginStore lifecycle & crash recovery tests\n";
 }
@@ -204,6 +289,19 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		assert(res.record.module == "good-plug");
 		assert(res.elf_abi_version == 1u);
 		assert(res.min_load_align >= 16384u);
+		assert(!res.record.content_sha256.empty());
+
+		// P0-2 regression: identical .so with modified data/ resource MUST produce a different revision!
+		auto res2 = validateStagedPackage(fixturesDir / "good-res-updated", "pkgsha2", opts);
+		if (!res2.ok) {
+			std::cerr << "FAIL: expected good-res-updated fixture to pass, got: " << res2.error << "\n";
+			std::exit(1);
+		}
+		assert(res2.record.binary_sha256 == res.record.binary_sha256);
+		assert(res2.record.content_sha256 != res.record.content_sha256);
+		assert(res2.record.revision != res.record.revision);
+		std::cout << "  OK resource-only upgrade produced distinct rev: "
+			  << res.record.revision << " -> " << res2.record.revision << "\n";
 	}
 
 	const char *badCases[] = {
@@ -213,6 +311,7 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		"forbidden-qt",
 		"forbidden-fe-sym",
 		"extra-private-so",
+		"bad-manifest-types",
 	};
 	for (const char *name : badCases) {
 		auto res = validateStagedPackage(fixturesDir / name, "pkgsha", opts);
@@ -290,14 +389,21 @@ def write_manifest(data_dir: Path, mod: str, abi_ver: int = 1, tier: str = "pure
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools-root", type=Path, default=REPO_ROOT.parent / "build-tools")
+    parser.add_argument("--ndk-dir", type=Path, help="Optional explicit Android NDK directory")
+    parser.add_argument("--deps-include-dir", type=Path, help="Optional android-deps include dir containing simde/")
     parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6120-review")
     parser.add_argument("--device", help="ADB serial to run arm64-v8a C++ Store+Validator tests on-device")
     args = parser.parse_args()
 
     # 1. Run ABI baseline verification
-    subprocess.run([sys.executable, str(VERIFY_ABI_SCRIPT), "--build-dir", str(args.build_dir)], check=True)
+    abi_cmd = [sys.executable, str(VERIFY_ABI_SCRIPT), "--build-dir", str(args.build_dir)]
+    if args.ndk_dir:
+        abi_cmd.extend(["--ndk-dir", str(args.ndk_dir)])
+    if args.deps_include_dir:
+        abi_cmd.extend(["--deps-include-dir", str(args.deps_include_dir)])
+    subprocess.run(abi_cmd, check=True)
 
-    ndk_dir = find_ndk_dir(args.tools_root)
+    ndk_dir = args.ndk_dir if (args.ndk_dir and args.ndk_dir.is_dir()) else find_ndk_dir(args.tools_root)
     host = "windows-x86_64" if os.name == "nt" else "linux-x86_64"
     bin_dir = ndk_dir / "toolchains/llvm/prebuilt" / host / "bin"
     ext = ".cmd" if os.name == "nt" else ""
@@ -307,10 +413,13 @@ def main():
     deps_inc = []
     if (args.build_dir / "config").is_dir():
         deps_inc.append(args.build_dir / "config")
-    for cand in sorted(args.tools_root.glob("android-deps*/arm64-v8a/include")):
-        if (cand / "simde").is_dir():
-            deps_inc.append(cand)
-            break
+    if args.deps_include_dir and (args.deps_include_dir / "simde").is_dir():
+        deps_inc.append(args.deps_include_dir)
+    else:
+        for cand in sorted(args.tools_root.glob("android-deps*/arm64-v8a/include")):
+            if (cand / "simde").is_dir():
+                deps_inc.append(cand)
+                break
 
     libobs_dir = args.build_dir / "libobs"
     fe_dir = args.build_dir / "frontend/api"
@@ -373,8 +482,45 @@ bool obs_module_load(void) { return obs_frontend_get_main_window() != 0; }
             so = bdir / f"{mod}.so"
             build_synthetic_so(clang, src, so, flags, deps_inc)
             write_manifest(fdir / "data", mod, abi_ver=abi_v)
+            if folder == "good":
+                (fdir / "data/sample.effect").write_text("// shader v1\n", encoding="utf-8")
             if folder == "extra-private-so":
                 (bdir / "libextra.so").write_bytes(b"\x7fELF")
+
+        # P0-2 fixture: byte-identical .so as "good", only data/manifest.json & sample.effect changed
+        res_upd = fixtures / "good-res-updated"
+        (res_upd / "bin/arm64-v8a").mkdir(parents=True)
+        (res_upd / "bin/arm64-v8a/good-plug.so").write_bytes(
+            (fixtures / "good/bin/arm64-v8a/good-plug.so").read_bytes()
+        )
+        write_manifest(res_upd / "data", "good-plug", abi_ver=1)
+        m_upd = json.loads((res_upd / "data/manifest.json").read_text(encoding="utf-8"))
+        m_upd["version"] = "1.1.0"
+        (res_upd / "data/manifest.json").write_text(json.dumps(m_upd, indent=2), encoding="utf-8")
+        (res_upd / "data/sample.effect").write_text("// shader v2 updated\n", encoding="utf-8")
+
+        # P1-3 fixture: malformed JSON field types (must not throw uncaught nlohmann::type_error)
+        bad_types = fixtures / "bad-manifest-types"
+        (bad_types / "bin/arm64-v8a").mkdir(parents=True)
+        (bad_types / "bin/arm64-v8a/good-plug.so").write_bytes(
+            (fixtures / "good/bin/arm64-v8a/good-plug.so").read_bytes()
+        )
+        (bad_types / "data").mkdir(parents=True)
+        (bad_types / "data/manifest.json").write_text(
+            json.dumps({
+                "id": 12345,
+                "display_name": ["not", "a", "string"],
+                "urls": "not-an-object",
+                "android": {
+                    "arch": "arm64-v8a",
+                    "tier": "pure-c",
+                    "abi_version": "1",
+                    "ndk_major": 30,
+                    "min_sdk": 29,
+                },
+            }),
+            encoding="utf-8",
+        )
 
         # Test pack-obsplugin.py on host: good must pass, bad ELF cases must fail
         out_pkg = tmp / "good-plug.obsplugin"

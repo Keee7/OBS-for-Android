@@ -180,8 +180,15 @@ public final class ObsPluginInstaller {
         if (activity == null) {
             return "";
         }
-        Intent intent = activity.getIntent();
-        if (intent == null) {
+        return extractOpenPluginUriFromIntent(activity, activity.getIntent());
+    }
+
+    /**
+     * Extracts a .obsplugin URI from any Intent (cold launch or warm onNewIntent)
+     * and clears it from the Intent so it is not re-triggered.
+     */
+    public static String extractOpenPluginUriFromIntent(Context ctx, Intent intent) {
+        if (ctx == null || intent == null) {
             return "";
         }
         String action = intent.getAction();
@@ -195,11 +202,10 @@ public final class ObsPluginInstaller {
             return "";
         }
         String uriStr = uri.toString();
-        String name = resolveDisplayName(activity, uriStr).toLowerCase(Locale.ROOT);
+        String name = resolveDisplayName(ctx, uriStr).toLowerCase(Locale.ROOT);
         if (!name.endsWith(".obsplugin") && !uriStr.toLowerCase(Locale.ROOT).endsWith(".obsplugin")) {
             return "";
         }
-        // Clear so orientation/recreate doesn't re-trigger install prompt.
         intent.setData(null);
         intent.removeExtra(Intent.EXTRA_STREAM);
         return uriStr;

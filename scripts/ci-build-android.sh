@@ -400,6 +400,40 @@ package_apk() {
     echo "  未签名 APK：$apk"
 }
 
+verify_plugin_ecosystem() {
+    log "插件生态 ABI、SDK 与示例插件 CI 校验"
+    local apk
+    apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
+    python3 "$SCRIPT_DIR/verify-android-plugin-abi.py" \
+        --ndk-dir "$NDK" \
+        --build-dir "$BUILD_DIR" \
+        --deps-include-dir "$PREFIX/include" \
+        --apk "$apk"
+
+    local sdk_dir="$BUILD_DIR/android-plugin-sdk"
+    local sample_build="$BUILD_DIR/sample-plugin-build"
+    local sample_pkg="$BUILD_DIR/android-sample-tint-filter.obsplugin"
+    python3 "$SCRIPT_DIR/export-android-plugin-sdk.py" \
+        --build-dir "$BUILD_DIR" \
+        --output-dir "$sdk_dir"
+    rm -rf "$sample_build"
+    cmake -S "$ROOT/examples/android-sample-tint-filter" -B "$sample_build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$ABI" \
+        -DANDROID_PLATFORM="android-$API" \
+        -DANDROID_STL=c++_shared \
+        -DOBSAndroidPlugin_DIR="$sdk_dir/lib/cmake/OBSAndroidPlugin"
+    cmake --build "$sample_build" -j"$JOBS"
+    python3 "$sdk_dir/tools/pack-obsplugin.py" \
+        --binary "$sample_build/android-sample-tint-filter.so" \
+        --data "$ROOT/examples/android-sample-tint-filter/data" \
+        --output "$sample_pkg"
+    python3 "$SCRIPT_DIR/tests/test-android-plugin-ecosystem.py" \
+        --ndk-dir "$NDK" \
+        --deps-include-dir "$PREFIX/include" \
+        --build-dir "$BUILD_DIR"
+}
+
 sign_apk() {
     local apk out
     apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
@@ -470,6 +504,7 @@ configure_obs
 
 build_obs
 package_apk
+verify_plugin_ecosystem
 sign_apk
 
 log "完成"

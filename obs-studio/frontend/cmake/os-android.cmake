@@ -74,7 +74,8 @@ target_include_directories(obs-studio PRIVATE "${settings_ui_dir}")
 #    （NDK libmediandk.so，api 29+）和 ANativeWindow_*（libandroid.so）。
 #    libobs 那边是在自己的 os-android.cmake 里 PRIVATE 链的，不外泄给前端。
 find_package(FFmpeg REQUIRED COMPONENTS swresample)
-target_link_libraries(obs-studio PRIVATE FFmpeg::swresample mediandk android)
+find_package(Qt6 REQUIRED COMPONENTS CorePrivate)
+target_link_libraries(obs-studio PRIVATE FFmpeg::swresample Qt6::CorePrivate mediandk android)
 
 # 3) 静态 FFmpeg 链进**共享库**：ld.lld 会因 R_X86_64_PC32 重定位拒绝 ——
 #    libavcodec.a 里 ff_pb_*/ff_pw_* 常量是**全局可见、可被抢占**的数据符号，链成可执行

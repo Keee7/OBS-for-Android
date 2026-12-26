@@ -202,6 +202,119 @@ bool startsWith(const std::string &s, const char *prefix)
 	return s.size() >= n && s.compare(0, n, prefix) == 0;
 }
 
+bool readOptionalString(const json &obj, const char *key, size_t maxLen, std::string &outVal, std::string &errOut)
+{
+	auto it = obj.find(key);
+	if (it == obj.end() || it->is_null())
+		return true;
+	if (!it->is_string()) {
+		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 类型错误（必须为字符串）";
+		return false;
+	}
+	const std::string val = it->get<std::string>();
+	if (val.size() > maxLen) {
+		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 长度超出限制";
+		return false;
+	}
+	outVal = val;
+	return true;
+}
+
+bool readRequiredString(const json &obj, const char *key, size_t maxLen, std::string &outVal, std::string &errOut)
+{
+	auto it = obj.find(key);
+	if (it == obj.end() || !it->is_string()) {
+		errOut = std::string("data/manifest.json 缺少必需字符串字段 \"") + key + "\"";
+		return false;
+	}
+	const std::string val = it->get<std::string>();
+	if (val.empty() || val.size() > maxLen) {
+		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 为空或长度超限";
+		return false;
+	}
+	outVal = val;
+	return true;
+}
+
+bool readRequiredUint32(const json &obj, const char *key, uint32_t &outVal, std::string &errOut)
+{
+	auto it = obj.find(key);
+	if (it == obj.end() || !it->is_number_unsigned()) {
+		errOut = std::string("data/manifest.json 缺少必需无符号整数字段 \"") + key + "\"";
+		return false;
+	}
+	const uint64_t raw = it->get<uint64_t>();
+	if (raw > UINT32_MAX) {
+		errOut = std::string("data/manifest.json 字段 \"") + key + "\" 数值越界";
+		return false;
+	}
+	outVal = static_cast<uint32_t>(raw);
+	return true;
+}
+
+bool computeStagedContentSha256(const std::vector<uint8_t> &elfBytes, const fs::path &dataDir, std::string &hexOut,
+				std::string &errOut)
+{
+	Sha256 sha;
+	static constexpr char kBinTag[] = "OBS_ANDROID_PLUGIN_V1_BIN";
+	sha.update(reinterpret_cast<const uint8_t *>(kBinTag), sizeof(kBinTag));
+	const uint64_t binSz = static_cast<uint64_t>(elfBytes.size());
+	uint8_t szBuf[8];
+	for (int i = 0; i < 8; ++i)
+		szBuf[i] = static_cast<uint8_t>((binSz >> (i * 8)) & 0xffu);
+	sha.update(szBuf, sizeof(szBuf));
+	sha.update(elfBytes.data(), elfBytes.size());
+
+	std::error_code ec;
+	std::vector<std::pair<std::string, fs::path>> dataFiles;
+	for (const auto &entry : fs::recursive_directory_iterator(dataDir, ec)) {
+		if (ec) {
+			errOut = "计算资源摘要时遍历 data/ 失败";
+			return false;
+		}
+		if (entry.is_regular_file(ec)) {
+			const std::string rel = fs::relative(entry.path(), dataDir, ec).generic_string();
+			if (ec) {
+				errOut = "计算资源相对路径失败";
+				return false;
+			}
+			dataFiles.emplace_back(rel, entry.path());
+		}
+	}
+	std::sort(dataFiles.begin(), dataFiles.end(),
+		  [](const auto &a, const auto &b) { return a.first < b.first; });
+
+	std::array<uint8_t, 32768> buf{};
+	for (const auto &[rel, path] : dataFiles) {
+		static constexpr char kFileTag[] = "FILE";
+		sha.update(reinterpret_cast<const uint8_t *>(kFileTag), sizeof(kFileTag));
+		sha.update(reinterpret_cast<const uint8_t *>(rel.data()), rel.size() + 1);
+		std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+		if (!ifs.is_open()) {
+			errOut = "计算资源摘要时无法读取文件：" + rel;
+			return false;
+		}
+		const uint64_t fsz = static_cast<uint64_t>(ifs.tellg());
+		for (int i = 0; i < 8; ++i)
+			szBuf[i] = static_cast<uint8_t>((fsz >> (i * 8)) & 0xffu);
+		sha.update(szBuf, sizeof(szBuf));
+		ifs.seekg(0, std::ios::beg);
+		while (ifs.good()) {
+			ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+			const std::streamsize n = ifs.gcount();
+			if (n > 0)
+				sha.update(buf.data(), static_cast<size_t>(n));
+		}
+		if (!ifs.eof() && ifs.fail()) {
+			errOut = "计算资源摘要时读取文件失败：" + rel;
+			return false;
+		}
+	}
+
+	hexOut = sha.finalHex();
+	return true;
+}
+
 } // namespace
 
 bool computeFileSha256(const fs::path &path, std::string &hexOut)
@@ -227,6 +340,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 					     const ValidationOptions &options)
 {
 	StagedPluginValidation out;
+	try {
 	std::error_code ec;
 
 	if (!fs::is_directory(stagingDir, ec)) {
@@ -303,11 +417,42 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	}
 
 	const json &androidMeta = manifest["android"];
-	const std::string tier = androidMeta.value("tier", std::string());
-	const std::string arch = androidMeta.value("arch", std::string());
-	const uint32_t manifestAbi = androidMeta.value("abi_version", 0u);
-	const uint32_t manifestNdk = androidMeta.value("ndk_major", 0u);
-	const uint32_t manifestMinSdk = androidMeta.value("min_sdk", 0u);
+	std::string tier;
+	std::string arch;
+	uint32_t manifestAbi = 0;
+	uint32_t manifestNdk = 0;
+	uint32_t manifestMinSdk = 0;
+	if (!readRequiredString(androidMeta, "tier", 32, tier, out.error) ||
+	    !readRequiredString(androidMeta, "arch", 32, arch, out.error) ||
+	    !readRequiredUint32(androidMeta, "abi_version", manifestAbi, out.error) ||
+	    !readRequiredUint32(androidMeta, "ndk_major", manifestNdk, out.error) ||
+	    !readRequiredUint32(androidMeta, "min_sdk", manifestMinSdk, out.error)) {
+		return out;
+	}
+
+	std::string manifestId = moduleName;
+	std::string manifestName;
+	std::string manifestDisplayName;
+	std::string manifestVersion = "0.0.0";
+	std::string manifestAuthor;
+	std::string manifestDesc;
+	std::string manifestRepo;
+	if (!readOptionalString(manifest, "id", 128, manifestId, out.error) ||
+	    !readOptionalString(manifest, "name", 128, manifestName, out.error) ||
+	    !readOptionalString(manifest, "display_name", 128, manifestDisplayName, out.error) ||
+	    !readOptionalString(manifest, "version", 64, manifestVersion, out.error) ||
+	    !readOptionalString(manifest, "author", 128, manifestAuthor, out.error) ||
+	    !readOptionalString(manifest, "description", 1024, manifestDesc, out.error)) {
+		return out;
+	}
+	if (auto itUrls = manifest.find("urls"); itUrls != manifest.end() && !itUrls->is_null()) {
+		if (!itUrls->is_object()) {
+			out.error = "data/manifest.json 字段 \"urls\" 必须为对象";
+			return out;
+		}
+		if (!readOptionalString(*itUrls, "repository", 512, manifestRepo, out.error))
+			return out;
+	}
 
 	if (tier == "qt-ui") {
 		out.error = "此插件声明为 Qt UI 插件（tier=qt-ui），当前 v1 仅支持纯 C 原生插件（tier=pure-c）";
@@ -608,29 +753,35 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		return out;
 	}
 
-	/* Compute binary SHA-256 to serve as immutable revision identifier. */
+	/* Compute both binary SHA-256 and full content SHA-256 (binary + manifest + all data files)
+	 * so resource-only upgrades (same .so, updated shader/LUT/locale/manifest) ALWAYS produce a
+	 * distinct immutable revision directory. */
 	Sha256 sha;
 	sha.update(elf.data(), elf.size());
 	const std::string binarySha256 = sha.finalHex();
 
+	std::string contentSha256;
+	if (!computeStagedContentSha256(elf, dataDir, contentSha256, out.error))
+		return out;
+
 	UserPluginRecord rec;
 	rec.module = moduleName;
-	rec.id = manifest.value("id", moduleName);
-	rec.display_name = manifest.value("display_name", manifest.value("name", moduleName));
-	if (rec.display_name.empty())
-		rec.display_name = moduleName;
-	rec.version = manifest.value("version", std::string("0.0.0"));
-	rec.author = manifest.value("author", std::string());
-	rec.description = manifest.value("description", std::string());
-	if (manifest.contains("urls") && manifest["urls"].is_object())
-		rec.repository_url = manifest["urls"].value("repository", std::string());
+	rec.id = manifestId.empty() ? moduleName : manifestId;
+	rec.display_name = !manifestDisplayName.empty() ? manifestDisplayName
+			   : !manifestName.empty()      ? manifestName
+							: moduleName;
+	rec.version = manifestVersion.empty() ? std::string("0.0.0") : manifestVersion;
+	rec.author = manifestAuthor;
+	rec.description = manifestDesc;
+	rec.repository_url = manifestRepo;
 	rec.tier = tier;
 	rec.abi_version = out.elf_abi_version;
 	rec.ndk_major = out.elf_ndk_major;
 	rec.min_sdk = out.elf_min_sdk;
-	rec.revision = binarySha256.substr(0, 16);
+	rec.revision = contentSha256.substr(0, 16);
 	rec.package_sha256 = packageSha256;
 	rec.binary_sha256 = binarySha256;
+	rec.content_sha256 = contentSha256;
 	rec.installed_at = static_cast<int64_t>(
 		std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
 			.count());
@@ -642,6 +793,11 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	out.staged_binary = soPath;
 	out.staged_data_dir = dataDir;
 	return out;
+	} catch (const std::exception &e) {
+		out.ok = false;
+		out.error = std::string("校验插件包时发生异常：") + e.what();
+		return out;
+	}
 }
 
 } // namespace OBSAndroidPlugin

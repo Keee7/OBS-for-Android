@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -70,6 +71,7 @@ bool g_reservedLoaded = false;
 std::set<std::string> g_reservedModules;
 
 std::mutex g_bootMutex;
+std::unique_ptr<Store> g_bootStore;
 bool g_bootActive = false;
 
 void logInfo(const std::string &msg)
@@ -94,6 +96,100 @@ uint64_t nowEpochMillis()
 {
 	using namespace std::chrono;
 	return static_cast<uint64_t>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+std::string jsonStringOr(const json &obj, const char *key, const std::string &fallback = {})
+{
+	auto it = obj.find(key);
+	if (it != obj.end() && it->is_string())
+		return it->get<std::string>();
+	return fallback;
+}
+
+uint32_t jsonU32Or(const json &obj, const char *key, uint32_t fallback = 0u)
+{
+	auto it = obj.find(key);
+	if (it != obj.end() && it->is_number_unsigned())
+		return it->get<uint32_t>();
+	return fallback;
+}
+
+int64_t jsonI64Or(const json &obj, const char *key, int64_t fallback = 0)
+{
+	auto it = obj.find(key);
+	if (it != obj.end() && it->is_number_integer())
+		return it->get<int64_t>();
+	return fallback;
+}
+
+bool jsonBoolOr(const json &obj, const char *key, bool fallback = false)
+{
+	auto it = obj.find(key);
+	if (it != obj.end() && it->is_boolean())
+		return it->get<bool>();
+	return fallback;
+}
+
+void parseRecordMap(const json &mapObj, std::map<std::string, UserPluginRecord> &dest)
+{
+	if (!mapObj.is_object())
+		return;
+	for (const auto &[key, item] : mapObj.items()) {
+		if (!item.is_object())
+			continue;
+		UserPluginRecord rec;
+		rec.module = jsonStringOr(item, "module", key);
+		if (!Store::isValidModuleName(rec.module))
+			continue;
+		rec.id = jsonStringOr(item, "id", rec.module);
+		rec.display_name = jsonStringOr(item, "display_name", rec.module);
+		rec.version = jsonStringOr(item, "version");
+		rec.author = jsonStringOr(item, "author");
+		rec.description = jsonStringOr(item, "description");
+		rec.repository_url = jsonStringOr(item, "repository_url");
+		rec.tier = jsonStringOr(item, "tier", "pure-c");
+		rec.abi_version = jsonU32Or(item, "abi_version", 0u);
+		rec.ndk_major = jsonU32Or(item, "ndk_major", 0u);
+		rec.min_sdk = jsonU32Or(item, "min_sdk", 0u);
+		rec.revision = jsonStringOr(item, "revision");
+		rec.package_sha256 = jsonStringOr(item, "package_sha256");
+		rec.binary_sha256 = jsonStringOr(item, "binary_sha256");
+		rec.content_sha256 = jsonStringOr(item, "content_sha256");
+		rec.installed_at = jsonI64Or(item, "installed_at", 0);
+		rec.enabled = jsonBoolOr(item, "enabled", true);
+		rec.source_label = jsonStringOr(item, "source_label", "local");
+		if (rec.revision.empty())
+			continue;
+		dest[rec.module] = std::move(rec);
+	}
+}
+
+json serializeRecordMap(const std::map<std::string, UserPluginRecord> &src)
+{
+	json out = json::object();
+	for (const auto &[module, rec] : src) {
+		json item;
+		item["module"] = rec.module;
+		item["id"] = rec.id;
+		item["display_name"] = rec.display_name;
+		item["version"] = rec.version;
+		item["author"] = rec.author;
+		item["description"] = rec.description;
+		item["repository_url"] = rec.repository_url;
+		item["tier"] = rec.tier;
+		item["abi_version"] = rec.abi_version;
+		item["ndk_major"] = rec.ndk_major;
+		item["min_sdk"] = rec.min_sdk;
+		item["revision"] = rec.revision;
+		item["package_sha256"] = rec.package_sha256;
+		item["binary_sha256"] = rec.binary_sha256;
+		item["content_sha256"] = rec.content_sha256;
+		item["installed_at"] = rec.installed_at;
+		item["enabled"] = rec.enabled;
+		item["source_label"] = rec.source_label;
+		out[module] = std::move(item);
+	}
+	return out;
 }
 
 void loadDefaultReservedModulesLocked()
@@ -178,6 +274,11 @@ fs::path Store::dataDir(const std::string &module, const std::string &revision) 
 	return revisionDir(module, revision) / "data";
 }
 
+fs::path Store::revisionSealFile(const std::string &module, const std::string &revision) const
+{
+	return revisionDir(module, revision) / ".revision-seal";
+}
+
 fs::path Store::currentModuleLink(const std::string &module) const
 {
 	return rootDir_ / "current" / module;
@@ -203,7 +304,6 @@ void Store::syncCurrentSymlinks(const PluginIndex &active) const
 	if (ec)
 		return;
 
-	/* Update/create stable symlinks for active modules: current/<mod> -> ../store/<mod>/<rev>. */
 	for (const auto &[mod, rec] : active.plugins) {
 		if (!isValidModuleName(mod) || rec.revision.empty())
 			continue;
@@ -222,7 +322,6 @@ void Store::syncCurrentSymlinks(const PluginIndex &active) const
 			fs::remove(tmpLink, ec);
 	}
 
-	/* Remove stale symlinks for uninstalled modules. */
 	for (const auto &entry : fs::directory_iterator(curRoot, ec)) {
 		const std::string name = entry.path().filename().string();
 		if (active.plugins.count(name) == 0) {
@@ -314,36 +413,12 @@ PluginIndex Store::parseIndexJson(const std::string &text)
 		const json j = json::parse(text);
 		if (!j.is_object())
 			return index;
-		index.schema_version = j.value("schema_version", kPluginIndexSchemaVersion);
-		if (j.contains("plugins") && j["plugins"].is_object()) {
-			for (const auto &[key, item] : j["plugins"].items()) {
-				if (!item.is_object())
-					continue;
-				UserPluginRecord rec;
-				rec.module = item.value("module", key);
-				if (!isValidModuleName(rec.module))
-					continue;
-				rec.id = item.value("id", rec.module);
-				rec.display_name = item.value("display_name", rec.module);
-				rec.version = item.value("version", std::string());
-				rec.author = item.value("author", std::string());
-				rec.description = item.value("description", std::string());
-				rec.repository_url = item.value("repository_url", std::string());
-				rec.tier = item.value("tier", std::string("pure-c"));
-				rec.abi_version = item.value("abi_version", 0u);
-				rec.ndk_major = item.value("ndk_major", 0u);
-				rec.min_sdk = item.value("min_sdk", 0u);
-				rec.revision = item.value("revision", std::string());
-				rec.package_sha256 = item.value("package_sha256", std::string());
-				rec.binary_sha256 = item.value("binary_sha256", std::string());
-				rec.installed_at = item.value("installed_at", int64_t{0});
-				rec.enabled = item.value("enabled", true);
-				rec.source_label = item.value("source_label", std::string("local"));
-				if (rec.revision.empty())
-					continue;
-				index.plugins[rec.module] = std::move(rec);
-			}
-		}
+		if (auto it = j.find("schema_version"); it != j.end() && it->is_number_integer())
+			index.schema_version = it->get<int>();
+		if (auto it = j.find("plugins"); it != j.end())
+			parseRecordMap(*it, index.plugins);
+		if (auto it = j.find("previous_revisions"); it != j.end())
+			parseRecordMap(*it, index.previous_revisions);
 	} catch (const std::exception &) {
 		return PluginIndex{};
 	}
@@ -354,29 +429,9 @@ std::string Store::serializeIndexJson(const PluginIndex &index)
 {
 	json root;
 	root["schema_version"] = index.schema_version;
-	json plugins = json::object();
-	for (const auto &[module, rec] : index.plugins) {
-		json item;
-		item["module"] = rec.module;
-		item["id"] = rec.id;
-		item["display_name"] = rec.display_name;
-		item["version"] = rec.version;
-		item["author"] = rec.author;
-		item["description"] = rec.description;
-		item["repository_url"] = rec.repository_url;
-		item["tier"] = rec.tier;
-		item["abi_version"] = rec.abi_version;
-		item["ndk_major"] = rec.ndk_major;
-		item["min_sdk"] = rec.min_sdk;
-		item["revision"] = rec.revision;
-		item["package_sha256"] = rec.package_sha256;
-		item["binary_sha256"] = rec.binary_sha256;
-		item["installed_at"] = rec.installed_at;
-		item["enabled"] = rec.enabled;
-		item["source_label"] = rec.source_label;
-		plugins[module] = std::move(item);
-	}
-	root["plugins"] = std::move(plugins);
+	root["plugins"] = serializeRecordMap(index.plugins);
+	if (!index.previous_revisions.empty())
+		root["previous_revisions"] = serializeRecordMap(index.previous_revisions);
 	return root.dump(2) + "\n";
 }
 
@@ -387,12 +442,14 @@ BootState Store::parseBootStateJson(const std::string &text)
 		const json j = json::parse(text);
 		if (!j.is_object())
 			return st;
-		st.stage = stageFromString(j.value("stage", std::string(kStageIdle)));
-		st.loading_module = j.value("loading_module", std::string());
-		st.consecutive_failures = j.value("consecutive_failures", 0);
-		st.backgrounded_during_boot = j.value("backgrounded_during_boot", false);
-		st.last_recovery_notice = j.value("last_recovery_notice", std::string());
-		st.boot_id = j.value("boot_id", uint64_t{0});
+		st.stage = stageFromString(jsonStringOr(j, "stage", kStageIdle));
+		st.loading_module = jsonStringOr(j, "loading_module");
+		if (auto it = j.find("consecutive_failures"); it != j.end() && it->is_number_integer())
+			st.consecutive_failures = it->get<int>();
+		st.backgrounded_during_boot = jsonBoolOr(j, "backgrounded_during_boot", false);
+		st.last_recovery_notice = jsonStringOr(j, "last_recovery_notice");
+		if (auto it = j.find("boot_id"); it != j.end() && it->is_number_unsigned())
+			st.boot_id = it->get<uint64_t>();
 	} catch (const std::exception &) {
 		return BootState{};
 	}
@@ -425,7 +482,10 @@ PluginIndex Store::loadLkgIndex() const
 
 bool Store::saveActiveIndexAtomic(const PluginIndex &index) const
 {
-	return ensureLayout() && writeFileAtomic(indexPath(), serializeIndexJson(index));
+	PluginIndex activeOnly;
+	activeOnly.schema_version = index.schema_version;
+	activeOnly.plugins = index.plugins;
+	return ensureLayout() && writeFileAtomic(indexPath(), serializeIndexJson(activeOnly));
 }
 
 bool Store::saveLkgIndexAtomic(const PluginIndex &index) const
@@ -447,11 +507,17 @@ bool Store::saveBootStateAtomic(const BootState &state) const
 BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 {
 	BootRecoveryResult res;
+	bootVerifiedModules_.clear();
+	bootFailedModules_.clear();
+	bootFrozenIndex_ = PluginIndex{};
+	bootSessionActive_ = false;
+	bootSessionSafeMode_ = alreadySafeMode;
+
 	if (!ensureLayout())
 		return res;
 
 	if (alreadySafeMode) {
-		logInfo("Safe mode active; skipping user-plugin boot state transition");
+		logInfo("Safe mode active; skipping user-plugin boot state transition and LKG promotion");
 		return res;
 	}
 
@@ -476,11 +542,9 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 		if (prev.stage == BootStage::Loading && !prev.loading_module.empty()) {
 			const std::string &mod = prev.loading_module;
 			auto itActive = active.plugins.find(mod);
-			auto itLkg = lkg.plugins.find(mod);
-			if (itActive != active.plugins.end() && itLkg != lkg.plugins.end() &&
-			    itLkg->second.revision != itActive->second.revision &&
-			    fs::is_regular_file(binaryFile(mod, itLkg->second.revision))) {
-				itActive->second = itLkg->second;
+			const auto fallback = rollbackTargetFor(mod);
+			if (itActive != active.plugins.end() && fallback.has_value()) {
+				itActive->second = *fallback;
 				saveActiveIndexAtomic(active);
 				res.rolled_back_module = mod;
 				res.notice = "插件 \"" + mod + "\" 上次加载异常，已自动回滚到上一个可用版本。";
@@ -492,7 +556,7 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 			}
 		} else {
 			/* Late startup crash (post_load / scene_init / pre-healthy window). */
-			if (active != lkg) {
+			if (active.plugins != lkg.plugins) {
 				saveActiveIndexAtomic(lkg);
 				res.rolled_back_to_lkg = true;
 				res.notice = "上次启动在插件生效阶段异常退出，已自动回滚到上一个健康插件配置。";
@@ -511,23 +575,41 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 			next.last_recovery_notice = res.notice;
 	}
 
-	/* Only enter active boot tracking when there is at least one enabled user plugin. */
 	const PluginIndex effective = loadActiveIndex();
 	syncCurrentSymlinks(effective);
+
 	const bool hasEnabledUserPlugins = std::any_of(
 		effective.plugins.begin(), effective.plugins.end(),
 		[](const auto &kv) { return kv.second.enabled; });
 
 	if (res.force_safe_mode) {
+		bootSessionSafeMode_ = true;
+		bootSessionActive_ = false;
 		next.stage = BootStage::Idle;
-	} else if (hasEnabledUserPlugins) {
-		next.stage = BootStage::Loading;
 	} else {
-		next.stage = BootStage::Healthy;
-		next.consecutive_failures = 0;
-		/* Keep LKG synchronized when no user plugins are enabled (e.g. after uninstalling last plugin). */
-		if (effective != lkg)
-			saveLkgIndexAtomic(effective);
+		bootFrozenIndex_ = effective;
+		bootSessionSafeMode_ = false;
+		bootSessionActive_ = true;
+		if (hasEnabledUserPlugins) {
+			next.stage = BootStage::Loading;
+		} else {
+			next.stage = BootStage::Healthy;
+			next.consecutive_failures = 0;
+			/* Synchronize LKG when no user plugins are enabled (e.g. uninstalled last plugin). */
+			PluginIndex nextLkg = lkg;
+			bool lkgChanged = false;
+			for (auto it = nextLkg.plugins.begin(); it != nextLkg.plugins.end();) {
+				if (effective.plugins.count(it->first) == 0) {
+					nextLkg.previous_revisions.erase(it->first);
+					it = nextLkg.plugins.erase(it);
+					lkgChanged = true;
+				} else {
+					++it;
+				}
+			}
+			if (lkgChanged)
+				saveLkgIndexAtomic(nextLkg);
+		}
 	}
 
 	saveBootStateAtomic(next);
@@ -536,14 +618,35 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 
 void Store::markLoadingModule(const std::string &moduleName)
 {
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
 	BootState st = loadBootState();
 	st.stage = BootStage::Loading;
 	st.loading_module = moduleName;
 	saveBootStateAtomic(st);
 }
 
+void Store::markModuleLoadVerified(const std::string &moduleName)
+{
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
+	bootFailedModules_.erase(moduleName);
+	bootVerifiedModules_.insert(moduleName);
+}
+
+void Store::markModuleLoadFailed(const std::string &moduleName)
+{
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
+	bootVerifiedModules_.erase(moduleName);
+	bootFailedModules_.insert(moduleName);
+	logWarn("Recorded plugin load/init failure for '" + moduleName + "'; LKG will not be overwritten");
+}
+
 void Store::markPostLoadStage()
 {
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
 	BootState st = loadBootState();
 	if (st.stage != BootStage::Loading)
 		return;
@@ -554,6 +657,8 @@ void Store::markPostLoadStage()
 
 void Store::markSceneInitStage()
 {
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
 	BootState st = loadBootState();
 	if (st.stage != BootStage::Loading && st.stage != BootStage::PostLoad)
 		return;
@@ -564,19 +669,37 @@ void Store::markSceneInitStage()
 
 void Store::markAppBackgroundedDuringBoot()
 {
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
 	BootState st = loadBootState();
 	if (st.stage == BootStage::Idle || st.stage == BootStage::Healthy)
 		return;
-	st.backgrounded_during_boot = true;
-	saveBootStateAtomic(st);
+	if (!st.backgrounded_during_boot) {
+		st.backgrounded_during_boot = true;
+		saveBootStateAtomic(st);
+	}
+}
+
+void Store::markAppForegroundedDuringBoot()
+{
+	if (!bootSessionActive_ || bootSessionSafeMode_)
+		return;
+	BootState st = loadBootState();
+	if (st.stage == BootStage::Idle || st.stage == BootStage::Healthy)
+		return;
+	if (st.backgrounded_during_boot) {
+		st.backgrounded_during_boot = false;
+		saveBootStateAtomic(st);
+	}
 }
 
 bool Store::markBootHealthy()
 {
-	BootState st = loadBootState();
-	if (st.stage == BootStage::Healthy && st.consecutive_failures == 0)
-		return true;
+	/* Never promote LKG in Safe Mode or without an active normal boot snapshot. */
+	if (bootSessionSafeMode_ || !bootSessionActive_)
+		return false;
 
+	BootState st = loadBootState();
 	st.stage = BootStage::Healthy;
 	st.loading_module.clear();
 	st.consecutive_failures = 0;
@@ -584,8 +707,58 @@ bool Store::markBootHealthy()
 	if (!saveBootStateAtomic(st))
 		return false;
 
-	const PluginIndex active = loadActiveIndex();
-	saveLkgIndexAtomic(active);
+	/* Promote ONLY modules from the frozen boot snapshot that were verified to
+	 * load & initialize cleanly. Failed modules preserve their prior LKG entry,
+	 * and newly installed pending revisions are never prematurely promoted. */
+	PluginIndex nextLkg = loadLkgIndex();
+
+	for (const auto &[mod, rec] : bootFrozenIndex_.plugins) {
+		if (!rec.enabled) {
+			/* Keep prior verified LKG revision intact when disabled; only sync enabled flag
+			 * if LKG already points to the same revision. */
+			auto itLkg = nextLkg.plugins.find(mod);
+			if (itLkg != nextLkg.plugins.end() && itLkg->second.revision == rec.revision)
+				itLkg->second.enabled = false;
+			continue;
+		}
+		if (bootFailedModules_.count(mod) > 0 || bootVerifiedModules_.count(mod) == 0) {
+			logWarn("Skipping LKG promotion for unverified/failed module '" + mod + "' (rev=" + rec.revision +
+				")");
+			continue;
+		}
+		auto itLkg = nextLkg.plugins.find(mod);
+		if (itLkg != nextLkg.plugins.end() && itLkg->second.revision != rec.revision) {
+			/* Preserve the prior known-good revision so manual rollback stays available. */
+			nextLkg.previous_revisions[mod] = itLkg->second;
+		}
+		nextLkg.plugins[mod] = rec;
+	}
+
+	/* Remove modules that were uninstalled before this healthy boot. */
+	for (auto it = nextLkg.plugins.begin(); it != nextLkg.plugins.end();) {
+		if (bootFrozenIndex_.plugins.count(it->first) == 0) {
+			nextLkg.previous_revisions.erase(it->first);
+			it = nextLkg.plugins.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	/* Drop previous_revisions entries whose binary no longer exists or duplicates current LKG. */
+	for (auto it = nextLkg.previous_revisions.begin(); it != nextLkg.previous_revisions.end();) {
+		auto itCur = nextLkg.plugins.find(it->first);
+		std::error_code ec;
+		const bool sameAsCur = (itCur != nextLkg.plugins.end() && itCur->second.revision == it->second.revision);
+		if (itCur == nextLkg.plugins.end() || sameAsCur ||
+		    !fs::is_regular_file(binaryFile(it->first, it->second.revision), ec)) {
+			it = nextLkg.previous_revisions.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	saveLkgIndexAtomic(nextLkg);
+	bootSessionActive_ = false;
 	gcUnusedRevisions();
 	return true;
 }
@@ -618,30 +791,43 @@ bool Store::uninstallPlugin(const std::string &moduleName) const
 	return saveActiveIndexAtomic(active);
 }
 
+std::optional<UserPluginRecord> Store::rollbackTargetFor(const std::string &moduleName) const
+{
+	const PluginIndex active = loadActiveIndex();
+	const PluginIndex lkg = loadLkgIndex();
+	const auto itActive = active.plugins.find(moduleName);
+	const std::string activeRev = (itActive != active.plugins.end()) ? itActive->second.revision : std::string();
+
+	std::error_code ec;
+	if (auto itLkg = lkg.plugins.find(moduleName); itLkg != lkg.plugins.end()) {
+		if (itLkg->second.revision != activeRev &&
+		    fs::is_regular_file(binaryFile(moduleName, itLkg->second.revision), ec)) {
+			return itLkg->second;
+		}
+	}
+	if (auto itPrev = lkg.previous_revisions.find(moduleName); itPrev != lkg.previous_revisions.end()) {
+		if (itPrev->second.revision != activeRev &&
+		    fs::is_regular_file(binaryFile(moduleName, itPrev->second.revision), ec)) {
+			return itPrev->second;
+		}
+	}
+	return std::nullopt;
+}
+
 bool Store::rollbackPluginToLkg(const std::string &moduleName) const
 {
-	const PluginIndex lkg = loadLkgIndex();
-	auto itLkg = lkg.plugins.find(moduleName);
-	if (itLkg == lkg.plugins.end())
-		return false;
-	if (!fs::is_regular_file(binaryFile(moduleName, itLkg->second.revision)))
+	const auto target = rollbackTargetFor(moduleName);
+	if (!target.has_value())
 		return false;
 	PluginIndex active = loadActiveIndex();
-	active.plugins[moduleName] = itLkg->second;
+	active.plugins[moduleName] = *target;
+	active.plugins[moduleName].enabled = true;
 	return saveActiveIndexAtomic(active);
 }
 
 bool Store::hasRollbackRevision(const std::string &moduleName) const
 {
-	const PluginIndex active = loadActiveIndex();
-	const PluginIndex lkg = loadLkgIndex();
-	auto itLkg = lkg.plugins.find(moduleName);
-	if (itLkg == lkg.plugins.end())
-		return false;
-	auto itActive = active.plugins.find(moduleName);
-	if (itActive != active.plugins.end() && itActive->second.revision == itLkg->second.revision)
-		return false;
-	return fs::is_regular_file(binaryFile(moduleName, itLkg->second.revision));
+	return rollbackTargetFor(moduleName).has_value();
 }
 
 bool Store::setPluginEnabled(const std::string &moduleName, bool enabled) const
@@ -678,6 +864,8 @@ int Store::gcUnusedRevisions() const
 	for (const auto &[mod, rec] : active.plugins)
 		keep.emplace(mod, rec.revision);
 	for (const auto &[mod, rec] : lkg.plugins)
+		keep.emplace(mod, rec.revision);
+	for (const auto &[mod, rec] : lkg.previous_revisions)
 		keep.emplace(mod, rec.revision);
 
 	int removed = 0;
@@ -724,71 +912,97 @@ BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode)
 	const fs::path root = Store::defaultRootFromEnv();
 	if (root.empty())
 		return {};
-	Store store(root);
-	store.gcUnusedRevisions();
-	const BootRecoveryResult res = store.prepareBootBeforePluginLoad(alreadySafeMode);
-	{
-		std::lock_guard<std::mutex> lk(g_bootMutex);
-		g_bootActive = !alreadySafeMode && !res.force_safe_mode;
-	}
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	g_bootStore = std::make_unique<Store>(root);
+	if (!alreadySafeMode)
+		g_bootStore->gcUnusedRevisions();
+	const BootRecoveryResult res = g_bootStore->prepareBootBeforePluginLoad(alreadySafeMode);
+	g_bootActive = !alreadySafeMode && !res.force_safe_mode;
 	return res;
+}
+
+PluginIndex getAndroidFrozenBootIndex()
+{
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		return g_bootStore->frozenBootIndex();
+	const fs::path root = Store::defaultRootFromEnv();
+	return root.empty() ? PluginIndex{} : Store(root).loadActiveIndex();
 }
 
 void markAndroidPluginLoadingModule(const std::string &moduleName)
 {
-	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return;
-	Store(root).markLoadingModule(moduleName);
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		g_bootStore->markLoadingModule(moduleName);
+}
+
+void markAndroidPluginModuleVerified(const std::string &moduleName)
+{
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		g_bootStore->markModuleLoadVerified(moduleName);
+}
+
+void markAndroidPluginModuleFailed(const std::string &moduleName)
+{
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		g_bootStore->markModuleLoadFailed(moduleName);
 }
 
 void markAndroidPluginPostLoad()
 {
-	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return;
-	Store(root).markPostLoadStage();
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		g_bootStore->markPostLoadStage();
 }
 
 void markAndroidPluginSceneInit()
 {
-	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return;
-	Store(root).markSceneInitStage();
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		g_bootStore->markSceneInitStage();
 }
 
 void markAndroidPluginAppBackgrounded()
 {
-	{
-		std::lock_guard<std::mutex> lk(g_bootMutex);
-		if (!g_bootActive)
-			return;
-	}
-	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return;
-	Store(root).markAppBackgroundedDuringBoot();
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootActive && g_bootStore)
+		g_bootStore->markAppBackgroundedDuringBoot();
 }
 
-void markAndroidPluginBootHealthy()
+void markAndroidPluginAppForegrounded()
 {
-	{
-		std::lock_guard<std::mutex> lk(g_bootMutex);
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootActive && g_bootStore)
+		g_bootStore->markAppForegroundedDuringBoot();
+}
+
+bool markAndroidPluginBootHealthy()
+{
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (!g_bootActive || !g_bootStore)
+		return false;
+	const bool ok = g_bootStore->markBootHealthy();
+	if (ok)
 		g_bootActive = false;
-	}
-	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return;
-	Store(root).markBootHealthy();
+	return ok;
+}
+
+bool isAndroidPluginBootActive()
+{
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	return g_bootActive;
 }
 
 std::string consumeAndroidPluginRecoveryNotice()
 {
+	std::lock_guard<std::mutex> lk(g_bootMutex);
+	if (g_bootStore)
+		return g_bootStore->consumeRecoveryNotice();
 	const fs::path root = Store::defaultRootFromEnv();
-	if (root.empty())
-		return {};
-	return Store(root).consumeRecoveryNotice();
+	return root.empty() ? std::string() : Store(root).consumeRecoveryNotice();
 }
 
 } // namespace OBSAndroidPlugin
