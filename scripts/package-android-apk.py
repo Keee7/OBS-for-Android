@@ -218,6 +218,21 @@ def package_apk(args: argparse.Namespace) -> Path:
     qpa_dst_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(qpa_src, qpa_dst_dir / qpa_name)
 
+    _run(
+        [
+            sys.executable,
+            str(scripts_dir / "generate-android-host-symbols.py"),
+            "--lib-dir",
+            str(qpa_dst_dir),
+            "--lib-dir",
+            str(args.qt_android_dir.resolve() / "lib"),
+            "--qt-version",
+            args.qt_version,
+            "--output",
+            str(android_build / "assets" / "obs-plugin-host-symbols.txt"),
+        ]
+    )
+
     gradle_cmd = [str(args.gradle.resolve()), "--no-daemon"]
     if args.gradle_parallel:
         gradle_cmd.append("--parallel")

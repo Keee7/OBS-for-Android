@@ -2686,11 +2686,23 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 	obsAndroidKeepAliveSetScreenOn(keepScreenOn, streaming || recording || replay, reapplyScreenFlag);
 	obsAndroidFloatingControlsSync(floatingEnabled, floatingHideOnCapture, actionFlags);
 
+	const bool hasUserPlugins = !OBSAndroidPlugin::getAndroidFrozenBootIndex().plugins.empty();
 	const bool watch = streaming || recording || replay || captureActive || !synced || !androidProjectionEvents;
-	if (watch && !androidKeepAliveWatchdog->isActive())
-		androidKeepAliveWatchdog->start();
-	else if (!watch)
+	if (watch) {
+		if (androidKeepAliveWatchdog->interval() != 1000)
+			androidKeepAliveWatchdog->setInterval(1000);
+		if (!androidKeepAliveWatchdog->isActive())
+			androidKeepAliveWatchdog->start();
+	} else if (hasUserPlugins) {
+		/* Low-frequency poll so standalone third-party obs_output streams (e.g. Multi-RTMP
+		 * started while primary streaming/capture is idle) still trigger foreground keep-alive. */
+		if (androidKeepAliveWatchdog->interval() != 3000)
+			androidKeepAliveWatchdog->setInterval(3000);
+		if (!androidKeepAliveWatchdog->isActive())
+			androidKeepAliveWatchdog->start();
+	} else {
 		androidKeepAliveWatchdog->stop();
+	}
 }
 #endif
 

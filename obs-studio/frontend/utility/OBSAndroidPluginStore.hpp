@@ -26,6 +26,7 @@ struct UserPluginRecord {
 	std::string description;
 	std::string repository_url;
 	std::string tier = "pure-c";
+	std::string qt_version;
 	uint32_t abi_version = kHostAbiVersion;
 	uint32_t ndk_major = kHostNdkMajor;
 	uint32_t min_sdk = kHostMinSdk;
@@ -41,11 +42,12 @@ struct UserPluginRecord {
 	{
 		return module == other.module && id == other.id && display_name == other.display_name &&
 		       version == other.version && author == other.author && description == other.description &&
-		       repository_url == other.repository_url && tier == other.tier && abi_version == other.abi_version &&
-		       ndk_major == other.ndk_major && min_sdk == other.min_sdk && revision == other.revision &&
-		       package_sha256 == other.package_sha256 && binary_sha256 == other.binary_sha256 &&
-		       content_sha256 == other.content_sha256 && installed_at == other.installed_at &&
-		       enabled == other.enabled && source_label == other.source_label;
+		       repository_url == other.repository_url && tier == other.tier && qt_version == other.qt_version &&
+		       abi_version == other.abi_version && ndk_major == other.ndk_major && min_sdk == other.min_sdk &&
+		       revision == other.revision && package_sha256 == other.package_sha256 &&
+		       binary_sha256 == other.binary_sha256 && content_sha256 == other.content_sha256 &&
+		       installed_at == other.installed_at && enabled == other.enabled &&
+		       source_label == other.source_label;
 	}
 	bool operator!=(const UserPluginRecord &other) const { return !(*this == other); }
 };
@@ -137,9 +139,13 @@ public:
 	/* Management operations (immutable revisions; take effect on next launch). */
 	bool registerInstalledRevision(const UserPluginRecord &record) const;
 	bool uninstallPlugin(const std::string &moduleName) const;
-	bool rollbackPluginToLkg(const std::string &moduleName) const;
-	bool hasRollbackRevision(const std::string &moduleName) const;
-	std::optional<UserPluginRecord> rollbackTargetFor(const std::string &moduleName) const;
+	bool rollbackPluginToLkg(const std::string &moduleName, uint32_t hostAbi = kHostAbiVersion,
+				 std::string_view hostQtVersion = {}) const;
+	bool hasRollbackRevision(const std::string &moduleName, uint32_t hostAbi = kHostAbiVersion,
+				 std::string_view hostQtVersion = {}) const;
+	std::optional<UserPluginRecord> rollbackTargetFor(const std::string &moduleName,
+							  uint32_t hostAbi = kHostAbiVersion,
+							  std::string_view hostQtVersion = {}) const;
 	bool setPluginEnabled(const std::string &moduleName, bool enabled) const;
 	std::vector<UserPluginRecord> listInstalledPlugins() const;
 	int gcUnusedRevisions() const;
@@ -159,6 +165,13 @@ private:
 	static BootState parseBootStateJson(const std::string &text);
 	static std::string serializeBootStateJson(const BootState &state);
 };
+
+/* Qt version encoding/parsing and host-compatibility helpers shared across
+ * validator, boot loader, store rollback, and Plugin Manager UI. */
+bool parseQtVersionString(std::string_view text, uint32_t &encodedOut);
+std::string formatQtVersion(uint32_t encoded);
+bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, std::string_view hostQtVersion,
+				std::string *reasonOut = nullptr);
 
 /* Global process-level store helpers used by Android frontend hooks. */
 bool isReservedBundledModule(std::string_view moduleName);

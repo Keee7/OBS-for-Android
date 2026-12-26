@@ -148,6 +148,7 @@ void parseRecordMap(const json &mapObj, std::map<std::string, UserPluginRecord> 
 		rec.description = jsonStringOr(item, "description");
 		rec.repository_url = jsonStringOr(item, "repository_url");
 		rec.tier = jsonStringOr(item, "tier", "pure-c");
+		rec.qt_version = jsonStringOr(item, "qt_version");
 		rec.abi_version = jsonU32Or(item, "abi_version", 0u);
 		rec.ndk_major = jsonU32Or(item, "ndk_major", 0u);
 		rec.min_sdk = jsonU32Or(item, "min_sdk", 0u);
@@ -177,6 +178,8 @@ json serializeRecordMap(const std::map<std::string, UserPluginRecord> &src)
 		item["description"] = rec.description;
 		item["repository_url"] = rec.repository_url;
 		item["tier"] = rec.tier;
+		if (!rec.qt_version.empty())
+			item["qt_version"] = rec.qt_version;
 		item["abi_version"] = rec.abi_version;
 		item["ndk_major"] = rec.ndk_major;
 		item["min_sdk"] = rec.min_sdk;
@@ -791,32 +794,37 @@ bool Store::uninstallPlugin(const std::string &moduleName) const
 	return saveActiveIndexAtomic(active);
 }
 
-std::optional<UserPluginRecord> Store::rollbackTargetFor(const std::string &moduleName) const
+std::optional<UserPluginRecord> Store::rollbackTargetFor(const std::string &moduleName, uint32_t hostAbi,
+							 std::string_view hostQtVersion) const
 {
 	const PluginIndex active = loadActiveIndex();
 	const PluginIndex lkg = loadLkgIndex();
 	const auto itActive = active.plugins.find(moduleName);
 	const std::string activeRev = (itActive != active.plugins.end()) ? itActive->second.revision : std::string();
 
-	std::error_code ec;
+	auto isUsableTarget = [&](const UserPluginRecord &cand) {
+		std::error_code ec;
+		if (cand.revision == activeRev)
+			return false;
+		if (!fs::is_regular_file(binaryFile(moduleName, cand.revision), ec))
+			return false;
+		return isRecordCompatibleWithHost(cand, hostAbi, hostQtVersion);
+	};
+
 	if (auto itLkg = lkg.plugins.find(moduleName); itLkg != lkg.plugins.end()) {
-		if (itLkg->second.revision != activeRev &&
-		    fs::is_regular_file(binaryFile(moduleName, itLkg->second.revision), ec)) {
+		if (isUsableTarget(itLkg->second))
 			return itLkg->second;
-		}
 	}
 	if (auto itPrev = lkg.previous_revisions.find(moduleName); itPrev != lkg.previous_revisions.end()) {
-		if (itPrev->second.revision != activeRev &&
-		    fs::is_regular_file(binaryFile(moduleName, itPrev->second.revision), ec)) {
+		if (isUsableTarget(itPrev->second))
 			return itPrev->second;
-		}
 	}
 	return std::nullopt;
 }
 
-bool Store::rollbackPluginToLkg(const std::string &moduleName) const
+bool Store::rollbackPluginToLkg(const std::string &moduleName, uint32_t hostAbi, std::string_view hostQtVersion) const
 {
-	const auto target = rollbackTargetFor(moduleName);
+	const auto target = rollbackTargetFor(moduleName, hostAbi, hostQtVersion);
 	if (!target.has_value())
 		return false;
 	PluginIndex active = loadActiveIndex();
@@ -825,9 +833,9 @@ bool Store::rollbackPluginToLkg(const std::string &moduleName) const
 	return saveActiveIndexAtomic(active);
 }
 
-bool Store::hasRollbackRevision(const std::string &moduleName) const
+bool Store::hasRollbackRevision(const std::string &moduleName, uint32_t hostAbi, std::string_view hostQtVersion) const
 {
-	return rollbackTargetFor(moduleName).has_value();
+	return rollbackTargetFor(moduleName, hostAbi, hostQtVersion).has_value();
 }
 
 bool Store::setPluginEnabled(const std::string &moduleName, bool enabled) const
@@ -905,6 +913,69 @@ void setReservedBundledModulesForTest(std::set<std::string> names)
 	std::lock_guard<std::mutex> lk(g_reservedMutex);
 	g_reservedLoaded = true;
 	g_reservedModules = std::move(names);
+}
+
+bool parseQtVersionString(std::string_view text, uint32_t &encodedOut)
+{
+	if (text.empty())
+		return false;
+	uint32_t parts[3] = {0, 0, 0};
+	size_t partIdx = 0;
+	size_t digits = 0;
+	for (char c : text) {
+		if (c == '.') {
+			if (digits == 0 || partIdx >= 2)
+				return false;
+			++partIdx;
+			digits = 0;
+		} else if (c >= '0' && c <= '9') {
+			parts[partIdx] = parts[partIdx] * 10u + static_cast<uint32_t>(c - '0');
+			if (parts[partIdx] > 255u)
+				return false;
+			++digits;
+		} else {
+			return false;
+		}
+	}
+	if (partIdx != 2 || digits == 0)
+		return false;
+	encodedOut = (parts[0] << 16) | (parts[1] << 8) | parts[2];
+	return encodedOut != 0;
+}
+
+std::string formatQtVersion(uint32_t encoded)
+{
+	if (encoded == 0)
+		return {};
+	const uint32_t maj = (encoded >> 16) & 0xFFu;
+	const uint32_t min = (encoded >> 8) & 0xFFu;
+	const uint32_t pat = encoded & 0xFFu;
+	return std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+}
+
+bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, std::string_view hostQtVersion,
+				std::string *reasonOut)
+{
+	if (rec.abi_version != hostAbi) {
+		if (reasonOut)
+			*reasonOut = "ABI 不匹配";
+		return false;
+	}
+	if (rec.tier == "pure-c")
+		return true;
+	if (rec.tier == "qt-ui") {
+		if (hostQtVersion.empty() || rec.qt_version.empty() || rec.qt_version != hostQtVersion) {
+			if (reasonOut) {
+				*reasonOut = rec.qt_version.empty() ? std::string("Qt 版本缺失")
+								    : ("需 Qt " + rec.qt_version);
+			}
+			return false;
+		}
+		return true;
+	}
+	if (reasonOut)
+		*reasonOut = "不支持的插件类型";
+	return false;
 }
 
 BootRecoveryResult prepareAndroidPluginBoot(bool alreadySafeMode)

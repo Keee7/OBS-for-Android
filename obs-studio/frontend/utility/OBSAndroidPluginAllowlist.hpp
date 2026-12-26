@@ -7,7 +7,7 @@
 namespace OBSAndroidPluginContract {
 
 /* v1 pure-C native plugin allowed DT_NEEDED entries.
- * Arbitrary plugin-private .so files and Qt6 libraries are rejected in v1. */
+ * Arbitrary plugin-private .so files and Qt6 libraries are rejected for pure-c. */
 inline constexpr std::array<std::string_view, 18> kAllowedDtNeeded = {
 	"liblibobs.so",
 	"libobs-frontend-api.so",
@@ -27,6 +27,41 @@ inline constexpr std::array<std::string_view, 18> kAllowedDtNeeded = {
 	"libjnigraphics.so",
 	"libnativewindow.so",
 	"libOpenSLES.so",
+};
+
+/* Additional host Qt6 libraries permitted for v2 qt-ui plugins (exact Qt version match required). */
+inline constexpr std::array<std::string_view, 6> kAllowedQtUiDtNeeded = {
+	"libQt6Core_arm64-v8a.so",
+	"libQt6Gui_arm64-v8a.so",
+	"libQt6Widgets_arm64-v8a.so",
+	"libQt6Network_arm64-v8a.so",
+	"libQt6Svg_arm64-v8a.so",
+	"libQt6Xml_arm64-v8a.so",
+};
+
+/* Host libraries covered by the build-time static host symbol manifest. */
+inline constexpr std::array<std::string_view, 8> kHostManifestLibraries = {
+	"liblibobs.so",
+	"libobs-frontend-api.so",
+	"libQt6Core_arm64-v8a.so",
+	"libQt6Gui_arm64-v8a.so",
+	"libQt6Widgets_arm64-v8a.so",
+	"libQt6Network_arm64-v8a.so",
+	"libQt6Svg_arm64-v8a.so",
+	"libQt6Xml_arm64-v8a.so",
+};
+
+/* Explicitly blocked Qt private symbol fragments (never block QtPrivate:: or QPrivateSignal,
+ * which are emitted by public Qt6 signal/slot and metatype headers under version Qt_6). */
+inline constexpr std::array<std::string_view, 8> kForbiddenQtPrivateSymbols = {
+	"QtAndroidPrivate",
+	"QObjectPrivate",
+	"QWidgetPrivate",
+	"QWindowPrivate",
+	"QGuiApplicationPrivate",
+	"QApplicationPrivate",
+	"QPlatformNativeInterface",
+	"QPlatformIntegration",
 };
 
 /* Audited pure-C non-UI obs-frontend-api symbols permitted in v1.
@@ -116,6 +151,22 @@ inline constexpr std::array<std::string_view, 80> kAllowedFrontendApiSymbols = {
 	"obs_frontend_take_source_screenshot",
 };
 
+/* Additional audited UI obs-frontend-api symbols permitted for v2 qt-ui plugins.
+ * obs_frontend_add_custom_qdock, system tray, native window handle, projector,
+ * virtualcam, and deprecated global-config remain blocked in v2.0. */
+inline constexpr std::array<std::string_view, 10> kAllowedQtUiFrontendApiSymbols = {
+	"obs_frontend_add_dock_by_id",
+	"obs_frontend_add_tools_menu_qaction",
+	"obs_frontend_get_main_window",
+	"obs_frontend_open_sceneitem_edit_transform",
+	"obs_frontend_open_source_filters",
+	"obs_frontend_open_source_interaction",
+	"obs_frontend_open_source_properties",
+	"obs_frontend_pop_ui_translation",
+	"obs_frontend_push_ui_translation",
+	"obs_frontend_remove_dock",
+};
+
 inline bool isAllowedDtNeeded(std::string_view lib)
 {
 	for (std::string_view allowed : kAllowedDtNeeded) {
@@ -125,10 +176,50 @@ inline bool isAllowedDtNeeded(std::string_view lib)
 	return false;
 }
 
+inline bool isAllowedQtUiDtNeeded(std::string_view lib)
+{
+	if (isAllowedDtNeeded(lib))
+		return true;
+	for (std::string_view allowed : kAllowedQtUiDtNeeded) {
+		if (lib == allowed)
+			return true;
+	}
+	return false;
+}
+
+inline bool isHostManifestLibrary(std::string_view lib)
+{
+	for (std::string_view entry : kHostManifestLibraries) {
+		if (lib == entry)
+			return true;
+	}
+	return false;
+}
+
 inline bool isAllowedFrontendApiSymbol(std::string_view sym)
 {
 	for (std::string_view allowed : kAllowedFrontendApiSymbols) {
 		if (sym == allowed)
+			return true;
+	}
+	return false;
+}
+
+inline bool isAllowedQtUiFrontendApiSymbol(std::string_view sym)
+{
+	if (isAllowedFrontendApiSymbol(sym))
+		return true;
+	for (std::string_view allowed : kAllowedQtUiFrontendApiSymbols) {
+		if (sym == allowed)
+			return true;
+	}
+	return false;
+}
+
+inline bool isForbiddenQtPrivateSymbol(std::string_view sym)
+{
+	for (std::string_view forbidden : kForbiddenQtPrivateSymbols) {
+		if (sym.find(forbidden) != std::string_view::npos)
 			return true;
 	}
 	return false;

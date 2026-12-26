@@ -23,6 +23,8 @@
 #include <util/base.h>
 #include <utility/OBSAndroidPluginStore.hpp>
 
+#include <QtGlobal>
+
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -62,6 +64,7 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 		OBSAndroidPlugin::Store store(userRoot);
 		const OBSAndroidPlugin::PluginIndex index = OBSAndroidPlugin::getAndroidFrozenBootIndex();
 		const uint32_t hostAbi = obs_android_host_plugin_abi_version();
+		const std::string hostQtVersion = OBSAndroidPlugin::formatQtVersion(static_cast<uint32_t>(QT_VERSION));
 
 		for (const auto &[moduleName, rec] : index.plugins) {
 			if (!OBSAndroidPlugin::Store::isValidModuleName(moduleName) ||
@@ -72,14 +75,18 @@ State PluginManager::loadPlugins(bool /*usePortableMode*/)
 			}
 			if (!rec.enabled) {
 				obs_add_disabled_module(moduleName.c_str());
+				continue;
 			}
-			if (rec.enabled && (rec.tier != "pure-c" || rec.abi_version != hostAbi)) {
+			std::string incompatReason;
+			if (!OBSAndroidPlugin::isRecordCompatibleWithHost(rec, hostAbi, hostQtVersion, &incompatReason)) {
+				/* Host upgrade (e.g. Qt minor/patch bump) made this plugin incompatible.
+				 * Pause it cleanly without dlopen(), without tripping crash recovery / Safe Mode,
+				 * and without deleting its files or user configuration. */
 				blog(LOG_WARNING,
-				     "[android] Skipping user plugin '%s': incompatible tier='%s' or ABI=%u (host=%u)",
-				     moduleName.c_str(), rec.tier.c_str(), rec.abi_version, hostAbi);
-				OBSAndroidPlugin::markAndroidPluginModuleFailed(moduleName);
-				failedModules_.push_back(moduleName);
-				++failed;
+				     "[android] Pausing incompatible user plugin '%s' (tier='%s', abi=%u, qt='%s'; host abi=%u, qt='%s'): %s",
+				     moduleName.c_str(), rec.tier.c_str(), rec.abi_version, rec.qt_version.c_str(),
+				     hostAbi, hostQtVersion.c_str(), incompatReason.c_str());
+				obs_add_disabled_module(moduleName.c_str());
 				continue;
 			}
 

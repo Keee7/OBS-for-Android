@@ -1,5 +1,7 @@
 {
+  "sdk_version": "2.0.0",
   "abi_version": 1,
+  "qt_version": "6.12.0",
   "ndk_major": 30,
   "min_sdk": 29,
   "arch": "arm64-v8a",
@@ -26,6 +28,24 @@
     "libjnigraphics.so",
     "libnativewindow.so",
     "libOpenSLES.so"
+  ],
+  "allowed_qt_ui_dt_needed": [
+    "libQt6Core_arm64-v8a.so",
+    "libQt6Gui_arm64-v8a.so",
+    "libQt6Widgets_arm64-v8a.so",
+    "libQt6Network_arm64-v8a.so",
+    "libQt6Svg_arm64-v8a.so",
+    "libQt6Xml_arm64-v8a.so"
+  ],
+  "forbidden_qt_private_symbols": [
+    "QtAndroidPrivate",
+    "QObjectPrivate",
+    "QWidgetPrivate",
+    "QWindowPrivate",
+    "QGuiApplicationPrivate",
+    "QApplicationPrivate",
+    "QPlatformNativeInterface",
+    "QPlatformIntegration"
   ],
   "allowed_frontend_api_symbols": [
     "obs_frontend_add_canvas",
@@ -108,6 +128,18 @@
     "obs_frontend_streaming_stop",
     "obs_frontend_take_screenshot",
     "obs_frontend_take_source_screenshot"
+  ],
+  "allowed_qt_ui_frontend_api_symbols": [
+    "obs_frontend_add_dock_by_id",
+    "obs_frontend_add_tools_menu_qaction",
+    "obs_frontend_get_main_window",
+    "obs_frontend_open_sceneitem_edit_transform",
+    "obs_frontend_open_source_filters",
+    "obs_frontend_open_source_interaction",
+    "obs_frontend_open_source_properties",
+    "obs_frontend_pop_ui_translation",
+    "obs_frontend_push_ui_translation",
+    "obs_frontend_remove_dock"
   ],
   "required_libobs_exports": [
     "obs_android_host_plugin_abi_version",
@@ -334,7 +366,7 @@
         "ndk_major": 16,
         "min_sdk": 20,
         "libobs_api_ver": 24,
-        "reserved": 28
+        "qt_version": 28
       }
     },
     "struct obs_android_plugin_abi_elf_note": {

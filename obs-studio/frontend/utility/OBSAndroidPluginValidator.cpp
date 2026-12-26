@@ -173,13 +173,21 @@ struct ElfSection {
 	uint64_t offset = 0;
 	uint64_t size = 0;
 	uint32_t link = 0;
+	uint32_t info = 0;
 	uint64_t entsize = 0;
+};
+
+struct ElfVerNeedEntry {
+	std::string library;
+	std::string version;
 };
 
 constexpr uint32_t kPtLoad = 1u;
 constexpr uint32_t kShtStrtab = 3u;
 constexpr uint32_t kShtDynamic = 6u;
 constexpr uint32_t kShtDynsym = 11u;
+constexpr uint32_t kShtGnuVerneed = 0x6ffffffeu;
+constexpr uint32_t kShtGnuVersym = 0x6fffffffu;
 constexpr uint64_t kDtNull = 0u;
 constexpr uint64_t kDtNeeded = 1u;
 constexpr uint16_t kShnUndef = 0u;
@@ -315,7 +323,104 @@ bool computeStagedContentSha256(const std::vector<uint8_t> &elfBytes, const fs::
 	return true;
 }
 
+bool endsWith(const std::string &s, const char *suffix)
+{
+	const size_t n = std::strlen(suffix);
+	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool parseElfVerneedMap(const std::vector<uint8_t> &elf, const std::vector<ElfSection> &sections,
+			const ElfSection *verneedSec, std::map<uint16_t, ElfVerNeedEntry> &verMap, std::string &errOut)
+{
+	if (!verneedSec || verneedSec->size == 0)
+		return true;
+	if (verneedSec->link >= sections.size() || !readRangeOk(elf, verneedSec->offset, verneedSec->size)) {
+		errOut = "ELF .gnu.version_r 段损坏";
+		return false;
+	}
+	const ElfSection &strSec = sections[verneedSec->link];
+	if (strSec.type != kShtStrtab || !readRangeOk(elf, strSec.offset, strSec.size)) {
+		errOut = "ELF .gnu.version_r 字符串表损坏";
+		return false;
+	}
+
+	uint64_t pos = 0;
+	const uint32_t maxEntries = verneedSec->info ? verneedSec->info : 256u;
+	for (uint32_t i = 0; i < maxEntries && pos + 16u <= verneedSec->size; ++i) {
+		const size_t base = static_cast<size_t>(verneedSec->offset + pos);
+		const uint16_t vnCnt = readU16LE(elf, base + 2);
+		const uint32_t vnFile = readU32LE(elf, base + 4);
+		const uint32_t vnAux = readU32LE(elf, base + 8);
+		const uint32_t vnNext = readU32LE(elf, base + 12);
+		const std::string libName = readCString(elf, strSec.offset, strSec.size, vnFile);
+
+		uint64_t auxPos = pos + vnAux;
+		for (uint16_t j = 0; j < vnCnt && auxPos + 16u <= verneedSec->size; ++j) {
+			const size_t aBase = static_cast<size_t>(verneedSec->offset + auxPos);
+			const uint16_t vnaOther = readU16LE(elf, aBase + 6) & 0x7fffu;
+			const uint32_t vnaName = readU32LE(elf, aBase + 8);
+			const uint32_t vnaNext = readU32LE(elf, aBase + 12);
+			const std::string verName = readCString(elf, strSec.offset, strSec.size, vnaName);
+			if (vnaOther >= 2u && !verName.empty()) {
+				verMap[vnaOther] = ElfVerNeedEntry{libName, verName};
+			}
+			if (vnaNext == 0)
+				break;
+			auxPos += vnaNext;
+		}
+		if (vnNext == 0)
+			break;
+		pos += vnNext;
+	}
+	return true;
+}
+
 } // namespace
+
+bool HostSymbolManifest::libraryHasSymbol(const std::string &lib, const std::string &sym) const
+{
+	auto it = libraries.find(lib);
+	if (it == libraries.end())
+		return false;
+	return std::binary_search(it->second.begin(), it->second.end(), sym);
+}
+
+bool parseHostSymbolManifest(const std::string &text, HostSymbolManifest &out)
+{
+	out.qt_version.clear();
+	out.libraries.clear();
+
+	std::istringstream iss(text);
+	std::string line;
+	std::vector<std::string> *current = nullptr;
+	while (std::getline(iss, line)) {
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		if (line.empty())
+			continue;
+		if (line[0] == '#') {
+			const auto pos = line.find("qt=");
+			if (pos != std::string::npos)
+				out.qt_version = line.substr(pos + 3);
+			continue;
+		}
+		if (line[0] == '@') {
+			const std::string lib = line.substr(1);
+			if (lib.empty())
+				return false;
+			current = &out.libraries[lib];
+			continue;
+		}
+		if (!current)
+			return false;
+		current->push_back(std::move(line));
+	}
+	for (auto &[_, syms] : out.libraries) {
+		if (!std::is_sorted(syms.begin(), syms.end()))
+			std::sort(syms.begin(), syms.end());
+	}
+	return !out.libraries.empty();
+}
 
 bool computeFileSha256(const fs::path &path, std::string &hexOut)
 {
@@ -454,13 +559,30 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 			return out;
 	}
 
-	if (tier == "qt-ui") {
-		out.error = "此插件声明为 Qt UI 插件（tier=qt-ui），当前 v1 仅支持纯 C 原生插件（tier=pure-c）";
+	std::string manifestQtVersionStr;
+	uint32_t manifestQtVersion = 0;
+	if (!readOptionalString(androidMeta, "qt_version", 32, manifestQtVersionStr, out.error))
+		return out;
+
+	const bool isQtUi = (tier == "qt-ui");
+	if (tier != "pure-c" && !isQtUi) {
+		out.error = "不支持的插件类型 tier=\"" + tier + "\"";
 		return out;
 	}
-	if (tier != "pure-c") {
-		out.error = "不支持的插件类型 tier=\"" + tier + "\"（v1 仅支持 \"pure-c\"）";
-		return out;
+	if (isQtUi) {
+		if (options.host_qt_version == 0) {
+			out.error = "当前宿主未启用 Qt UI 插件支持";
+			return out;
+		}
+		if (!parseQtVersionString(manifestQtVersionStr, manifestQtVersion)) {
+			out.error = "Qt UI 插件缺少有效的 android.qt_version 字段";
+			return out;
+		}
+		if (manifestQtVersion != options.host_qt_version) {
+			out.error = "Qt 版本不匹配：插件需要 Qt " + manifestQtVersionStr + "，当前宿主为 Qt " +
+				    formatQtVersion(options.host_qt_version);
+			return out;
+		}
 	}
 	if (arch != "arm64-v8a") {
 		out.error = "不支持的 CPU 架构 arch=\"" + arch + "\"（仅支持 arm64-v8a）";
@@ -565,6 +687,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		sections[i].offset = readU64LE(elf, base + 24);
 		sections[i].size = readU64LE(elf, base + 32);
 		sections[i].link = readU32LE(elf, base + 40);
+		sections[i].info = readU32LE(elf, base + 44);
 		sections[i].entsize = readU64LE(elf, base + 56);
 	}
 	const ElfSection &shstr = sections[shstrndx];
@@ -582,6 +705,8 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	const ElfSection *abiNoteSec = nullptr;
 	const ElfSection *dynSec = nullptr;
 	const ElfSection *dynsymSec = nullptr;
+	const ElfSection *verneedSec = nullptr;
+	const ElfSection *versymSec = nullptr;
 	for (const ElfSection &sec : sections) {
 		if (sec.name == kAbiNoteSection)
 			abiNoteSec = &sec;
@@ -589,6 +714,10 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 			dynSec = &sec;
 		else if (sec.type == kShtDynsym)
 			dynsymSec = &sec;
+		else if (sec.type == kShtGnuVerneed)
+			verneedSec = &sec;
+		else if (sec.type == kShtGnuVersym)
+			versymSec = &sec;
 	}
 
 	if (!abiNoteSec || abiNoteSec->size < 12 + kAbiNoteNameSz + kAbiNoteDescSz ||
@@ -618,17 +747,26 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	out.elf_ndk_major = readU32LE(elf, dBase + 16);
 	out.elf_min_sdk = readU32LE(elf, dBase + 20);
 	out.elf_libobs_api_ver = readU32LE(elf, dBase + 24);
+	out.elf_qt_version = readU32LE(elf, dBase + 28);
 
 	if (magic != kAbiNoteMagic || structVer != kAbiNoteStructVer) {
 		out.error = ".note.obs.android.abi 魔数或结构版本无效";
 		return out;
 	}
-	if (out.elf_tier == kTierQtUi) {
-		out.error = "ELF ABI 段声明为 Qt UI 插件，当前 v1 仅支持纯 C 原生插件";
+	const uint32_t expectedElfTier = isQtUi ? kTierQtUi : kTierPureC;
+	if (out.elf_tier != expectedElfTier) {
+		out.error = "ELF ABI 段 tier 与 manifest.json 声明不一致";
 		return out;
 	}
-	if (out.elf_tier != kTierPureC) {
-		out.error = "ELF ABI 段 tier=" + std::to_string(out.elf_tier) + " 不受支持";
+	if (isQtUi) {
+		if (out.elf_qt_version != options.host_qt_version || out.elf_qt_version != manifestQtVersion) {
+			out.error = "ELF Qt 版本不匹配：插件编译自 Qt " +
+				    (out.elf_qt_version ? formatQtVersion(out.elf_qt_version) : std::string("未知")) +
+				    "，当前宿主为 Qt " + formatQtVersion(options.host_qt_version);
+			return out;
+		}
+	} else if (out.elf_qt_version != 0) {
+		out.error = "Pure-C 插件的 ELF qt_version 必须为 0";
 		return out;
 	}
 	if (out.elf_abi_version != options.host_abi_version || out.elf_abi_version != manifestAbi) {
@@ -676,15 +814,30 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		if (tag == kDtNeeded) {
 			const std::string dep = readCString(elf, dynstr.offset, dynstr.size, val);
 			out.dt_needed.push_back(dep);
-			if (!OBSAndroidPluginContract::isAllowedDtNeeded(dep)) {
-				out.error = "插件依赖了 v1 未放行的动态库：\"" + dep +
-					    "\"（v1 禁止 Qt6 及私有 .so，请静态链接第三方库）";
+			const bool allowed = isQtUi ? OBSAndroidPluginContract::isAllowedQtUiDtNeeded(dep)
+						    : OBSAndroidPluginContract::isAllowedDtNeeded(dep);
+			if (!allowed) {
+				out.error = isQtUi
+						    ? ("插件依赖了未放行的动态库：\"" + dep + "\"")
+						    : ("插件依赖了 v1 未放行的动态库：\"" + dep +
+						       "\"（v1 禁止 Qt6 及私有 .so，请静态链接第三方库）");
 				return out;
 			}
 		}
 	}
 
-	/* Step 6: Verify exported required symbols & UND symbol allowlist. */
+	/* Step 6: Verify ELF symbol versions (block Qt_6_PRIVATE_API), required exports,
+	 * frontend allowlist, and static host symbol availability. */
+	std::map<uint16_t, ElfVerNeedEntry> verneedMap;
+	if (!parseElfVerneedMap(elf, sections, verneedSec, verneedMap, out.error))
+		return out;
+	for (const auto &[_, vn] : verneedMap) {
+		if (vn.version == "Qt_6_PRIVATE_API" || endsWith(vn.version, "_PRIVATE_API")) {
+			out.error = "插件依赖了禁止使用的 Qt 私有 API 版本：" + vn.version + "（来自 " + vn.library + "）";
+			return out;
+		}
+	}
+
 	if (!dynsymSec || dynsymSec->link >= shnum || !readRangeOk(elf, dynsymSec->offset, dynsymSec->size)) {
 		out.error = "ELF 缺少 .dynsym 符号表";
 		return out;
@@ -700,11 +853,14 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		return out;
 	}
 
+	const bool hasVersym = versymSec && readRangeOk(elf, versymSec->offset, versymSec->size);
 	std::set<std::string> exported;
 	std::vector<std::string> forbiddenFrontendSyms;
+	std::vector<std::string> forbiddenPrivateSyms;
 	std::vector<std::string> missingHostSyms;
 
-	for (uint64_t pos = 0; pos + 24u <= dynsymSec->size; pos += symEntSz) {
+	uint64_t symIdx = 0;
+	for (uint64_t pos = 0; pos + 24u <= dynsymSec->size; pos += symEntSz, ++symIdx) {
 		const size_t base = static_cast<size_t>(dynsymSec->offset + pos);
 		const uint32_t stName = readU32LE(elf, base);
 		const uint8_t stInfo = elf[base + 4];
@@ -721,11 +877,39 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 				exported.insert(sym);
 		} else if (bind == kStbGlobal) {
 			if (startsWith(sym, "obs_frontend_")) {
-				if (!OBSAndroidPluginContract::isAllowedFrontendApiSymbol(sym))
+				const bool allowed = isQtUi
+							     ? OBSAndroidPluginContract::isAllowedQtUiFrontendApiSymbol(sym)
+							     : OBSAndroidPluginContract::isAllowedFrontendApiSymbol(sym);
+				if (!allowed)
 					forbiddenFrontendSyms.push_back(sym);
 			}
-			if (options.host_symbol_exists &&
-			    (startsWith(sym, "obs_") || startsWith(sym, "gs_"))) {
+			if (isQtUi && OBSAndroidPluginContract::isForbiddenQtPrivateSymbol(sym)) {
+				forbiddenPrivateSyms.push_back(sym);
+			}
+
+			if (options.host_symbols && !options.host_symbols->empty()) {
+				std::string verLib;
+				if (hasVersym && (symIdx + 1) * 2u <= versymSec->size) {
+					const uint16_t vIdx =
+						readU16LE(elf, static_cast<size_t>(versymSec->offset + symIdx * 2u)) &
+						0x7fffu;
+					auto itVn = verneedMap.find(vIdx);
+					if (itVn != verneedMap.end())
+						verLib = itVn->second.library;
+				}
+				if (!verLib.empty() && OBSAndroidPluginContract::isHostManifestLibrary(verLib)) {
+					if (!options.host_symbols->libraryHasSymbol(verLib, sym))
+						missingHostSyms.push_back(sym + " (" + verLib + ")");
+				} else if (startsWith(sym, "obs_frontend_")) {
+					if (!options.host_symbols->libraryHasSymbol("libobs-frontend-api.so", sym))
+						missingHostSyms.push_back(sym + " (libobs-frontend-api.so)");
+				} else if (startsWith(sym, "obs_") || startsWith(sym, "gs_")) {
+					if (!options.host_symbols->libraryHasSymbol("liblibobs.so", sym) &&
+					    !options.host_symbols->libraryHasSymbol("libobs-frontend-api.so", sym))
+						missingHostSyms.push_back(sym + " (liblibobs.so)");
+				}
+			} else if (options.host_symbol_exists &&
+				   (startsWith(sym, "obs_") || startsWith(sym, "gs_"))) {
 				if (!options.host_symbol_exists(sym))
 					missingHostSyms.push_back(sym);
 			}
@@ -744,12 +928,16 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 			return out;
 		}
 	}
+	if (!forbiddenPrivateSyms.empty()) {
+		out.error = "插件引用了禁止使用的 Qt 私有符号：" + forbiddenPrivateSyms.front();
+		return out;
+	}
 	if (!forbiddenFrontendSyms.empty()) {
-		out.error = "插件调用了 v1 未放行的 obs-frontend-api UI/桌面符号：" + forbiddenFrontendSyms.front();
+		out.error = "插件调用了未放行的 obs-frontend-api 符号：" + forbiddenFrontendSyms.front();
 		return out;
 	}
 	if (!missingHostSyms.empty()) {
-		out.error = "宿主 APK 缺少插件所需的 OBS 符号：" + missingHostSyms.front();
+		out.error = "宿主 APK 缺少插件所需的符号：" + missingHostSyms.front();
 		return out;
 	}
 
@@ -775,6 +963,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	rec.description = manifestDesc;
 	rec.repository_url = manifestRepo;
 	rec.tier = tier;
+	rec.qt_version = isQtUi ? formatQtVersion(out.elf_qt_version) : std::string();
 	rec.abi_version = out.elf_abi_version;
 	rec.ndk_major = out.elf_ndk_major;
 	rec.min_sdk = out.elf_min_sdk;

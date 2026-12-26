@@ -22,6 +22,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -55,6 +56,33 @@ std::mutex g_openIntentMutex;
 bool g_importInProgress = false;
 QString g_lastIntentUri;
 QElapsedTimer g_lastIntentTimer;
+
+std::string hostQtVersionString()
+{
+	return OBSAndroidPlugin::formatQtVersion(static_cast<uint32_t>(QT_VERSION));
+}
+
+const OBSAndroidPlugin::HostSymbolManifest &loadHostSymbolManifestOnce()
+{
+	static std::once_flag once;
+	static OBSAndroidPlugin::HostSymbolManifest manifest;
+	std::call_once(once, []() {
+		QFile f(QStringLiteral("assets:/obs-plugin-host-symbols.txt"));
+		if (f.open(QIODevice::ReadOnly)) {
+			const QByteArray data = f.readAll();
+			if (OBSAndroidPlugin::parseHostSymbolManifest(std::string(data.constData(), data.size()),
+								      manifest)) {
+				blog(LOG_INFO, "[android-plugins] Loaded host symbol manifest (%zu libs, qt=%s)",
+				     manifest.libraries.size(), manifest.qt_version.c_str());
+			} else {
+				blog(LOG_WARNING, "[android-plugins] Failed to parse host symbol manifest asset");
+			}
+		} else {
+			blog(LOG_WARNING, "[android-plugins] Host symbol manifest asset missing; falling back to dlsym");
+		}
+	});
+	return manifest;
+}
 
 std::string buildRevisionSeal(const OBSAndroidPlugin::UserPluginRecord &rec)
 {
@@ -389,6 +417,10 @@ bool obsAndroidPluginImportInteractive(QWidget *parent, const QString &preselect
 	opts.host_ndk_major = OBS_ANDROID_PLUGIN_NDK_MAJOR;
 	opts.host_min_sdk = OBS_ANDROID_PLUGIN_MIN_SDK;
 	opts.host_libobs_api_ver = LIBOBS_API_VER;
+	opts.host_qt_version = static_cast<uint32_t>(QT_VERSION);
+	const auto &hostManifest = loadHostSymbolManifestOnce();
+	if (!hostManifest.empty())
+		opts.host_symbols = &hostManifest;
 	opts.host_symbol_exists = [](const std::string &sym) { return dlsym(RTLD_DEFAULT, sym.c_str()) != nullptr; };
 
 	OBSAndroidPlugin::StagedPluginValidation validation;
@@ -549,6 +581,8 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 		}
 		header->setDescription(QStringLiteral("管理已导入的第三方插件"));
 
+		const uint32_t hostAbi = obs_android_host_plugin_abi_version();
+		const std::string hostQt = hostQtVersionString();
 		static const QIcon trashIcon(QStringLiteral(":/res/images/trash.svg"));
 
 		for (const auto &rec : plugins) {
@@ -565,13 +599,17 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 			headerRow->setAlignment(Qt::AlignLeft);
 			infoLayout->addLayout(headerRow);
 
+			std::string incompatReason;
+			const bool compatible =
+				OBSAndroidPlugin::isRecordCompatibleWithHost(rec, hostAbi, hostQt, &incompatReason);
+
 			const QString dispName = !rec.display_name.empty() ? QString::fromStdString(rec.display_name)
 									   : QString::fromStdString(rec.module);
 			auto *nameLabel = new QLabel(dispName, moduleText);
 			nameLabel->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Minimum);
 			nameLabel->setIndent(0);
 			idian::Utils::addClass(nameLabel, "title");
-			if (!rec.enabled)
+			if (!rec.enabled || !compatible)
 				idian::Utils::addClass(nameLabel, "text-muted");
 			headerRow->addWidget(nameLabel);
 
@@ -582,7 +620,12 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 				headerRow->addWidget(versionLabel);
 			}
 
-			if (!rec.enabled) {
+			if (!compatible) {
+				auto *compatChip = new InfoChip(QString::fromStdString(incompatReason), moduleText);
+				idian::Utils::addClass(compatChip, "bg-warning");
+				idian::Utils::addClass(compatChip, "text-warning");
+				headerRow->addWidget(compatChip);
+			} else if (!rec.enabled) {
 				auto *statusChip = new InfoChip(QStringLiteral("已禁用"), moduleText);
 				idian::Utils::addClass(statusChip, "bg-info");
 				idian::Utils::addClass(statusChip, "text-muted");
@@ -591,7 +634,8 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 
 			row->layout()->addWidget(moduleText, 1);
 
-			if (const auto rollbackTarget = store.rollbackTargetFor(rec.module); rollbackTarget.has_value()) {
+			if (const auto rollbackTarget = store.rollbackTargetFor(rec.module, hostAbi, hostQt);
+			    rollbackTarget.has_value()) {
 				const QString rbLabel = rollbackTarget->version.empty()
 								? QStringLiteral("回滚")
 								: QStringLiteral("回滚至 %1")
@@ -600,10 +644,10 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 				rollbackBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
 				const std::string modName = rec.module;
 				QObject::connect(rollbackBtn, &QPushButton::clicked, dialog,
-						 [dialog, modName, onStoreMutated, rebuildList]() {
+						 [dialog, modName, hostAbi, hostQt, onStoreMutated, rebuildList]() {
 							 OBSAndroidPlugin::Store st(
 								 OBSAndroidPlugin::Store::defaultRootFromEnv());
-							 if (st.rollbackPluginToLkg(modName)) {
+							 if (st.rollbackPluginToLkg(modName, hostAbi, hostQt)) {
 								 if (onStoreMutated)
 									 onStoreMutated();
 								 (*rebuildList)();

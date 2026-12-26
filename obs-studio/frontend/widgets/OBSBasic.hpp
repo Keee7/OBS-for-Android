@@ -526,6 +526,7 @@ private:
 	void ConnectAndroidScreenSignals(QScreen *scr);
 	void SetAndroidPhoneDockLayout(bool phone);
 	void ApplyDefaultAndroidPhoneDockLayout();
+	void ConfigureAndroidExtraDock(QDockWidget *dock);
 	void UpdateAndroidControlColumns(bool phone);
 	void CancelAndroidDockDrag();
 	void SaveAndroidDockState(config_t *userCfg);

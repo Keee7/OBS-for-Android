@@ -144,10 +144,14 @@ void OBSBasic::InitAndroidResponsiveLayout()
 			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
 				*wasSuspended = true;
 				sessionSaveTimer->stop();
+				SyncAndroidKeepAlive();
 				SaveAndroidSessionState();
 				return;
 			}
 			if (state == Qt::ApplicationInactive) {
+				// Sync keep-alive right away in case a third-party obs_output started
+				// while primary streaming/capture was idle.
+				SyncAndroidKeepAlive();
 				// Debounce save so brief focus switches with floating windows do not
 				// stall the GUI thread with synchronous JSON/INI disk writes.
 				if (!sessionSaveTimer->isActive())
@@ -330,6 +334,10 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 					statsDock->setFloating(false);
 				statsDock->setVisible(false);
 			}
+			for (const auto &extra : extraDocks) {
+				if (extra && extra->isFloating())
+					extra->setFloating(false);
+			}
 			androidRestoredPhoneDockState = true;
 			on_lockDocks_toggled(ui->lockDocks->isChecked());
 			return;
@@ -338,6 +346,47 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 	androidRestoredPhoneDockState = false;
 	ApplyDefaultAndroidPhoneDockLayout();
 	on_lockDocks_toggled(ui->lockDocks->isChecked());
+}
+
+void OBSBasic::ConfigureAndroidExtraDock(QDockWidget *dock)
+{
+	if (!dock)
+		return;
+	dock->setMinimumSize(0, 0);
+	if (QWidget *content = dock->widget()) {
+		content->setMinimumWidth(0);
+		QSizePolicy sp = content->sizePolicy();
+		if (sp.horizontalPolicy() == QSizePolicy::Fixed || sp.horizontalPolicy() == QSizePolicy::Minimum) {
+			sp.setHorizontalPolicy(QSizePolicy::Preferred);
+			content->setSizePolicy(sp);
+		}
+	}
+	if (dock->isFloating())
+		dock->setFloating(false);
+	dock->installEventFilter(this);
+
+	/* Safety net: never allow third-party plugin code to detach a dock into a separate
+	 * native Android window (which destroys the EGL surface and crashes QRhiGles2). */
+	connect(dock, &QDockWidget::topLevelChanged, this, [dock](bool floating) {
+		if (floating) {
+			blog(LOG_WARNING, "[android-docks] Blocked floating state on extra dock '%s'",
+			     QT_TO_UTF8(dock->objectName()));
+			dock->setFloating(false);
+		}
+	});
+	connect(dock, &QDockWidget::visibilityChanged, this, [this, dock](bool visible) {
+		if (visible) {
+			if (dock->isFloating())
+				dock->setFloating(false);
+			dock->raise();
+			if (androidLayoutResizeTimer)
+				androidLayoutResizeTimer->start();
+		}
+	});
+
+	if (ui->mixerDock) {
+		tabifyDockWidget(ui->mixerDock, dock);
+	}
 }
 
 void OBSBasic::ApplyDefaultAndroidPhoneDockLayout()
@@ -357,6 +406,14 @@ void OBSBasic::ApplyDefaultAndroidPhoneDockLayout()
 	addDockWidget(Qt::RightDockWidgetArea, androidMainDocks[2]);
 	splitDockWidget(androidMainDocks[2], androidMainDocks[4], Qt::Vertical);
 	tabifyDockWidget(androidMainDocks[2], androidMainDocks[3]);
+	for (const auto &extra : extraDocks) {
+		if (!extra)
+			continue;
+		if (extra->isFloating())
+			extra->setFloating(false);
+		extra->setMinimumSize(0, 0);
+		tabifyDockWidget(androidMainDocks[2], extra.get());
+	}
 
 	for (qsizetype i = 0; i < androidMainDocks.size(); ++i)
 		androidMainDocks[i]->setVisible(shown[i]);
@@ -395,7 +452,15 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 		return OBSMainWindow::eventFilter(watched, event);
 
 	auto isDraggableDock = [this](QDockWidget *candidate) {
-		return candidate && (androidMainDocks.contains(candidate) || candidate == statsDock);
+		if (!candidate)
+			return false;
+		if (androidMainDocks.contains(candidate) || candidate == statsDock)
+			return true;
+		for (const auto &extra : extraDocks) {
+			if (extra.get() == candidate)
+				return true;
+		}
+		return false;
 	};
 
 	auto *dock = qobject_cast<QDockWidget *>(watched);
@@ -425,6 +490,10 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 		QList<QDockWidget *> candidates = androidMainDocks;
 		if (statsDock)
 			candidates.append(statsDock);
+		for (const auto &extra : extraDocks) {
+			if (extra)
+				candidates.append(extra.get());
+		}
 		for (auto *candidate : candidates) {
 			if (candidate != dock && candidate->isVisible() && !candidate->isFloating() &&
 			    !candidate->visibleRegion().isEmpty() &&

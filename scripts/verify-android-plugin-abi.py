@@ -83,7 +83,7 @@ PROBE_STRUCTS = [
     ("struct obs_frontend_canvas_list", ["canvases"]),
     ("struct obs_android_plugin_abi_note_desc", [
         "magic", "struct_version", "abi_version", "tier",
-        "ndk_major", "min_sdk", "libobs_api_ver", "reserved",
+        "ndk_major", "min_sdk", "libobs_api_ver", "qt_version",
     ]),
     ("struct obs_android_plugin_abi_elf_note", [
         "namesz", "descsz", "type", "name", "desc",
@@ -152,6 +152,10 @@ def parse_header_defines():
         if not m:
             raise ValueError(f"Missing #define {name} in {ABI_HEADER}")
         defs[name] = int(m.group(1))
+    m_sdk = re.search(r'^#define\s+OBS_ANDROID_PLUGIN_SDK_VERSION\s+"([^"]+)"', text, re.MULTILINE)
+    if not m_sdk:
+        raise ValueError(f"Missing #define OBS_ANDROID_PLUGIN_SDK_VERSION in {ABI_HEADER}")
+    defs["OBS_ANDROID_PLUGIN_SDK_VERSION"] = m_sdk.group(1)
     return defs
 
 
@@ -166,7 +170,10 @@ def parse_allowlist_header():
 
     return {
         "allowed_dt_needed": extract_array("kAllowedDtNeeded"),
+        "allowed_qt_ui_dt_needed": extract_array("kAllowedQtUiDtNeeded"),
+        "forbidden_qt_private_symbols": extract_array("kForbiddenQtPrivateSymbols"),
         "allowed_frontend_api_symbols": extract_array("kAllowedFrontendApiSymbols"),
+        "allowed_qt_ui_frontend_api_symbols": extract_array("kAllowedQtUiFrontendApiSymbols"),
     }
 
 
@@ -324,9 +331,12 @@ def read_exported_symbols(readelf: Path, so_path: Path) -> set[str]:
 def collect_current_state(ndk_dir: Path, build_dir: Path | None, deps_includes: list[Path]):
     defs = parse_header_defines()
     allow = parse_allowlist_header()
+    tc = load_toolchain_versions()
     layouts, readelf = probe_struct_layouts(ndk_dir, build_dir, deps_includes)
     return {
+        "sdk_version": defs["OBS_ANDROID_PLUGIN_SDK_VERSION"],
         "abi_version": defs["OBS_ANDROID_PLUGIN_ABI_VERSION"],
+        "qt_version": tc.get("QT_VERSION", "6.12.0"),
         "ndk_major": defs["OBS_ANDROID_PLUGIN_NDK_MAJOR"],
         "min_sdk": defs["OBS_ANDROID_PLUGIN_MIN_SDK"],
         "arch": "arm64-v8a",
@@ -335,7 +345,10 @@ def collect_current_state(ndk_dir: Path, build_dir: Path | None, deps_includes: 
             "frontend_api": "libobs-frontend-api.so",
         },
         "allowed_dt_needed": allow["allowed_dt_needed"],
+        "allowed_qt_ui_dt_needed": allow["allowed_qt_ui_dt_needed"],
+        "forbidden_qt_private_symbols": allow["forbidden_qt_private_symbols"],
         "allowed_frontend_api_symbols": allow["allowed_frontend_api_symbols"],
+        "allowed_qt_ui_frontend_api_symbols": allow["allowed_qt_ui_frontend_api_symbols"],
         "required_libobs_exports": [
             "obs_android_host_plugin_abi_version",
             "obs_android_get_java_vm",
@@ -358,9 +371,10 @@ def verify_exports(readelf: Path, state: dict, apk: Path | None, build_dir: Path
         fe_so = None
         if apk and apk.is_file():
             with ZipFile(apk) as zf:
+                names = set(zf.namelist())
                 for target, member in (("liblibobs.so", "lib/arm64-v8a/liblibobs.so"),
                                        ("libobs-frontend-api.so", "lib/arm64-v8a/libobs-frontend-api.so")):
-                    if member not in zf.namelist():
+                    if member not in names:
                         errors.append(f"APK missing {member}")
                     else:
                         out = Path(tmp) / target
@@ -369,6 +383,12 @@ def verify_exports(readelf: Path, state: dict, apk: Path | None, build_dir: Path
                             libobs_so = out
                         else:
                             fe_so = out
+                for qt_lib in state["allowed_qt_ui_dt_needed"]:
+                    member = f"lib/arm64-v8a/{qt_lib}"
+                    if member not in names:
+                        errors.append(f"APK missing allowlisted Qt library {member}")
+                if "assets/obs-plugin-host-symbols.txt" not in names:
+                    errors.append("APK missing static host symbol manifest assets/obs-plugin-host-symbols.txt")
         elif build_dir and build_dir.is_dir():
             c_libobs = build_dir / "libobs/liblibobs.so"
             c_fe = build_dir / "frontend/api/libobs-frontend-api.so"
@@ -384,7 +404,8 @@ def verify_exports(readelf: Path, state: dict, apk: Path | None, build_dir: Path
                 errors.append("liblibobs.so missing required ABI exports: " + ", ".join(missing))
         if fe_so:
             syms = read_exported_symbols(readelf, fe_so)
-            missing = sorted(set(state["allowed_frontend_api_symbols"]) - syms)
+            all_fe = set(state["allowed_frontend_api_symbols"]) | set(state["allowed_qt_ui_frontend_api_symbols"])
+            missing = sorted(all_fe - syms)
             if missing:
                 errors.append("libobs-frontend-api.so missing allowlisted symbols: " + ", ".join(missing))
 
@@ -416,8 +437,9 @@ def main():
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     errors = []
 
-    for key in ("abi_version", "ndk_major", "min_sdk", "arch", "sonames",
-                "allowed_dt_needed", "allowed_frontend_api_symbols", "required_libobs_exports"):
+    for key in ("sdk_version", "abi_version", "qt_version", "ndk_major", "min_sdk", "arch", "sonames",
+                "allowed_dt_needed", "allowed_qt_ui_dt_needed", "forbidden_qt_private_symbols",
+                "allowed_frontend_api_symbols", "allowed_qt_ui_frontend_api_symbols", "required_libobs_exports"):
         if current[key] != baseline.get(key):
             errors.append(f"ABI metadata mismatch for '{key}': baseline={baseline.get(key)!r} vs current={current[key]!r}")
 
@@ -448,9 +470,11 @@ def main():
         return 1
 
     print(
-        f"PASS: Android plugin ABI v{current['abi_version']} verified "
+        f"PASS: Android plugin SDK v{current['sdk_version']} / ABI v{current['abi_version']} "
+        f"(Qt {current['qt_version']}) verified "
         f"({len(current['struct_layouts'])} structs, "
-        f"{len(current['allowed_frontend_api_symbols'])} frontend API symbols)"
+        f"{len(current['allowed_frontend_api_symbols'])} pure-c + "
+        f"{len(current['allowed_qt_ui_frontend_api_symbols'])} qt-ui frontend symbols)"
     )
     return 0
 

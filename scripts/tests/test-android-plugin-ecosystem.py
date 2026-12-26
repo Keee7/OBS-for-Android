@@ -279,6 +279,23 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 	opts.host_ndk_major = 30u;
 	opts.host_min_sdk = 29u;
 	opts.host_libobs_api_ver = 0x21000000u;
+	opts.host_qt_version = (6u << 16) | (12u << 8) | 0u;
+
+	HostSymbolManifest manifest;
+	const std::string manifestText =
+		"# obs-android-host-symbols v1 qt=6.12.0\n"
+		"@liblibobs.so\n"
+		"obs_get_version\n"
+		"@libobs-frontend-api.so\n"
+		"obs_frontend_add_dock_by_id\n"
+		"obs_frontend_get_main_window\n"
+		"obs_frontend_is_safe_mode_enabled\n"
+		"@libQt6Widgets_arm64-v8a.so\n"
+		"_ZN18QAbstractItemModel14QPrivateSignalC1Ev\n"
+		"_ZN9QtPrivate15QSlotObjectBaseD1Ev\n"
+		"fake_qt_public_sym\n";
+	assert(parseHostSymbolManifest(manifestText, manifest));
+	opts.host_symbols = &manifest;
 
 	{
 		auto res = validateStagedPackage(fixturesDir / "good", "pkgsha", opts);
@@ -288,6 +305,9 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		}
 		assert(res.record.module == "good-plug");
 		assert(res.elf_abi_version == 1u);
+		assert(res.elf_qt_version == 0u);
+		assert(res.record.tier == "pure-c");
+		assert(res.record.qt_version.empty());
 		assert(res.min_load_align >= 16384u);
 		assert(!res.record.content_sha256.empty());
 
@@ -304,6 +324,46 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 			  << res.record.revision << " -> " << res2.record.revision << "\n";
 	}
 
+	{
+		// v2 qt-ui C++ fixture: unmangled obs_android_plugin_abi_version + Qt_6 QtPrivate:: + add_dock_by_id
+		auto resQt = validateStagedPackage(fixturesDir / "good-qt-cpp", "pkgsha-qt", opts);
+		if (!resQt.ok) {
+			std::cerr << "FAIL: expected good-qt-cpp fixture to pass, got: " << resQt.error << "\n";
+			std::exit(1);
+		}
+		assert(resQt.record.tier == "qt-ui");
+		assert(resQt.record.qt_version == "6.12.0");
+		assert(resQt.elf_tier == 2u);
+		assert(resQt.elf_qt_version == ((6u << 16) | (12u << 8) | 0u));
+		std::cout << "  OK good-qt-cpp passed (C++ extern C export + Qt_6 QtPrivate:: + static manifest)\n";
+
+		// Host upgrade compatibility check: 6.12.0 qt-ui paused on 6.13.0 host, Pure-C still compatible
+		std::string reason;
+		assert(isRecordCompatibleWithHost(resQt.record, 1u, "6.12.0", &reason));
+		assert(!isRecordCompatibleWithHost(resQt.record, 1u, "6.13.0", &reason));
+		assert(reason.find("6.12.0") != std::string::npos);
+
+		// Incompatible rollback target must NOT be offered after host Qt upgrade
+		fs::path qtStoreRoot = fixturesDir.parent_path() / "qt_upgrade_store";
+		fs::remove_all(qtStoreRoot);
+		Store qtStore(qtStoreRoot);
+		assert(qtStore.ensureLayout());
+		UserPluginRecord rOld = resQt.record;
+		rOld.revision = "oldrev1111111111";
+		fs::create_directories(qtStore.binaryDir(rOld.module, rOld.revision));
+		std::ofstream(qtStore.binaryFile(rOld.module, rOld.revision)) << "ELF";
+		PluginIndex lkg;
+		lkg.plugins[rOld.module] = rOld;
+		assert(qtStore.saveLkgIndexAtomic(lkg));
+		UserPluginRecord rNew = resQt.record;
+		rNew.revision = "newrev2222222222";
+		assert(qtStore.registerInstalledRevision(rNew));
+		assert(qtStore.rollbackTargetFor(rNew.module, 1u, "6.12.0").has_value());
+		assert(!qtStore.rollbackTargetFor(rNew.module, 1u, "6.13.0").has_value());
+		assert(!qtStore.rollbackPluginToLkg(rNew.module, 1u, "6.13.0"));
+		std::cout << "  OK host Qt upgrade pauses incompatible qt-ui and blocks incompatible rollback\n";
+	}
+
 	const char *badCases[] = {
 		"missing-note",
 		"wrong-abi",
@@ -312,6 +372,10 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		"forbidden-fe-sym",
 		"extra-private-so",
 		"bad-manifest-types",
+		"bad-qt-version",
+		"bad-qt-private-api",
+		"bad-qt-custom-dock",
+		"bad-qt-missing-sym",
 	};
 	for (const char *name : badCases) {
 		auto res = validateStagedPackage(fixturesDir / name, "pkgsha", opts);
@@ -344,8 +408,8 @@ def find_ndk_dir(tools_root: Path) -> Path:
     raise FileNotFoundError(f"NDK r30 not found under {tools_root}")
 
 
-def build_synthetic_so(clang: Path, src_text: str, out_so: Path, extra_flags: list[str], extra_includes: list[Path]):
-    src = out_so.with_suffix(".c")
+def build_synthetic_so(clang: Path, src_text: str, out_so: Path, extra_flags: list[str], extra_includes: list[Path], cpp: bool = False):
+    src = out_so.with_suffix(".cpp" if cpp else ".c")
     src.write_text(src_text, encoding="utf-8")
     cmd = [
         str(clang),
@@ -357,6 +421,8 @@ def build_synthetic_so(clang: Path, src_text: str, out_so: Path, extra_flags: li
         f"-I{REPO_ROOT / 'obs-studio/libobs'}",
         f"-I{REPO_ROOT / 'obs-studio/frontend/api'}",
     ]
+    if cpp:
+        cmd.append("-std=c++20")
     for inc in extra_includes:
         cmd.append(f"-I{inc}")
     cmd.extend(extra_flags)
@@ -366,21 +432,24 @@ def build_synthetic_so(clang: Path, src_text: str, out_so: Path, extra_flags: li
         raise RuntimeError(f"Compile {out_so.name} failed:\n{res.stderr}\n{res.stdout}")
 
 
-def write_manifest(data_dir: Path, mod: str, abi_ver: int = 1, tier: str = "pure-c"):
+def write_manifest(data_dir: Path, mod: str, abi_ver: int = 1, tier: str = "pure-c", qt_version: str = ""):
     data_dir.mkdir(parents=True, exist_ok=True)
+    android_obj = {
+        "arch": "arm64-v8a",
+        "tier": tier,
+        "abi_version": abi_ver,
+        "ndk_major": 30,
+        "min_sdk": 29,
+    }
+    if qt_version:
+        android_obj["qt_version"] = qt_version
     (data_dir / "manifest.json").write_text(
         json.dumps({
             "id": f"org.test.{mod}",
             "name": mod,
             "display_name": mod,
             "version": "1.0.0",
-            "android": {
-                "arch": "arm64-v8a",
-                "tier": tier,
-                "abi_version": abi_ver,
-                "ndk_major": 30,
-                "min_sdk": 29,
-            },
+            "android": android_obj,
         }, indent=2),
         encoding="utf-8",
     )
@@ -459,11 +528,81 @@ bool obs_module_load(void) { return obs_frontend_get_main_window() != 0; }
         tmp = Path(tmp_str)
         fixtures = tmp / "fixtures"
 
-        # Build dummy Qt6 stub .so to produce a real DT_NEEDED libQt6Widgets_arm64-v8a.so
+        # Build versioned Qt6 stub .so with both Qt_6 (including QtPrivate:: / QPrivateSignal)
+        # and Qt_6_PRIVATE_API sections to exercise real ELF verneed validation.
+        qt_ver_script = tmp / "qt6.map"
+        qt_ver_script.write_text(
+            "Qt_6 {\n"
+            "  global:\n"
+            "    fake_qt_sym;\n"
+            "    fake_qt_public_sym;\n"
+            "    fake_qt_missing_on_host;\n"
+            "    _ZN9QtPrivate15QSlotObjectBaseD1Ev;\n"
+            "    _ZN18QAbstractItemModel14QPrivateSignalC1Ev;\n"
+            "};\n"
+            "Qt_6_PRIVATE_API {\n"
+            "  global:\n"
+            "    fake_qt_private_api_sym;\n"
+            "};\n",
+            encoding="utf-8",
+        )
         qt_stub = tmp / "libQt6Widgets_arm64-v8a.so"
-        build_synthetic_so(clang, "void fake_qt_sym(void) {}", qt_stub,
-                           ["-Wl,-soname,libQt6Widgets_arm64-v8a.so"] + align_16k, deps_inc)
+        qt_stub_src = (
+            '__attribute__((visibility("default"))) void fake_qt_sym(void) {}\n'
+            '__attribute__((visibility("default"))) void fake_qt_public_sym(void) {}\n'
+            '__attribute__((visibility("default"))) void fake_qt_missing_on_host(void) {}\n'
+            '__attribute__((visibility("default"))) void _ZN9QtPrivate15QSlotObjectBaseD1Ev(void) {}\n'
+            '__attribute__((visibility("default"))) void _ZN18QAbstractItemModel14QPrivateSignalC1Ev(void) {}\n'
+            '__attribute__((visibility("default"))) void fake_qt_private_api_sym(void) {}\n'
+        )
+        build_synthetic_so(
+            clang, qt_stub_src, qt_stub,
+            ["-Wl,-soname,libQt6Widgets_arm64-v8a.so", f"-Wl,--version-script={qt_ver_script}"] + align_16k,
+            deps_inc,
+        )
         qt_plug_src = good_src + "\nextern void fake_qt_sym(void); void use_qt(void) { fake_qt_sym(); }\n"
+
+        good_qt_cpp_src = r'''
+#define QT_VERSION 0x060C00
+#include <obs-android-plugin-abi.h>
+#include <obs-module.h>
+#include <obs-frontend-api.h>
+extern "C" {
+void fake_qt_public_sym(void);
+void _ZN9QtPrivate15QSlotObjectBaseD1Ev(void);
+void _ZN18QAbstractItemModel14QPrivateSignalC1Ev(void);
+}
+OBS_DECLARE_MODULE()
+OBS_DECLARE_ANDROID_QT_PLUGIN_ABI()
+bool obs_module_load(void) {
+    fake_qt_public_sym();
+    _ZN9QtPrivate15QSlotObjectBaseD1Ev();
+    _ZN18QAbstractItemModel14QPrivateSignalC1Ev();
+    return obs_frontend_get_main_window() != nullptr || obs_frontend_add_dock_by_id("t", "t", nullptr);
+}
+'''
+        bad_qt_ver_src = good_qt_cpp_src.replace("0x060C00", "0x060D00")
+        bad_qt_priv_src = good_qt_cpp_src + '\nextern "C" void fake_qt_private_api_sym(void);\nvoid use_priv() { fake_qt_private_api_sym(); }\n'
+        bad_qt_custom_dock_src = good_qt_cpp_src.replace(
+            'obs_frontend_add_dock_by_id("t", "t", nullptr)',
+            'obs_frontend_add_custom_qdock("t", nullptr)'
+        )
+        bad_qt_missing_sym_src = good_qt_cpp_src + '\nextern "C" void fake_qt_missing_on_host(void);\nvoid use_miss() { fake_qt_missing_on_host(); }\n'
+
+        link_qt_stub = [f"-L{tmp}", "-lQt6Widgets_arm64-v8a", "-Wl,--no-as-needed"]
+        qt_cases = [
+            ("good-qt-cpp", "good-qt-cpp", good_qt_cpp_src, align_16k + link_obs + link_qt_stub, "6.12.0"),
+            ("bad-qt-version", "bad-qt-version", bad_qt_ver_src, align_16k + link_obs + link_qt_stub, "6.13.0"),
+            ("bad-qt-private-api", "bad-qt-private-api", bad_qt_priv_src, align_16k + link_obs + link_qt_stub, "6.12.0"),
+            ("bad-qt-custom-dock", "bad-qt-custom-dock", bad_qt_custom_dock_src, align_16k + link_obs + link_qt_stub, "6.12.0"),
+            ("bad-qt-missing-sym", "bad-qt-missing-sym", bad_qt_missing_sym_src, align_16k + link_obs + link_qt_stub, "6.12.0"),
+        ]
+        for folder, mod, src, flags, qver in qt_cases:
+            fdir = fixtures / folder
+            bdir = fdir / "bin/arm64-v8a"
+            bdir.mkdir(parents=True)
+            build_synthetic_so(clangxx, src, bdir / f"{mod}.so", flags, deps_inc, cpp=True)
+            write_manifest(fdir / "data", mod, abi_ver=1, tier="qt-ui", qt_version=qver)
 
         cases = [
             ("good", "good-plug", good_src, align_16k + link_obs, 1),
@@ -522,7 +661,7 @@ bool obs_module_load(void) { return obs_frontend_get_main_window() != 0; }
             encoding="utf-8",
         )
 
-        # Test pack-obsplugin.py on host: good must pass, bad ELF cases must fail
+        # Test pack-obsplugin.py on host: good (pure-c + qt-ui C++) must pass, bad ELF cases must fail
         out_pkg = tmp / "good-plug.obsplugin"
         subprocess.run([
             sys.executable, str(PACK_SCRIPT),
@@ -532,12 +671,33 @@ bool obs_module_load(void) { return obs_frontend_get_main_window() != 0; }
             "--contract", str(ABI_CONTRACT),
         ], check=True)
 
+        host_sym_file = tmp / "host-symbols.txt"
+        host_sym_file.write_text(
+            "# obs-android-host-symbols v1 qt=6.12.0\n"
+            "@liblibobs.so\nobs_get_version\n"
+            "@libobs-frontend-api.so\nobs_frontend_add_dock_by_id\nobs_frontend_get_main_window\nobs_frontend_is_safe_mode_enabled\n"
+            "@libQt6Widgets_arm64-v8a.so\n_ZN18QAbstractItemModel14QPrivateSignalC1Ev\n_ZN9QtPrivate15QSlotObjectBaseD1Ev\nfake_qt_public_sym\n",
+            encoding="utf-8",
+        )
+        subprocess.run([
+            sys.executable, str(PACK_SCRIPT),
+            "--binary", str(fixtures / "good-qt-cpp/bin/arm64-v8a/good-qt-cpp.so"),
+            "--data", str(fixtures / "good-qt-cpp/data"),
+            "--output", str(tmp / "good-qt-cpp.obsplugin"),
+            "--contract", str(ABI_CONTRACT),
+            "--host-symbols", str(host_sym_file),
+        ], check=True)
+
         for bad_folder, mod in (
             ("missing-note", "missing-note"),
             ("wrong-abi", "wrong-abi"),
             ("bad-align", "bad-align"),
             ("forbidden-qt", "forbidden-qt"),
             ("forbidden-fe-sym", "forbidden-fe-sym"),
+            ("bad-qt-version", "bad-qt-version"),
+            ("bad-qt-private-api", "bad-qt-private-api"),
+            ("bad-qt-custom-dock", "bad-qt-custom-dock"),
+            ("bad-qt-missing-sym", "bad-qt-missing-sym"),
         ):
             r = subprocess.run([
                 sys.executable, str(PACK_SCRIPT),
@@ -545,10 +705,11 @@ bool obs_module_load(void) { return obs_frontend_get_main_window() != 0; }
                 "--data", str(fixtures / bad_folder / "data"),
                 "--output", str(tmp / f"{mod}.obsplugin"),
                 "--contract", str(ABI_CONTRACT),
+                "--host-symbols", str(host_sym_file),
             ], capture_output=True, text=True)
             if r.returncode == 0:
                 raise AssertionError(f"pack-obsplugin.py unexpectedly accepted bad fixture '{bad_folder}'")
-        print("PASS: pack-obsplugin.py host accept/reject matrix passed")
+        print("PASS: pack-obsplugin.py host accept/reject matrix passed (pure-c + qt-ui)")
 
         # 2. If --device passed, compile & run real arm64-v8a C++ Store + Validator tests on device
         if args.device:

@@ -12,10 +12,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = Path(__file__).with_name("android-plugin-abi.json")
 PACK_SCRIPT = Path(__file__).with_name("pack-obsplugin.py")
 
-OBS_SDK_CMAKE = r'''# OBS for Android Plugin SDK (v1 · Pure-C · arm64-v8a)
+OBS_SDK_CMAKE = r'''# OBS for Android Plugin SDK (v@SDK_VERSION@ · ABI v@ABI_VERSION@ · Qt @QT_VERSION@ · arm64-v8a)
 include_guard(GLOBAL)
 
+set(OBS_ANDROID_PLUGIN_SDK_VERSION "@SDK_VERSION@")
 set(OBS_ANDROID_PLUGIN_SDK_ABI_VERSION @ABI_VERSION@)
+set(OBS_ANDROID_PLUGIN_SDK_QT_VERSION "@QT_VERSION@")
 set(OBS_ANDROID_PLUGIN_SDK_NDK_MAJOR @NDK_MAJOR@)
 set(OBS_ANDROID_PLUGIN_SDK_MIN_SDK @MIN_SDK@)
 
@@ -23,6 +25,7 @@ get_filename_component(_obs_sdk_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLU
 set(OBS_ANDROID_PLUGIN_SDK_ROOT "${_obs_sdk_root}")
 set(OBS_ANDROID_PLUGIN_PACK_SCRIPT "${_obs_sdk_root}/tools/pack-obsplugin.py")
 set(OBS_ANDROID_PLUGIN_ABI_CONTRACT "${_obs_sdk_root}/abi/android-plugin-abi.json")
+set(OBS_ANDROID_PLUGIN_HOST_SYMBOLS "${_obs_sdk_root}/abi/obs-plugin-host-symbols.txt")
 
 if(NOT TARGET OBS::libobs)
   add_library(OBS::libobs SHARED IMPORTED GLOBAL)
@@ -52,10 +55,10 @@ function(obs_android_configure_plugin target)
     message(FATAL_ERROR "OBSAndroidPlugin SDK requires Android NDK toolchain (-DCMAKE_TOOLCHAIN_FILE=...)")
   endif()
   if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
-    message(FATAL_ERROR "OBS for Android Plugin SDK v1 only supports ANDROID_ABI=arm64-v8a (got '${ANDROID_ABI}')")
+    message(FATAL_ERROR "OBS for Android Plugin SDK only supports ANDROID_ABI=arm64-v8a (got '${ANDROID_ABI}')")
   endif()
   if(DEFINED ANDROID_STL AND NOT ANDROID_STL STREQUAL "" AND NOT ANDROID_STL STREQUAL "c++_shared")
-    message(FATAL_ERROR "OBS for Android Plugin SDK v1 requires ANDROID_STL=c++_shared to match host libc++_shared.so (got '${ANDROID_STL}')")
+    message(FATAL_ERROR "OBS for Android Plugin SDK requires ANDROID_STL=c++_shared to match host libc++_shared.so (got '${ANDROID_STL}')")
   endif()
 
   set_target_properties(
@@ -75,50 +78,68 @@ function(obs_android_configure_plugin target)
       -Wl,--exclude-libs,ALL
   )
 endfunction()
+
+function(obs_android_configure_qt_plugin target)
+  obs_android_configure_plugin(${target})
+  if(NOT DEFINED Qt6_VERSION)
+    find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+  endif()
+  if(NOT Qt6_VERSION STREQUAL "${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}")
+    message(
+      FATAL_ERROR
+        "Qt UI plugin must be built against Qt ${OBS_ANDROID_PLUGIN_SDK_QT_VERSION} "
+        "(found Qt ${Qt6_VERSION}). Install matching Android Qt ${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}."
+    )
+  endif()
+  set_target_properties(
+    ${target}
+    PROPERTIES
+      AUTOMOC ON
+      AUTOUIC ON
+      AUTORCC ON
+  )
+  target_link_libraries(${target} PRIVATE OBS::libobs OBS::frontend-api Qt6::Core Qt6::Gui Qt6::Widgets)
+endfunction()
 '''
 
-SDK_README = """# OBS for Android Plugin SDK (v1 · Pure-C · arm64-v8a)
+SDK_README = """# OBS for Android Plugin SDK (v{sdk_version} · ABI v{abi_version} · arm64-v8a)
 
-## ABI Contract
-- **ABI Version**: `OBS_ANDROID_PLUGIN_ABI_VERSION = {abi_version}` (strict exact match in v1)
+## Version Contract
+- **SDK Version**: `{sdk_version}`
+- **Android Plugin ABI**: `{abi_version}` (Pure-C tier `1` plugins stay compatible across Qt upgrades)
+- **Qt UI Tier**: `2` (strict exact match: Qt `{qt_version}`, public Qt6 APIs only; `Qt_6_PRIVATE_API` forbidden)
 - **Architecture**: `arm64-v8a` (16 KB ELF page alignment required: `-Wl,-z,max-page-size=16384`)
-- **NDK**: `r{ndk_major}` (`ANDROID_PLATFORM=android-{min_sdk}`, `ANDROID_STL=c++_shared` for C++)
+- **NDK**: `r{ndk_major}` (`ANDROID_PLATFORM=android-{min_sdk}`, `ANDROID_STL=c++_shared`)
 - **SONAMEs**: `liblibobs.so` (`OBS::libobs`) and `libobs-frontend-api.so` (`OBS::frontend-api`)
-- **Disallowed in v1**: Qt6 libraries, Qt/UI `obs-frontend-api` calls, arbitrary private `.so` dependencies (static-link third-party libs with `-fvisibility=hidden` and `-Wl,--exclude-libs,ALL`).
 
-## Minimal Plugin Setup
-1. Include `<obs-android-plugin-abi.h>` and add `OBS_DECLARE_ANDROID_PLUGIN_ABI()` once in your module `.c`/`.cpp`.
+## Pure-C Plugin Setup (Tier 1)
+1. Include `<obs-android-plugin-abi.h>` and add `OBS_DECLARE_ANDROID_PLUGIN_ABI()` once in your module source.
 2. In `CMakeLists.txt`:
    ```cmake
    find_package(OBSAndroidPlugin REQUIRED)
    add_library(my-plugin MODULE my-plugin.c)
-   target_link_libraries(my-plugin PRIVATE OBS::libobs) # + OBS::frontend-api if needed
+   target_link_libraries(my-plugin PRIVATE OBS::libobs)
    obs_android_configure_plugin(my-plugin)
    ```
-3. Configure & build with Android NDK `r{ndk_major}`:
-   ```bash
-   cmake -S . -B build -G Ninja \\
-     -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \\
-     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-{min_sdk} -DANDROID_STL=c++_shared \\
-     -DOBSAndroidPlugin_DIR=/path/to/sdk/lib/cmake/OBSAndroidPlugin
-   cmake --build build
-   ```
-4. Package & validate `.obsplugin`:
-   ```bash
-   python3 /path/to/sdk/tools/pack-obsplugin.py \\
-     --binary build/my-plugin.so \\
-     --data ./data \\
-     --output dist/my-plugin.obsplugin
-   ```
 
-## Pure-C `obs-frontend-api` Thread Contract
-- `obs_frontend_event_cb`, `obs_frontend_save_cb`, and `obs_frontend_preload_cb` fire on the Qt UI thread; never block inside them.
-- Never synchronously rebuild OBS properties from a source update callback.
-- Only symbols listed in `abi/android-plugin-abi.json` (`allowed_frontend_api_symbols`) are accepted by the v1 installer.
+## Qt UI Plugin Setup (Tier 2)
+1. Install official Qt `{qt_version}` (`android_arm64_v8a` + host tools for `moc`/`uic`/`rcc`).
+2. Include `<QtGlobal>` and `<obs-android-plugin-abi.h>` and invoke `OBS_DECLARE_ANDROID_QT_PLUGIN_ABI()` once.
+3. In `CMakeLists.txt`:
+   ```cmake
+   find_package(OBSAndroidPlugin REQUIRED)
+   add_library(my-qt-plugin MODULE my-dock.cpp)
+   obs_android_configure_qt_plugin(my-qt-plugin)
+   ```
+4. Register docks via `obs_frontend_add_dock_by_id()` (host owns the `OBSDock`, tabifies on phone landscape, and prevents floating).
 
-## OpenGL ES 3.x `.effect` Shader Notes
-- Android uses `libobs-opengl` over OpenGL ES 3.x.
-- Avoid desktop-only D3D11/GLSL extensions, implicit int/float conversions, and unsupported sampler states; test shaders on-device.
+## Package & Validate `.obsplugin`
+```bash
+python3 /path/to/sdk/tools/pack-obsplugin.py \\
+  --binary build/my-plugin.so \\
+  --data ./data \\
+  --output dist/my-plugin.obsplugin
+```
 """
 
 
@@ -193,16 +214,23 @@ def main():
 
     cmake_text = (
         OBS_SDK_CMAKE
+        .replace("@SDK_VERSION@", str(contract.get("sdk_version", "2.0.0")))
         .replace("@ABI_VERSION@", str(contract["abi_version"]))
+        .replace("@QT_VERSION@", str(contract.get("qt_version", "6.12.0")))
         .replace("@NDK_MAJOR@", str(contract["ndk_major"]))
         .replace("@MIN_SDK@", str(contract["min_sdk"]))
     )
     (out / "lib/cmake/OBSAndroidPlugin/OBSAndroidPluginConfig.cmake").write_text(cmake_text, encoding="utf-8")
     shutil.copy2(PACK_SCRIPT, out / "tools/pack-obsplugin.py")
     shutil.copy2(CONTRACT_PATH, out / "abi/android-plugin-abi.json")
+    host_syms = args.build_dir / "frontend/android-build/assets/obs-plugin-host-symbols.txt"
+    if host_syms.is_file():
+        shutil.copy2(host_syms, out / "abi/obs-plugin-host-symbols.txt")
     (out / "README.md").write_text(
         SDK_README.format(
+            sdk_version=contract.get("sdk_version", "2.0.0"),
             abi_version=contract["abi_version"],
+            qt_version=contract.get("qt_version", "6.12.0"),
             ndk_major=contract["ndk_major"],
             min_sdk=contract["min_sdk"],
         ),
@@ -214,7 +242,10 @@ def main():
         with tarfile.open(args.tarball, "w:gz") as tf:
             tf.add(out, arcname=out.name)
         print(f"PASS: exported SDK tarball {args.tarball}")
-    print(f"PASS: exported OBS for Android Plugin SDK v{contract['abi_version']} -> {out}")
+    print(
+        f"PASS: exported OBS for Android Plugin SDK v{contract.get('sdk_version', '2.0.0')} "
+        f"(ABI v{contract['abi_version']}, Qt {contract.get('qt_version', '6.12.0')}) -> {out}"
+    )
 
 
 if __name__ == "__main__":

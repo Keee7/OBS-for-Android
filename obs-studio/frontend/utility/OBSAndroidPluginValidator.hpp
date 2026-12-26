@@ -6,10 +6,24 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace OBSAndroidPlugin {
+
+struct HostSymbolManifest {
+	std::string qt_version;
+	/* Map from library SONAME -> sorted exported symbol names. */
+	std::map<std::string, std::vector<std::string>> libraries;
+
+	bool empty() const { return libraries.empty(); }
+	bool hasLibrary(const std::string &lib) const { return libraries.find(lib) != libraries.end(); }
+	bool libraryHasSymbol(const std::string &lib, const std::string &sym) const;
+};
+
+/* Parse build-time generated host symbol manifest text (from APK assets or SDK). */
+bool parseHostSymbolManifest(const std::string &text, HostSymbolManifest &out);
 
 struct StagedPluginValidation {
 	bool ok = false;
@@ -24,6 +38,7 @@ struct StagedPluginValidation {
 	uint32_t elf_ndk_major = 0;
 	uint32_t elf_min_sdk = 0;
 	uint32_t elf_libobs_api_ver = 0;
+	uint32_t elf_qt_version = 0;
 };
 
 struct ValidationOptions {
@@ -31,8 +46,13 @@ struct ValidationOptions {
 	uint32_t host_ndk_major = kHostNdkMajor;
 	uint32_t host_min_sdk = kHostMinSdk;
 	uint32_t host_libobs_api_ver = 0;
-	/* Optional predicate checked for undefined obs_* / gs_* symbols against the
-	 * live host libraries (e.g. dlsym(RTLD_DEFAULT, name) != nullptr). */
+	/* Encoded host Qt version ((major << 16) | (minor << 8) | patch), e.g. 0x060C00 for 6.12.0.
+	 * When 0, tier=qt-ui packages are rejected. */
+	uint32_t host_qt_version = 0;
+	/* Optional static host symbol manifest (preferred over runtime dlsym probing). */
+	const HostSymbolManifest *host_symbols = nullptr;
+	/* Optional fallback predicate checked for undefined obs_* / gs_* symbols when
+	 * host_symbols is null (used by standalone unit tests). */
 	std::function<bool(const std::string &)> host_symbol_exists;
 };
 

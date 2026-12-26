@@ -220,6 +220,9 @@ void OBSBasic::AddDockWidget(QDockWidget *dock, Qt::DockWidgetArea area, bool ex
 
 	extraDockNames.push_back(dock->objectName());
 	extraDocks.push_back(std::shared_ptr<QDockWidget>(dock));
+#ifdef __ANDROID__
+	ConfigureAndroidExtraDock(dock);
+#endif
 }
 
 void OBSBasic::RemoveDockWidget(const QString &name)
