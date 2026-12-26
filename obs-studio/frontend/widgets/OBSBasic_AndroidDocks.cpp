@@ -101,7 +101,7 @@ void OBSBasic::UpdateAndroidSafeAreaMargins()
 
 void OBSBasic::InitAndroidResponsiveLayout()
 {
-	setDockOptions(dockOptions() & ~QMainWindow::AnimatedDocks);
+	setDockOptions(dockOptions() & ~(QMainWindow::AnimatedDocks | QMainWindow::GroupedDragging));
 	setTabPosition(Qt::AllDockWidgetAreas, QTabWidget::South);
 	setStyleSheet(styleSheet() + QStringLiteral("\nOBSBasic::separator { width: 10px; height: 10px; }"));
 	androidLayoutResizeTimer = new QTimer(this);

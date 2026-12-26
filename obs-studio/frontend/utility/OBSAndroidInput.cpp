@@ -670,12 +670,6 @@ static bool isTabBarVertical(const QTabBar *bar)
 	       s == QTabBar::TriangularEast;
 }
 
-static void disableDockTabBarDrag(QTabBar *bar)
-{
-	if (bar && bar->inherits("QMainWindowTabBar") && bar->isMovable())
-		bar->setMovable(false);
-}
-
 static bool tabBarScrollRange(const QTabBar *bar, qreal &posOut, qreal &maxOut, qreal &viewportOut)
 {
 	posOut = 0.0;
@@ -988,17 +982,21 @@ private:
 		if (QWidget *pop = QApplication::activePopupWidget(); pop && !pop->isAncestorOf(leaf) && pop != leaf)
 			return nullptr;
 
-		/* Overflowing QTabBar (including dock tab bars like 混音器 / 转场动画 / 多路推流):
-		 * reuse the exact same single-finger touch scroll guard + QScroller flow instead
-		 * of letting QTabBar start tab dragging on touch move. Leave its ◀/▶ buttons intact. */
+		/* Overflowing or movable QTabBar (including dock tab bars like 混音器 / 转场动画 / 多路推流):
+		 * reuse the exact same single-finger touch scroll guard + QScroller flow as
+		 * draggable item views (SourceTree/SceneTree):
+		 *   - quick tap -> switch tab
+		 *   - immediate swipe (< 150ms) -> smooth QScroller scroll (never accidental drag)
+		 *   - hold (>= 150ms) then drag -> tab reorder (when bar->isMovable() is true).
+		 * Leave the bar's ◀/▶ scroll arrows untouched. */
 		if (!qobject_cast<QToolButton *>(leaf)) {
 			for (QWidget *cur = leaf; cur; cur = cur->isWindow() ? nullptr : cur->parentWidget()) {
 				auto *bar = qobject_cast<QTabBar *>(cur);
 				if (!bar)
 					continue;
-				disableDockTabBarDrag(bar);
 				qreal pos = 0.0, maxScroll = 0.0, vpW = 0.0;
-				if (isAndroidScrollTargetAllowed(bar) && tabBarScrollRange(bar, pos, maxScroll, vpW))
+				if (isAndroidScrollTargetAllowed(bar) &&
+				    (tabBarScrollRange(bar, pos, maxScroll, vpW) || bar->isMovable()))
 					return bar;
 				break;
 			}
@@ -1022,6 +1020,8 @@ private:
 	static bool canHoldTransitionToScroll(const QWidget *target, const QAbstractScrollArea *area)
 	{
 		if (!target || qobject_cast<const QAbstractItemView *>(area))
+			return false;
+		if (const auto *bar = qobject_cast<const QTabBar *>(target); bar && bar->isMovable())
 			return false;
 		return !qobject_cast<const QSlider *>(target) && !qobject_cast<const QComboBox *>(target) &&
 		       !qobject_cast<const QAbstractSpinBox *>(target) && !qobject_cast<const QLineEdit *>(target) &&
@@ -1177,6 +1177,15 @@ private:
 				}
 			}
 			if (!promotePendingToScroller(me)) {
+				/* Non-overflowing movable QTabBar: ignore fast accidental swipe before
+				 * HOLD_DELAY_MS instead of starting tab drag; user can hold >= 150ms to drag. */
+				if (auto *bar = qobject_cast<QTabBar *>(pendingViewport.data());
+				    bar && bar->isMovable()) {
+					clearPending();
+					suppressNextRelease = true;
+					outResult = true;
+					return true;
+				}
 				promotePendingToWidget(app);
 				return false;
 			}
@@ -1432,8 +1441,6 @@ protected:
 			break;
 		case QEvent::Polish: {
 			auto *pw = qobject_cast<QWidget *>(watched);
-			if (auto *bar = qobject_cast<QTabBar *>(pw))
-				disableDockTabBarDrag(bar);
 			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
 				clampTopLevelToScreen(pw);
 			break;
@@ -1476,10 +1483,6 @@ protected:
 		case QEvent::Close:
 		case QEvent::Expose: {
 			QWidget *pw = static_cast<QWidget *>(watched);
-			if (ev->type() == QEvent::Show) {
-				if (auto *bar = qobject_cast<QTabBar *>(pw))
-					disableDockTabBarDrag(bar);
-			}
 			if (longPressMenuShown && ev->type() == QEvent::Show && qobject_cast<QMenu *>(pw))
 				*longPressMenuShown = true;
 			if (ev->type() == QEvent::Show && qobject_cast<QScrollArea *>(pw)) {
