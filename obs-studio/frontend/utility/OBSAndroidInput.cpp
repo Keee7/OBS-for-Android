@@ -30,6 +30,7 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -154,6 +155,12 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 {
 	auto *dlg = qobject_cast<QDialog *>(w);
 	if (!dlg || dlg->property("_obsAndroidScrollWrapped").toBool())
+		return false;
+
+	/* QWizardPrivate and QInputDialogPrivate hold raw d->mainLayout pointers to
+	 * dlg->layout(); deleting oldLayout here would leave a dangling pointer (UAF).
+	 * QProgressDialog lays out its children manually in resizeEvent() without a QLayout. */
+	if (dlg->inherits("QWizard") || dlg->inherits("QInputDialog") || dlg->inherits("QProgressDialog"))
 		return false;
 
 	QLayout *oldLayout = dlg->layout();
@@ -404,6 +411,10 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 	if (!resizableContent) {
 		if (dlg->width() < container->width() + pad)
 			dlg->resize(container->width() + pad, dlg->height());
+		const QSize prevPref = dlg->property("_obsAndroidPreferredSize").toSize();
+		const QSize wrappedPref(container->width() + pad, container->height() + pad);
+		dlg->setProperty("_obsAndroidPreferredSize",
+				 prevPref.isValid() ? prevPref.expandedTo(wrappedPref) : wrappedPref);
 	} else {
 		/* 对话框初始尺寸若小于可用区（如 NDI 设置动态追加说明后触发压缩包裹），
 		 * 包裹后应按内容自然尺寸 + 滚动条/按钮栏适当撑开到可用区上限并居中，
@@ -420,6 +431,11 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 				container->setMinimumHeight(contentH);
 			const int btnH = pinnedButtons ? (pinnedButtons->sizeHint().height() + 12) : 0;
 			const int targetH = qMin(qMax(dlg->height(), contentH + btnH + 8), maxH);
+			const QSize prevPref = dlg->property("_obsAndroidPreferredSize").toSize();
+			const QSize wrappedPref(qMax(dlg->width(), hint.width() + pad),
+						qMax(dlg->height(), contentH + btnH + 8));
+			dlg->setProperty("_obsAndroidPreferredSize",
+					 prevPref.isValid() ? prevPref.expandedTo(wrappedPref) : wrappedPref);
 			if (targetW != dlg->width() || targetH != dlg->height()) {
 				dlg->resize(targetW, targetH);
 				if (dlg->width() <= avail.width() && dlg->height() <= avail.height())
@@ -432,7 +448,9 @@ static bool wrapOversizedDialogInScrollArea(QWidget *w)
 
 static bool dialogHasCrushedControls(QDialog *dlg)
 {
-	if (!dlg || !dlg->layout() || dlg->property("_obsAndroidScrollWrapped").toBool())
+	/* Only inspect child widget heights after the dialog is shown and its showEvent()
+	 * (e.g. QMessageBoxPrivate::updateSize()) has completed initial layout. */
+	if (!dlg || !dlg->isVisible() || !dlg->layout() || dlg->property("_obsAndroidScrollWrapped").toBool())
 		return false;
 
 	/* 自带主滚动区/分隔条/分页容器的复杂对话框交由其内部管理，不做外层整窗包裹。 */
@@ -519,6 +537,9 @@ static void expandMasterDetailDialogIfClipped(QDialog *dlg)
 		return;
 
 	dlg->resize(targetW, targetH);
+	const QSize prevPref = dlg->property("_obsAndroidPreferredSize").toSize();
+	dlg->setProperty("_obsAndroidPreferredSize",
+			 prevPref.isValid() ? prevPref.expandedTo(QSize(targetW, targetH)) : QSize(targetW, targetH));
 	if (addedW > 0 && horizSplitter->count() == 2) {
 		QList<int> sizes = horizSplitter->sizes();
 		if (sizes.size() == 2 && sizes[1] > 0) {
@@ -1373,32 +1394,98 @@ public:
 		 * 手指还按着的时候弹出去，会被随后那发 touch 当成"点在菜单外"立刻 dismiss。
 		 * 真正的弹出发放延到松手那一刻。 */
 		connect(&timer, &QTimer::timeout, this, [this] { armed = true; });
+
+		refitTimer.setSingleShot(true);
+		refitTimer.setInterval(120);
+		connect(&refitTimer, &QTimer::timeout, this, [this] { refitVisibleDialogs(); });
+
+		connectScreenSignals(QGuiApplication::primaryScreen());
+		if (qGuiApp) {
+			connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this,
+				[this](QScreen *scr) { connectScreenSignals(scr); });
+			/* Qt 6.12.1 queues QtWindow::windowFocusChanged(true, parentId) asynchronously
+			 * on touch; when a tap on the main window synchronously opens a modal QDialog
+			 * (or the user taps outside a modal dialog), that delayed focus event can steal
+			 * QGuiApplication::focusWindow() back to the modal-blocked parent window.
+			 * Because processKeyEvent() skips sendSpontaneousEvent() on blocked windows,
+			 * Key_Back then minimizes the Activity instead of closing the dialog. */
+			connect(qGuiApp, &QGuiApplication::focusWindowChanged, this,
+				[this](QWindow *newFocus) { restoreModalFocusIfStolen(newFocus); });
+		}
 	}
 
 protected:
 	bool eventFilter(QObject *watched, QEvent *ev) override
 	{
+		if (ev->type() == QEvent::ApplicationStateChange) {
+			if (watched == qApp) {
+				const auto state = QGuiApplication::applicationState();
+				if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
+					timer.stop();
+					armed = false;
+					comboPress = nullptr;
+					target.clear();
+				} else if (state == Qt::ApplicationActive) {
+					scheduleVisibleDialogRefit();
+					QTimer::singleShot(0, this, [this] {
+						restoreModalFocusIfStolen(QGuiApplication::focusWindow());
+					});
+				}
+			}
+			return false;
+		}
+
+		/* Android 的返回键 = Escape。必须在 isWidgetType() 过滤之前拦截：
+		 * 当模态对话框（如 NameDialog / OBSBasicSettings / QMessageBox）打开而 Qt 的
+		 * focusWindow 仍指向主窗 QWidgetWindow 时，QWidgetWindow::handleKeyEvent 会因
+		 * modalState() 直接吞掉事件且不转发给任何 QWidget，导致 Key_Back 未被 accept、
+		 * Qt 6.12.1 的 keyUp() 将整个 Activity 退回后台。 */
+		if (ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) {
+			auto *ke = static_cast<QKeyEvent *>(ev);
+			if (ke->key() == Qt::Key_Back && !QApplication::activePopupWidget()) {
+				if (ev->type() == QEvent::KeyRelease) {
+					if (backEaten) {
+						backEaten = false;
+						ke->accept();
+						return true;
+					}
+				} else {
+					QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
+					QWidget *top = watched->isWidgetType() ? static_cast<QWidget *>(watched)->window()
+									       : nullptr;
+					if (!top || top == mainWin) {
+						if (QWidget *modal = QApplication::activeModalWidget();
+						    modal && modal != mainWin) {
+							top = modal->window();
+						} else if (auto *win = qobject_cast<QWindow *>(watched)) {
+							for (QWidget *tlw : QApplication::topLevelWidgets()) {
+								if (tlw && tlw->isVisible() && tlw != mainWin &&
+								    tlw->windowHandle() == win) {
+									top = tlw;
+									break;
+								}
+							}
+						}
+					}
+					if (top && top != mainWin) {
+						backEaten = true;
+						ke->accept();
+						QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+						QApplication::sendEvent(top, &esc);
+						blog(LOG_DEBUG,
+						     "AndroidInputFilter: Back 键转换为 Escape 发送至 %s（modal=%d，accepted=%d）",
+						     top->metaObject()->className(), (int)top->isModal(),
+						     (int)esc.isAccepted());
+						return true;
+					}
+				}
+			}
+		}
+
 		if (!watched->isWidgetType())
 			return false;
 
 		switch (ev->type()) {
-		/* Android 的返回键 = Escape。BACK 以 QEvent::KeyPress、key=Qt::Key_Back 正常进来，
-		 * 沿焦点链一路传播到底没人接，而前端全树对 Qt::Key_Back 零处理 ⇒ 缺的只有"翻译"这一环。
-		 * 为什么换成 Escape 而不是直接 close()/reject()：投影仪的关闭链是
-		 * EscapeTriggered → OBSBasic::DeleteProjector（键盘 :65 与触摸菜单 :310 两条路都走它），
-		 * 自己 close() 会绕过它；而根界面上浮动 dock 之类也是顶层窗，close() 会把它直接收掉。
-		 * 送 Escape 就等于把"桌面上按 Escape 会发生什么"原样搬过来：QDialog 靠 app_event_filter:266
-		 * 放行 + 它自己的 keyPressEvent reject，投影仪/Multiview 靠那条快捷键。 */
-		case QEvent::ApplicationStateChange: {
-			const auto state = QGuiApplication::applicationState();
-			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
-				timer.stop();
-				armed = false;
-				comboPress = nullptr;
-				target.clear();
-			}
-			break;
-		}
 		case QEvent::WindowDeactivate:
 			if (!obsAndroidShouldCancelOnWindowDeactivate(qobject_cast<QWidget *>(watched)))
 				break;
@@ -1414,34 +1501,16 @@ protected:
 			comboPress = nullptr;
 			target.clear();
 			break;
-		case QEvent::KeyPress: {
-			QKeyEvent *ke = static_cast<QKeyEvent *>(ev);
-			if (ke->key() != Qt::Key_Back)
-				break;
-			/* 菜单/popup 立着时 Qt 自己就把它撤了，不抢。 */
-			if (QApplication::activePopupWidget())
-				break;
-			QWidget *top = static_cast<QWidget *>(watched)->window();
-/* 焦点还在根界面上 ⇒ BACK 留给 Android；"退回后台"是另一笔账，不混进这一条里改。 */
-			if (top == static_cast<OBSApp *>(qApp)->GetMainWindow())
-				break;
-			backEaten = true;
-			QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-			QApplication::sendEvent(top, &esc);
-			blog(LOG_DEBUG, "AndroidInputFilter: Back 键转换为 Escape 发送至 %s（modal=%d，accepted=%d）",
-			     top->metaObject()->className(), (int)top->isModal(), (int)esc.isAccepted());
-			return true;
-		}
-		case QEvent::KeyRelease:
-			/* 按下那拍已经当成 Escape 用掉了；留着这次松手只会再走一遍"BACK 没人处理"。 */
-			if (backEaten && static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Back) {
-				backEaten = false;
-				return true;
-			}
-			break;
 		case QEvent::Polish: {
 			auto *pw = qobject_cast<QWidget *>(watched);
-			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
+			/* Only pre-clamp dialogs that already have an explicit size (WA_Resized) and
+			 * do not defer their real sizing to showEvent()/setVisible() (QMessageBox,
+			 * QWizard, QInputDialog, QProgressDialog, un-resized QColorDialog/QFontDialog).
+			 * All other dialogs are fitted on QEvent::Show after Qt completes initial layout. */
+			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow() &&
+			    pw->testAttribute(Qt::WA_Resized) && !qobject_cast<QMessageBox *>(pw) &&
+			    !pw->inherits("QWizard") && !pw->inherits("QInputDialog") &&
+			    !pw->inherits("QProgressDialog"))
 				clampTopLevelToScreen(pw);
 			break;
 		}
@@ -1520,7 +1589,7 @@ protected:
 				if (pw->windowType() == Qt::Popup)
 					fitAndroidPopup(pw);
 				QPointer<QWidget> safePw(pw);
-				QTimer::singleShot(0, pw, [safePw] {
+				QTimer::singleShot(0, pw, [this, safePw] {
 					if (!safePw)
 						return;
 					if (safePw->windowType() == Qt::Popup) {
@@ -1528,6 +1597,8 @@ protected:
 						return;
 					}
 					clampTopLevelToScreen(safePw);
+					if (safePw->isModal())
+						restoreModalFocusIfStolen(QGuiApplication::focusWindow());
 				});
 			}
 			break;
@@ -1555,8 +1626,15 @@ protected:
 		}
 		case QEvent::Resize: {
 			auto *pw = qobject_cast<QWidget *>(watched);
-			if (pw && pw->isWindow() && pw->isVisible() && pw->inherits("QDialog") &&
-			    pw != static_cast<OBSApp *>(qApp)->GetMainWindow() &&
+			QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
+			if (pw && pw == mainWin && pw->isVisible()) {
+				scheduleVisibleDialogRefit();
+				break;
+			}
+			const auto appState = QGuiApplication::applicationState();
+			if (appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden)
+				break;
+			if (pw && pw->isWindow() && pw->isVisible() && pw->inherits("QDialog") && pw != mainWin &&
 			    !pw->property("_obsAndroidClamping").toBool() &&
 			    !pw->property("_obsAndroidClampScheduled").toBool()) {
 				const QRect avail = androidAvailableWindowRect(pw);
@@ -1569,7 +1647,9 @@ protected:
 						if (!safePw)
 							return;
 						safePw->setProperty("_obsAndroidClampScheduled", false);
-						if (safePw->isVisible())
+						const auto st = QGuiApplication::applicationState();
+						if (safePw->isVisible() && st != Qt::ApplicationSuspended &&
+						    st != Qt::ApplicationHidden)
 							clampTopLevelToScreen(safePw);
 					});
 				}
@@ -1712,10 +1792,108 @@ private:
 		return menuShown;
 	}
 
+	void connectScreenSignals(QScreen *scr)
+	{
+		if (!scr || scr == observedScreen)
+			return;
+		QObject::disconnect(screenAvailConn);
+		QObject::disconnect(screenGeoConn);
+		QObject::disconnect(screenOrientConn);
+		observedScreen = scr;
+		screenAvailConn = connect(scr, &QScreen::availableGeometryChanged, this,
+					  [this] { scheduleVisibleDialogRefit(); });
+		screenGeoConn = connect(scr, &QScreen::geometryChanged, this,
+					[this] { scheduleVisibleDialogRefit(); });
+		screenOrientConn = connect(scr, &QScreen::orientationChanged, this,
+					   [this] { scheduleVisibleDialogRefit(); });
+	}
+
+	void scheduleVisibleDialogRefit()
+	{
+		const auto state = QGuiApplication::applicationState();
+		if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden)
+			return;
+		refitTimer.start();
+	}
+
+	void refitVisibleDialogs()
+	{
+		const auto state = QGuiApplication::applicationState();
+		if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden)
+			return;
+		QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
+		for (QWidget *top : QApplication::topLevelWidgets()) {
+			auto *dlg = qobject_cast<QDialog *>(top);
+			if (!dlg || !dlg->isWindow() || !dlg->isVisible() || dlg == mainWin)
+				continue;
+			clampTopLevelToScreen(dlg);
+		}
+	}
+
+	void restoreModalFocusIfStolen(QWindow *newFocus)
+	{
+		if (restoringModalFocus)
+			return;
+		if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+			return;
+		if (QApplication::activePopupWidget() != nullptr)
+			return;
+
+		QWidget *modal = QApplication::activeModalWidget();
+		if (!modal || !modal->isVisible())
+			return;
+		QWindow *modalWin = modal->windowHandle();
+		if (!modalWin || !modalWin->isVisible() || newFocus == modalWin)
+			return;
+
+		const Qt::WindowType modalType = modalWin->type();
+		if (modalType != Qt::Window && modalType != Qt::Dialog)
+			return;
+
+		/* Do not steal focus from popups or child/transient windows owned by the modal dialog. */
+		if (newFocus && (modalWin->isAncestorOf(newFocus, QWindow::IncludeTransients) ||
+				 (newFocus->flags() & Qt::WindowType_Mask) == Qt::Popup))
+			return;
+
+		if (modal->windowModality() == Qt::WindowModal && newFocus) {
+			/* Mirror QGuiApplicationPrivate::isWindowBlocked() for Qt::WindowModal:
+			 * walk newFocus's parent/transient chain so native child QWindows
+			 * (such as OBSQTDisplay / OBSBasicPreview inside OBSBasic) and
+			 * transient siblings blocked by this modal also restore modal focus. */
+			bool isBlockedByModal = false;
+			for (QWindow *cur = newFocus; cur && !isBlockedByModal;
+			     cur = cur->parent(QWindow::IncludeTransients)) {
+				if (cur->isAncestorOf(modalWin, QWindow::IncludeTransients)) {
+					isBlockedByModal = true;
+					break;
+				}
+				for (QWidget *p = modal->parentWidget(); p; p = p->parentWidget()) {
+					if (QWindow *pw = p->window() ? p->window()->windowHandle() : nullptr;
+					    pw && pw == cur) {
+						isBlockedByModal = true;
+						break;
+					}
+				}
+			}
+			if (!isBlockedByModal)
+				return;
+		}
+
+		QScopedValueRollback guard(restoringModalFocus, true);
+		modal->raise();
+		modal->activateWindow();
+	}
+
 	QTimer timer{this};
+	QTimer refitTimer{this};
+	QPointer<QScreen> observedScreen;
+	QMetaObject::Connection screenAvailConn;
+	QMetaObject::Connection screenGeoConn;
+	QMetaObject::Connection screenOrientConn;
 	QPointer<QWidget> target;
 	QPoint pressGlobal;
 	bool armed = false;
+	bool restoringModalFocus = false;
 	bool *longPressMenuShown = nullptr;
 	bool backEaten = false;
 	QPointer<QComboBox> comboPress; // 这发按下落在组合框上（松手时据此决定吃不吃）

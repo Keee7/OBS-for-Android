@@ -193,6 +193,12 @@ AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
 	if (w->isFullScreen() || (!isDialog && before == scr->geometry().size()))
 		return r;
 
+	/* Before show(), a QDialog without an explicit resize() still reports Qt's
+	 * 640x480 placeholder size. Never clamp or snapshot that placeholder during
+	 * QEvent::Polish, or WA_Resized becomes true and skips Qt's adjustSize(). */
+	if (isDialog && !w->isVisible() && !w->testAttribute(Qt::WA_Resized))
+		return r;
+
 	const QSize scrSize = scr->geometry().size();
 	const QSize qpaStretched(qMin(scrSize.width(), w->maximumWidth()),
 				 qMin(scrSize.height(), w->maximumHeight()));
@@ -202,15 +208,35 @@ AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
 						   before.height() == scrSize.height())));
 
 	QSize target = before;
-	if (stretchedByQpa) {
+	if (isDialog) {
+		/* Preserve the dialog's natural/unclamped size across temporary shrinks
+		 * (e.g. backgrounding to a portrait launcher or rotating portrait <-> landscape)
+		 * so the dialog re-expands cleanly when wider screen space returns. */
+		QSize preferred = w->property("_obsAndroidPreferredSize").toSize();
+		const bool wasClamped = w->property("_obsAndroidWasClamped").toBool();
+		if (!preferred.isValid() || preferred.isEmpty()) {
+			preferred = (stretchedByQpa && w->sizeHint().isValid()) ? w->sizeHint() : before;
+			if (preferred.isValid() && !preferred.isEmpty())
+				w->setProperty("_obsAndroidPreferredSize", preferred);
+		} else if (!wasClamped && !stretchedByQpa && before.isValid() && !before.isEmpty() &&
+			   before != preferred) {
+			preferred = before;
+			w->setProperty("_obsAndroidPreferredSize", preferred);
+		}
+		if (preferred.isValid() && !preferred.isEmpty())
+			target = preferred;
+	} else if (stretchedByQpa) {
 		const QSize hint = w->sizeHint();
 		if (hint.isValid())
 			target = hint;
 	}
+	const QSize unclampedTarget = target;
 	if (target.width() > maxSize.width())
 		target.setWidth(maxSize.width());
 	if (target.height() > maxSize.height())
 		target.setHeight(maxSize.height());
+	if (isDialog && (target.width() < unclampedTarget.width() || target.height() < unclampedTarget.height()))
+		w->setProperty("_obsAndroidWasClamped", true);
 
 	const bool outOfBounds = isDialog && w->isVisible() && !avail.contains(w->frameGeometry());
 	if (target == before && !stretchedByQpa && !outOfBounds)
@@ -226,6 +252,17 @@ AndroidFitResult androidFitTopLevelToScreen(QWidget *w)
 		const int minH = qMin(w->minimumHeight(), maxSize.height());
 		if (minW != w->minimumWidth() || minH != w->minimumHeight())
 			w->setMinimumSize(minW, minH);
+
+		/* Narrowing a fixed-height word-wrapping dialog (such as QMessageBox after
+		 * setFixedSize() when rotating landscape -> portrait) requires more vertical
+		 * space for wrapped lines; relax maximumHeight so text is not clipped. */
+		if (target.width() < unclampedTarget.width() && w->maximumHeight() < maxSize.height() &&
+		    w->layout()->hasHeightForWidth()) {
+			w->setMaximumHeight(maxSize.height());
+			const int wrappedH = w->layout()->heightForWidth(target.width());
+			if (wrappedH > target.height())
+				target.setHeight(qMin(maxSize.height(), wrappedH));
+		}
 	}
 
 	if (target != before)
@@ -287,6 +324,9 @@ void androidFitCompactPropertiesDialog(QDialog *dlg, QScrollArea *view, QWidget 
 	const int targetW = qMin(640, maxW);
 	const int minH = qMin(200, maxH);
 	const int targetH = qBound(minH, desiredH, maxH);
+
+	dlg->setProperty("_obsAndroidPreferredSize", QSize(640, qMax(minH, desiredH)));
+	dlg->setProperty("_obsAndroidWasClamped", true);
 
 	if (dlg->minimumHeight() > targetH)
 		dlg->setMinimumHeight(minH);
