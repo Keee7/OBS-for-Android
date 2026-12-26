@@ -2343,6 +2343,17 @@ enum gs_android_present_status gs_android_last_present_status(void)
 		graphics->device);
 }
 
+void gs_android_set_present_pacing(uint64_t frame_time_ns, uint64_t frame_interval_ns)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_set_present_pacing"))
+		return;
+
+	if (graphics->exports.device_android_set_present_pacing)
+		graphics->exports.device_android_set_present_pacing(graphics->device, frame_time_ns, frame_interval_ns);
+}
+
 void gs_android_gpu_timer_frame_begin(void)
 {
 	graphics_t *graphics = thread_graphics;

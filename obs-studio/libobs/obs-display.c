@@ -320,6 +320,12 @@ void render_display(struct obs_display *display)
 		GS_DEBUG_MARKER_END();
 
 #ifdef __ANDROID__
+		const uint64_t effective_interval =
+			(preview && display->android_pacing.retry_ns &&
+			 obs->video.video_time < display->android_pacing.retry_ns)
+				? (interval * 2ULL)
+				: interval;
+		gs_android_set_present_pacing(obs->video.video_time, effective_interval);
 		uint64_t swap_start_ns = (android_stats_enabled || preview) ? os_gettime_ns() : 0;
 #endif
 		gs_present();

@@ -60,6 +60,8 @@ struct gl_platform {
 	struct android_vsync_presenter *vsync_presenter;
 	bool has_gl_colorspace;
 	int last_present_status;
+	uint64_t next_present_frame_time_ns;
+	uint64_t next_present_interval_ns;
 	enum gs_android_gpu_stage timing_stage;
 	struct android_gpu_timer stage_timer;
 };
@@ -586,6 +588,10 @@ bool device_is_present_ready(gs_device_t *device)
 void device_present(gs_device_t *device)
 {
 	struct gl_platform *plat = device->plat;
+	const uint64_t frame_time_ns = plat->next_present_frame_time_ns;
+	const uint64_t frame_interval_ns = plat->next_present_interval_ns;
+	plat->next_present_frame_time_ns = 0;
+	plat->next_present_interval_ns = 0;
 
 	if (!device_is_present_ready(device)) {
 		plat->last_present_status = GS_ANDROID_PRESENT_NOT_READY;
@@ -594,7 +600,7 @@ void device_present(gs_device_t *device)
 	}
 
 	if (device->cur_swap->wi->vsync_swap) {
-		if (android_vsync_swap_submit(device->cur_swap->wi->vsync_swap)) {
+		if (android_vsync_swap_submit(device->cur_swap->wi->vsync_swap, frame_time_ns, frame_interval_ns)) {
 			plat->last_present_status = GS_ANDROID_PRESENT_SUCCESS;
 			android_egl_retry_succeeded(&device->cur_swap->wi->retry);
 			return;
@@ -653,6 +659,14 @@ int device_android_last_present_status(gs_device_t *device)
 	if (!device || !device->plat)
 		return GS_ANDROID_PRESENT_NONE;
 	return device->plat->last_present_status;
+}
+
+void device_android_set_present_pacing(gs_device_t *device, uint64_t frame_time_ns, uint64_t frame_interval_ns)
+{
+	if (!device || !device->plat)
+		return;
+	device->plat->next_present_frame_time_ns = frame_time_ns;
+	device->plat->next_present_interval_ns = frame_interval_ns;
 }
 
 void device_android_gpu_timer_begin(gs_device_t *device)

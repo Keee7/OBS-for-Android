@@ -19,10 +19,18 @@
 #include <util/bmem.h>
 #include <util/platform.h>
 
-#define VSYNC_SLOT_COUNT 3
+#define VSYNC_SLOT_COUNT 4
+#define VSYNC_PENDING_CAP 2
 #define VSYNC_STATS_WINDOW_NS UINT64_C(5000000000)
 #define VSYNC_DETACH_TIMEOUT_NS UINT64_C(500000000)
 #define VSYNC_SHUTDOWN_TIMEOUT_NS UINT64_C(1000000000)
+#define VSYNC_MIN_PERIOD_NS UINT64_C(3000000)      /* ~333 Hz upper bound */
+#define VSYNC_MAX_PERIOD_NS UINT64_C(50000000)     /* 20 Hz lower bound */
+#define VSYNC_DEFAULT_PERIOD_NS UINT64_C(16666667) /* 60 Hz fallback */
+#define VSYNC_REANCHOR_GAP_NS UINT64_C(500000000)  /* 500 ms idle gap */
+#define VSYNC_MIN_DEADLINE_MARGIN_NS UINT64_C(5000000)
+#define VSYNC_MAX_DEADLINE_MARGIN_NS UINT64_C(12000000)
+#define VSYNC_SWAP_MARGIN_EXTRA_NS UINT64_C(2000000)
 
 #ifndef EGL_NO_SYNC_KHR
 #define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
@@ -41,11 +49,22 @@
 #endif
 
 typedef struct AChoreographer AChoreographer;
+typedef struct AChoreographerFrameCallbackData AChoreographerFrameCallbackData;
 typedef void (*AChoreographer_frameCallback)(long frameTimeNanos, void *data);
 typedef void (*AChoreographer_frameCallback64)(int64_t frameTimeNanos, void *data);
+typedef void (*AChoreographer_vsyncCallback)(const AChoreographerFrameCallbackData *callbackData, void *data);
+typedef void (*AChoreographer_refreshRateCallback)(int64_t vsyncPeriodNanos, void *data);
 typedef AChoreographer *(*pfn_choreo_get_instance_t)(void);
 typedef void (*pfn_choreo_post_cb_t)(AChoreographer *, AChoreographer_frameCallback, void *);
 typedef void (*pfn_choreo_post_cb64_t)(AChoreographer *, AChoreographer_frameCallback64, void *);
+typedef void (*pfn_choreo_post_vsync_cb_t)(AChoreographer *, AChoreographer_vsyncCallback, void *);
+typedef void (*pfn_choreo_reg_refresh_cb_t)(AChoreographer *, AChoreographer_refreshRateCallback, void *);
+typedef void (*pfn_choreo_unreg_refresh_cb_t)(AChoreographer *, AChoreographer_refreshRateCallback, void *);
+typedef int64_t (*pfn_choreo_data_frame_time_t)(const AChoreographerFrameCallbackData *);
+typedef size_t (*pfn_choreo_data_timelines_len_t)(const AChoreographerFrameCallbackData *);
+typedef size_t (*pfn_choreo_data_pref_timeline_t)(const AChoreographerFrameCallbackData *);
+typedef int64_t (*pfn_choreo_data_exp_present_t)(const AChoreographerFrameCallbackData *, size_t);
+typedef int64_t (*pfn_choreo_data_deadline_t)(const AChoreographerFrameCallbackData *, size_t);
 
 struct vsync_slot {
 	GLuint tex;
@@ -56,6 +75,26 @@ struct vsync_slot {
 	bool is_srgb;
 	EGLSyncKHR produced_sync;
 	EGLSyncKHR consumed_sync;
+	uint64_t content_ts_ns;
+	uint64_t content_interval_ns;
+	uint64_t submit_ts_ns;
+};
+
+struct android_present_pacer {
+	bool anchored;
+	uint64_t anchor_content_ns;
+	uint64_t anchor_present_ns;
+	uint64_t last_content_ns;
+	uint64_t last_target_ns;
+	uint64_t last_interval_ns;
+};
+
+struct vsync_callback_info {
+	uint64_t frame_time_ns;
+	uint64_t safe_present_ns;
+	uint64_t vsync_period_ns;
+	size_t timeline_idx;
+	size_t timeline_len;
 };
 
 struct android_vsync_swap {
@@ -74,8 +113,10 @@ struct android_vsync_swap {
 
 	struct vsync_slot slots[VSYNC_SLOT_COUNT];
 	int write_slot;
-	int pending_slot;
+	int pending_queue[VSYNC_PENDING_CAP];
+	int pending_count;
 	int presenting_slot;
+	struct android_present_pacer pacer;
 };
 
 struct android_vsync_presenter {
@@ -90,11 +131,22 @@ struct android_vsync_presenter {
 	PFNEGLDESTROYSYNCKHRPROC destroy_sync;
 	PFNEGLWAITSYNCKHRPROC wait_sync;
 	PFNEGLCLIENTWAITSYNCKHRPROC client_wait_sync;
+	PFNEGLPRESENTATIONTIMEANDROIDPROC presentation_time;
 
 	pfn_choreo_get_instance_t choreo_get_instance;
 	pfn_choreo_post_cb_t choreo_post_cb;
 	pfn_choreo_post_cb64_t choreo_post_cb64;
+	pfn_choreo_post_vsync_cb_t choreo_post_vsync_cb;
+	pfn_choreo_reg_refresh_cb_t choreo_reg_refresh_cb;
+	pfn_choreo_unreg_refresh_cb_t choreo_unreg_refresh_cb;
+	pfn_choreo_data_frame_time_t choreo_data_frame_time;
+	pfn_choreo_data_timelines_len_t choreo_data_timelines_len;
+	pfn_choreo_data_pref_timeline_t choreo_data_pref_timeline;
+	pfn_choreo_data_exp_present_t choreo_data_exp_present;
+	pfn_choreo_data_deadline_t choreo_data_deadline;
 	AChoreographer *choreo;
+	bool refresh_cb_registered;
+	bool pacing_enabled;
 
 	GLuint program;
 	GLuint vao;
@@ -112,6 +164,14 @@ struct android_vsync_presenter {
 	bool vsync_armed;
 	uint64_t vsync_gen;
 
+	/* Display VSync timing & swap duration tracking (protected by mutex). */
+	uint64_t reported_vsync_period_ns;
+	uint64_t live_vsync_period_ns;
+	uint64_t probed_vsync_period_ns;
+	uint64_t probe_prev_frame_time_ns;
+	bool probe_pending;
+	uint64_t swap_ema_ns;
+
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 	struct android_vsync_swap *swaps;
@@ -120,11 +180,15 @@ struct android_vsync_presenter {
 		uint64_t win_start_ns;
 		uint64_t vsyncs;
 		uint64_t presents;
+		uint64_t deferred;
 		uint64_t superseded;
 		uint64_t fails;
 		uint64_t swap_us_sum;
 		uint32_t swap_us_min;
 		uint32_t swap_us_max;
+		uint32_t last_td_us;
+		uint32_t last_tl_idx;
+		uint32_t last_tl_len;
 		uint32_t gate_counter;
 		bool enabled;
 	} stats;
@@ -157,10 +221,156 @@ static bool vsync_presenter_property_enabled(void)
 	return true;
 }
 
+static bool vsync_pacing_property_enabled(void)
+{
+	char val[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.obs.display.vsync_pacing", val) > 0 && val[0] == '0' && val[1] == '\0')
+		return false;
+	return true;
+}
+
 static bool display_stats_enabled(void)
 {
 	char val[PROP_VALUE_MAX] = {0};
 	return __system_property_get("debug.obs.display_stats", val) > 0 && strcmp(val, "1") == 0;
+}
+
+static bool valid_vsync_period(uint64_t ns)
+{
+	return ns >= VSYNC_MIN_PERIOD_NS && ns <= VSYNC_MAX_PERIOD_NS;
+}
+
+static uint64_t presenter_effective_vsync_period_locked(const struct android_vsync_presenter *p)
+{
+	if (valid_vsync_period(p->live_vsync_period_ns))
+		return p->live_vsync_period_ns;
+	if (valid_vsync_period(p->reported_vsync_period_ns))
+		return p->reported_vsync_period_ns;
+	if (valid_vsync_period(p->probed_vsync_period_ns))
+		return p->probed_vsync_period_ns;
+	return VSYNC_DEFAULT_PERIOD_NS;
+}
+
+static bool swap_slot_in_pending_locked(const struct android_vsync_swap *s, int slot_idx)
+{
+	for (int i = 0; i < s->pending_count; i++) {
+		if (s->pending_queue[i] == slot_idx)
+			return true;
+	}
+	return false;
+}
+
+/* Universal cadence pacer: aligns content frames (video_time / interval_ns) onto the
+ * display's live VSync scanout grid across arbitrary refresh rates (60/90/120/144/165Hz,
+ * LTPO dynamic switching) and content rates (24/25/30/50/59.94/60/120fps).
+ * Returns true to present now (writing *out_pts_ns for eglPresentationTimeANDROID),
+ * or false to defer this swapchain to the next VSync callback. */
+static bool pacer_decide(struct android_present_pacer *pacer, uint64_t content_ts_ns, uint64_t content_interval_ns,
+			 uint64_t submit_ts_ns, const struct vsync_callback_info *cb, int pending_count,
+			 bool pacing_enabled, bool has_pts, uint64_t *out_pts_ns)
+{
+	*out_pts_ns = 0;
+	if (!pacing_enabled)
+		return true;
+
+	const uint64_t td = valid_vsync_period(cb->vsync_period_ns) ? cb->vsync_period_ns : VSYNC_DEFAULT_PERIOD_NS;
+	const uint64_t safe_present = cb->safe_present_ns;
+
+	/* Fast path: unpaced caller or content rate >= display refresh rate (e.g. 60fps@60Hz,
+	 * 120fps@60Hz/120Hz). Still attach eglPresentationTimeANDROID to prevent SurfaceFlinger
+	 * from bouncing between tight and relaxed latch deadlines. */
+	if (content_ts_ns == 0 || content_interval_ns == 0 || content_interval_ns <= td + td / 16ULL) {
+		pacer->anchored = false;
+		uint64_t target = safe_present;
+		if (pacer->last_target_ns > 0 && target <= pacer->last_target_ns) {
+			const uint64_t steps = (pacer->last_target_ns - target) / td + 1ULL;
+			target += steps * td;
+		}
+		if (target > safe_present + td / 2ULL)
+			return false;
+		pacer->last_content_ns = content_ts_ns;
+		pacer->last_target_ns = target;
+		pacer->last_interval_ns = content_interval_ns;
+		if (has_pts && target > td / 4ULL)
+			*out_pts_ns = target - td / 4ULL;
+		return true;
+	}
+
+	/* Cold start, idle gap, clock reset, or OBS output FPS change -> anchor. */
+	if (!pacer->anchored || content_ts_ns <= pacer->last_content_ns ||
+	    (content_ts_ns - pacer->last_content_ns) > VSYNC_REANCHOR_GAP_NS ||
+	    content_interval_ns != pacer->last_interval_ns) {
+		const uint64_t wait_ns = (cb->frame_time_ns > submit_ts_ns) ? (cb->frame_time_ns - submit_ts_ns) : 0ULL;
+		uint64_t cushion = 0;
+		/* If the first frame arrived right before VSync and content_interval >= 1.75 * td
+		 * (e.g. 60fps on 120/144Hz, 30fps on 60/90/120Hz), add 1 display VSync of initial
+		 * arrival-jitter headroom so the very next frame won't miss its VSync. */
+		if (wait_ns < td / 2ULL && content_interval_ns >= (td * 7ULL) / 4ULL && pending_count < 2)
+			cushion = td;
+		pacer->anchored = true;
+		pacer->anchor_content_ns = content_ts_ns;
+		pacer->anchor_present_ns = safe_present + cushion;
+		pacer->last_content_ns = content_ts_ns;
+		pacer->last_interval_ns = content_interval_ns;
+		if (cushion > 0)
+			return false;
+		pacer->last_target_ns = safe_present;
+		if (has_pts && safe_present > td / 4ULL)
+			*out_pts_ns = safe_present - td / 4ULL;
+		return true;
+	}
+
+	const uint64_t desired = pacer->anchor_present_ns + (content_ts_ns - pacer->anchor_content_ns);
+
+	/* Quantize desired onto the display VSync grid rooted at safe_present:
+	 * k = round((desired - safe_present) / td). */
+	int64_t k = 0;
+	if (desired >= safe_present) {
+		const uint64_t diff = desired - safe_present;
+		k = (int64_t)((diff + td / 2ULL) / td);
+	} else {
+		const uint64_t diff = safe_present - desired;
+		k = -(int64_t)((diff + td / 2ULL) / td);
+	}
+
+	uint64_t target = (k >= 0) ? (safe_present + (uint64_t)k * td) : (safe_present - (uint64_t)(-k) * td);
+
+	if (k > 0) {
+		/* Target scanout is still >= 1 display VSync ahead. Defer until the VSync feeding
+		 * target, unless a newer frame is already queued behind this one or desired jumped
+		 * unreasonably far ahead (e.g. after a stall), in which case pull anchor back. */
+		const uint64_t max_ahead = (content_interval_ns * 2ULL > td * 4ULL) ? (content_interval_ns * 2ULL)
+										    : (td * 4ULL);
+		if (pending_count >= 2 || (target - safe_present) > max_ahead) {
+			const uint64_t pull = target - safe_present;
+			pacer->anchor_present_ns =
+				(pacer->anchor_present_ns > pull) ? (pacer->anchor_present_ns - pull) : safe_present;
+			target = safe_present;
+			k = 0;
+		} else {
+			return false;
+		}
+	}
+
+	if (k < 0) {
+		/* Frame arrived late for its scheduled VSync. Shift anchor forward by the exact
+		 * integer-VSync slip so future frames stay phase-locked with arrival headroom
+		 * instead of oscillating back and forth (3-1-3-1 judder). */
+		const uint64_t slip = safe_present - target;
+		pacer->anchor_present_ns += slip;
+		target = safe_present;
+	}
+
+	/* Never schedule two distinct frames on the exact same display VSync. */
+	if (pacer->last_target_ns > 0 && target <= pacer->last_target_ns)
+		return false;
+
+	pacer->last_content_ns = content_ts_ns;
+	pacer->last_target_ns = target;
+	pacer->last_interval_ns = content_interval_ns;
+	if (has_pts && target > td / 4ULL)
+		*out_pts_ns = target - td / 4ULL;
+	return true;
 }
 
 static void wake_presenter(struct android_vsync_presenter *p)
@@ -301,14 +511,17 @@ static void presenter_stats_maybe_flush(struct android_vsync_presenter *p, uint6
 	const uint64_t elapsed_ms = (now_ns - p->stats.win_start_ns) / UINT64_C(1000000);
 	const uint32_t avg_us = p->stats.presents ? (uint32_t)(p->stats.swap_us_sum / p->stats.presents) : 0;
 	blog(LOG_INFO,
-	     "Android VSync presenter stats (win=%llums): vsyncs=%llu presents=%llu superseded=%llu fail=%llu "
-	     "swap_us[min=%u avg=%u max=%u]",
+	     "Android VSync presenter stats (win=%llums): vsyncs=%llu presents=%llu deferred=%llu superseded=%llu "
+	     "fail=%llu swap_us[min=%u avg=%u max=%u] td_us=%u tl=%u/%u pts=%d",
 	     (unsigned long long)elapsed_ms, (unsigned long long)p->stats.vsyncs,
-	     (unsigned long long)p->stats.presents, (unsigned long long)p->stats.superseded,
-	     (unsigned long long)p->stats.fails, p->stats.swap_us_min, avg_us, p->stats.swap_us_max);
+	     (unsigned long long)p->stats.presents, (unsigned long long)p->stats.deferred,
+	     (unsigned long long)p->stats.superseded, (unsigned long long)p->stats.fails, p->stats.swap_us_min, avg_us,
+	     p->stats.swap_us_max, p->stats.last_td_us, p->stats.last_tl_idx, p->stats.last_tl_len,
+	     p->presentation_time ? 1 : 0);
 	p->stats.win_start_ns = now_ns;
 	p->stats.vsyncs = 0;
 	p->stats.presents = 0;
+	p->stats.deferred = 0;
 	p->stats.superseded = 0;
 	p->stats.fails = 0;
 	p->stats.swap_us_sum = 0;
@@ -375,7 +588,7 @@ static void presenter_ack_detaching_locked(struct android_vsync_presenter *p)
 
 static void presenter_arm_vsync_locked(struct android_vsync_presenter *p);
 
-static void presenter_handle_vsync(struct android_vsync_presenter *p)
+static void presenter_handle_vsync(struct android_vsync_presenter *p, const struct vsync_callback_info *cb)
 {
 	pthread_mutex_lock(&p->mutex);
 	p->vsync_armed = false;
@@ -386,9 +599,13 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 	}
 	const uint64_t gen = ++p->vsync_gen;
 	p->stats.vsyncs++;
+	p->stats.last_td_us = (uint32_t)(cb->vsync_period_ns / 1000ULL);
+	p->stats.last_tl_idx = (uint32_t)cb->timeline_idx;
+	p->stats.last_tl_len = (uint32_t)cb->timeline_len;
 
 	/* Present at most one snapshot per swapchain per VSync callback; newly arriving
-	 * frames are deferred to the next VSync so no single window can starve others. */
+	 * frames or deferred swapchains wait for the next VSync so no single window can
+	 * starve others. */
 	for (;;) {
 		struct android_vsync_swap *target = NULL;
 		int slot_idx = -1;
@@ -397,16 +614,30 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		bool is_srgb = false;
 		bool need_swap_interval = false;
 		EGLSyncKHR prod_sync = EGL_NO_SYNC_KHR;
+		uint64_t pts_ns = 0;
 
 		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
 			if (s->detaching || s->surface_lost || s->surface == EGL_NO_SURFACE)
 				continue;
-			if (s->pending_slot < 0 || s->last_presented_vsync_gen == gen)
+			if (s->pending_count <= 0 || s->last_presented_vsync_gen == gen)
 				continue;
+
+			const int head_idx = s->pending_queue[0];
+			const struct vsync_slot *head_slot = &s->slots[head_idx];
+			if (!pacer_decide(&s->pacer, head_slot->content_ts_ns, head_slot->content_interval_ns,
+					  head_slot->submit_ts_ns, cb, s->pending_count, p->pacing_enabled,
+					  p->presentation_time != NULL, &pts_ns)) {
+				s->last_presented_vsync_gen = gen;
+				p->stats.deferred++;
+				continue;
+			}
+
 			target = s;
 			target->last_presented_vsync_gen = gen;
-			slot_idx = s->pending_slot;
-			s->pending_slot = -1;
+			slot_idx = head_idx;
+			for (int i = 1; i < s->pending_count; i++)
+				s->pending_queue[i - 1] = s->pending_queue[i];
+			s->pending_count--;
 			s->presenting_slot = slot_idx;
 			s->presenting = true;
 			surf = s->surface;
@@ -478,6 +709,8 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 				cons_sync = p->create_sync(p->display, EGL_SYNC_FENCE_KHR, NULL);
 				if (cons_sync == EGL_NO_SYNC_KHR)
 					glFinish();
+				if (p->presentation_time && pts_ns > 0)
+					p->presentation_time(p->display, surf, (EGLnsecsANDROID)pts_ns);
 				if (!eglSwapBuffers(p->display, surf)) {
 					ok = false;
 					surface_lost = true;
@@ -493,15 +726,16 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		}
 
 		const uint64_t t1 = os_gettime_ns();
-		const uint32_t swap_us = (uint32_t)((t1 > t0 ? (t1 - t0) : 0) / 1000ULL);
+		const uint64_t swap_ns = (t1 > t0) ? (t1 - t0) : 0ULL;
+		const uint32_t swap_us = (uint32_t)(swap_ns / 1000ULL);
 
+		EGLSyncKHR old_cons_sync = EGL_NO_SYNC_KHR;
 		pthread_mutex_lock(&p->mutex);
 		if (need_swap_interval && ok)
 			target->swap_interval_applied = true;
 		if (surface_lost)
 			target->surface_lost = true;
-		if (target->slots[slot_idx].consumed_sync != EGL_NO_SYNC_KHR)
-			p->destroy_sync(p->display, target->slots[slot_idx].consumed_sync);
+		old_cons_sync = target->slots[slot_idx].consumed_sync;
 		target->slots[slot_idx].consumed_sync = cons_sync;
 		target->presenting_slot = -1;
 		target->presenting = false;
@@ -510,6 +744,11 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		}
 
 		if (ok) {
+			if (p->swap_ema_ns == 0)
+				p->swap_ema_ns = swap_ns;
+			else
+				p->swap_ema_ns = (p->swap_ema_ns * 7ULL + swap_ns) / 8ULL;
+
 			if (p->stats.presents == 0) {
 				p->stats.swap_us_min = swap_us;
 				p->stats.swap_us_max = swap_us;
@@ -524,30 +763,161 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p)
 		} else {
 			p->stats.fails++;
 		}
+		if (old_cons_sync != EGL_NO_SYNC_KHR) {
+			pthread_mutex_unlock(&p->mutex);
+			p->destroy_sync(p->display, old_cons_sync);
+			pthread_mutex_lock(&p->mutex);
+		}
 	}
 
 	presenter_stats_maybe_flush(p, os_gettime_ns());
 
-	/* If new frames arrived while we were presenting, arm the next VSync immediately. */
-	for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
-		if (!s->detaching && !s->surface_lost && s->pending_slot >= 0) {
-			presenter_arm_vsync_locked(p);
-			break;
+	/* If any swapchain still has pending or deferred frames (or API 29 period probe
+	 * is in progress), arm the next VSync immediately. */
+	bool need_next = p->probe_pending;
+	if (!need_next) {
+		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
+			if (!s->detaching && !s->surface_lost && s->pending_count > 0) {
+				need_next = true;
+				break;
+			}
+		}
+	}
+	if (need_next)
+		presenter_arm_vsync_locked(p);
+	pthread_mutex_unlock(&p->mutex);
+}
+
+static uint64_t presenter_deadline_margin_locked(const struct android_vsync_presenter *p)
+{
+	uint64_t margin = (p->swap_ema_ns ? p->swap_ema_ns : UINT64_C(2500000)) + VSYNC_SWAP_MARGIN_EXTRA_NS;
+	if (margin < VSYNC_MIN_DEADLINE_MARGIN_NS)
+		margin = VSYNC_MIN_DEADLINE_MARGIN_NS;
+	if (margin > VSYNC_MAX_DEADLINE_MARGIN_NS)
+		margin = VSYNC_MAX_DEADLINE_MARGIN_NS;
+	return margin;
+}
+
+static void on_vsync_data_cb(const AChoreographerFrameCallbackData *cb_data, void *user)
+{
+	struct android_vsync_presenter *p = (struct android_vsync_presenter *)user;
+	const uint64_t now_ns = os_gettime_ns();
+	const int64_t ft_raw = p->choreo_data_frame_time(cb_data);
+	const uint64_t frame_time_ns = ft_raw > 0 ? (uint64_t)ft_raw : now_ns;
+	const size_t len = p->choreo_data_timelines_len(cb_data);
+	const size_t pref = p->choreo_data_pref_timeline(cb_data);
+
+	pthread_mutex_lock(&p->mutex);
+	const uint64_t margin = presenter_deadline_margin_locked(p);
+	uint64_t td = presenter_effective_vsync_period_locked(p);
+	if (len >= 2) {
+		const int64_t e0 = p->choreo_data_exp_present(cb_data, 0);
+		const int64_t e1 = p->choreo_data_exp_present(cb_data, 1);
+		if (e0 > 0 && e1 > e0) {
+			const uint64_t d = (uint64_t)(e1 - e0);
+			if (valid_vsync_period(d)) {
+				p->live_vsync_period_ns = d;
+				td = d;
+			}
 		}
 	}
 	pthread_mutex_unlock(&p->mutex);
+
+	size_t chosen = (len > 0 && pref < len) ? pref : 0;
+	uint64_t safe_present_ns = 0;
+	if (len > 0) {
+		chosen = len - 1;
+		const size_t start = (pref < len) ? pref : 0;
+		for (size_t i = start; i < len; i++) {
+			const int64_t ddl = p->choreo_data_deadline(cb_data, i);
+			const int64_t exp = p->choreo_data_exp_present(cb_data, i);
+			if (exp > 0 && ddl > 0 && (uint64_t)ddl >= now_ns + margin) {
+				chosen = i;
+				safe_present_ns = (uint64_t)exp;
+				break;
+			}
+		}
+		if (safe_present_ns == 0) {
+			const int64_t exp = p->choreo_data_exp_present(cb_data, chosen);
+			if (exp > 0)
+				safe_present_ns = (uint64_t)exp;
+		}
+	}
+	if (safe_present_ns == 0) {
+		const uint64_t lead_vsyncs =
+			(td >= UINT64_C(14000000)) ? 1ULL : ((UINT64_C(20000000) + td - 1ULL) / td);
+		safe_present_ns = frame_time_ns + lead_vsyncs * td;
+	}
+
+	const struct vsync_callback_info info = {
+		.frame_time_ns = frame_time_ns,
+		.safe_present_ns = safe_present_ns,
+		.vsync_period_ns = td,
+		.timeline_idx = chosen,
+		.timeline_len = len,
+	};
+	presenter_handle_vsync(p, &info);
+}
+
+static void handle_legacy_vsync(struct android_vsync_presenter *p, uint64_t frame_time_ns)
+{
+	pthread_mutex_lock(&p->mutex);
+	if (!valid_vsync_period(p->reported_vsync_period_ns) && !valid_vsync_period(p->probed_vsync_period_ns)) {
+		if (p->probe_pending && frame_time_ns > p->probe_prev_frame_time_ns) {
+			const uint64_t dt = frame_time_ns - p->probe_prev_frame_time_ns;
+			if (valid_vsync_period(dt))
+				p->probed_vsync_period_ns = dt;
+			p->probe_pending = false;
+		} else if (!p->probe_pending) {
+			p->probe_prev_frame_time_ns = frame_time_ns;
+			p->probe_pending = true;
+		}
+	} else {
+		p->probe_pending = false;
+	}
+	const uint64_t td = presenter_effective_vsync_period_locked(p);
+	pthread_mutex_unlock(&p->mutex);
+
+	const uint64_t lead_vsyncs = (td >= UINT64_C(14000000)) ? 1ULL : ((UINT64_C(20000000) + td - 1ULL) / td);
+	const struct vsync_callback_info info = {
+		.frame_time_ns = frame_time_ns,
+		.safe_present_ns = frame_time_ns + lead_vsyncs * td,
+		.vsync_period_ns = td,
+		.timeline_idx = 0,
+		.timeline_len = 0,
+	};
+	presenter_handle_vsync(p, &info);
 }
 
 static void on_vsync_cb64(int64_t frame_time_ns, void *data)
 {
-	UNUSED_PARAMETER(frame_time_ns);
-	presenter_handle_vsync((struct android_vsync_presenter *)data);
+	const uint64_t ft = frame_time_ns > 0 ? (uint64_t)frame_time_ns : os_gettime_ns();
+	handle_legacy_vsync((struct android_vsync_presenter *)data, ft);
 }
 
 static void on_vsync_cb32(long frame_time_ns, void *data)
 {
-	UNUSED_PARAMETER(frame_time_ns);
-	presenter_handle_vsync((struct android_vsync_presenter *)data);
+	const uint64_t ft = frame_time_ns > 0 ? (uint64_t)frame_time_ns : os_gettime_ns();
+	handle_legacy_vsync((struct android_vsync_presenter *)data, ft);
+}
+
+static void on_refresh_rate_cb(int64_t vsync_period_ns, void *data)
+{
+	struct android_vsync_presenter *p = (struct android_vsync_presenter *)data;
+	if (!p || vsync_period_ns <= 0)
+		return;
+	const uint64_t td = (uint64_t)vsync_period_ns;
+	if (!valid_vsync_period(td))
+		return;
+	pthread_mutex_lock(&p->mutex);
+	const uint64_t prev = p->reported_vsync_period_ns;
+	p->reported_vsync_period_ns = td;
+	p->probe_pending = false;
+	pthread_mutex_unlock(&p->mutex);
+	if (prev != td) {
+		blog(LOG_INFO, "Android VSync presenter: display refresh period updated to %lluus (%.2f Hz)",
+		     (unsigned long long)(td / 1000ULL), 1000000000.0 / (double)td);
+	}
 }
 
 static void presenter_arm_vsync_locked(struct android_vsync_presenter *p)
@@ -555,7 +925,9 @@ static void presenter_arm_vsync_locked(struct android_vsync_presenter *p)
 	if (p->vsync_armed || p->stopping || !p->choreo)
 		return;
 	p->vsync_armed = true;
-	if (p->choreo_post_cb64)
+	if (p->choreo_post_vsync_cb)
+		p->choreo_post_vsync_cb(p->choreo, on_vsync_data_cb, p);
+	else if (p->choreo_post_cb64)
 		p->choreo_post_cb64(p->choreo, on_vsync_cb64, p);
 	else if (p->choreo_post_cb)
 		p->choreo_post_cb(p->choreo, on_vsync_cb32, p);
@@ -573,7 +945,7 @@ static int on_wake_fd(int fd, int events, void *data)
 	presenter_ack_detaching_locked(p);
 	if (!p->stopping) {
 		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
-			if (!s->detaching && !s->surface_lost && s->pending_slot >= 0) {
+			if (!s->detaching && !s->surface_lost && s->pending_count > 0) {
 				presenter_arm_vsync_locked(p);
 				break;
 			}
@@ -638,8 +1010,14 @@ static void *presenter_thread_main(void *arg)
 	pthread_mutex_unlock(&p->mutex);
 
 	if (ok) {
-		blog(LOG_INFO, "Android VSync presenter: enabled (AChoreographer %s + shared EGLContext)",
-		     p->choreo_post_cb64 ? "64-bit" : "32-bit");
+		if (p->choreo_reg_refresh_cb) {
+			p->choreo_reg_refresh_cb(p->choreo, on_refresh_rate_cb, p);
+			p->refresh_cb_registered = true;
+		}
+		blog(LOG_INFO,
+		     "Android VSync presenter: enabled (AChoreographer %s, refresh_cb=%d, pts=%d, pacing=%d)",
+		     p->choreo_post_vsync_cb ? "vsync-timeline" : (p->choreo_post_cb64 ? "64-bit" : "32-bit"),
+		     p->refresh_cb_registered ? 1 : 0, p->presentation_time ? 1 : 0, p->pacing_enabled ? 1 : 0);
 		for (;;) {
 			ALooper_pollOnce(-1, NULL, NULL, NULL);
 			pthread_mutex_lock(&p->mutex);
@@ -648,6 +1026,10 @@ static void *presenter_thread_main(void *arg)
 			pthread_mutex_unlock(&p->mutex);
 			if (stop)
 				break;
+		}
+		if (p->refresh_cb_registered && p->choreo_unreg_refresh_cb) {
+			p->choreo_unreg_refresh_cb(p->choreo, on_refresh_rate_cb, p);
+			p->refresh_cb_registered = false;
 		}
 		ALooper_removeFd(looper, p->wake_fd);
 	} else {
@@ -709,14 +1091,39 @@ struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay displa
 	PFNEGLWAITSYNCKHRPROC wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
 	PFNEGLCLIENTWAITSYNCKHRPROC client_wait_sync =
 		(PFNEGLCLIENTWAITSYNCKHRPROC)eglGetProcAddress("eglClientWaitSyncKHR");
+	PFNEGLPRESENTATIONTIMEANDROIDPROC presentation_time = NULL;
+	if (gl_android_has_egl_extension(egl_exts, "EGL_ANDROID_presentation_time"))
+		presentation_time =
+			(PFNEGLPRESENTATIONTIMEANDROIDPROC)eglGetProcAddress("eglPresentationTimeANDROID");
 	pfn_choreo_get_instance_t choreo_get =
 		(pfn_choreo_get_instance_t)dlsym(RTLD_DEFAULT, "AChoreographer_getInstance");
 	pfn_choreo_post_cb64_t choreo_post64 =
 		(pfn_choreo_post_cb64_t)dlsym(RTLD_DEFAULT, "AChoreographer_postFrameCallback64");
 	pfn_choreo_post_cb_t choreo_post32 =
 		(pfn_choreo_post_cb_t)dlsym(RTLD_DEFAULT, "AChoreographer_postFrameCallback");
+	pfn_choreo_post_vsync_cb_t choreo_post_vsync =
+		(pfn_choreo_post_vsync_cb_t)dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+	pfn_choreo_reg_refresh_cb_t choreo_reg_refresh =
+		(pfn_choreo_reg_refresh_cb_t)dlsym(RTLD_DEFAULT, "AChoreographer_registerRefreshRateCallback");
+	pfn_choreo_unreg_refresh_cb_t choreo_unreg_refresh =
+		(pfn_choreo_unreg_refresh_cb_t)dlsym(RTLD_DEFAULT, "AChoreographer_unregisterRefreshRateCallback");
+	pfn_choreo_data_frame_time_t choreo_data_ft = (pfn_choreo_data_frame_time_t)dlsym(
+		RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimeNanos");
+	pfn_choreo_data_timelines_len_t choreo_data_len = (pfn_choreo_data_timelines_len_t)dlsym(
+		RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelinesLength");
+	pfn_choreo_data_pref_timeline_t choreo_data_pref = (pfn_choreo_data_pref_timeline_t)dlsym(
+		RTLD_DEFAULT, "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex");
+	pfn_choreo_data_exp_present_t choreo_data_exp = (pfn_choreo_data_exp_present_t)dlsym(
+		RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos");
+	pfn_choreo_data_deadline_t choreo_data_ddl = (pfn_choreo_data_deadline_t)dlsym(
+		RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
 
-	if (!create_sync || !destroy_sync || !wait_sync || !choreo_get || (!choreo_post64 && !choreo_post32)) {
+	const bool has_vsync_timeline =
+		choreo_post_vsync && choreo_data_ft && choreo_data_len && choreo_data_pref && choreo_data_exp &&
+		choreo_data_ddl;
+
+	if (!create_sync || !destroy_sync || !wait_sync || !choreo_get ||
+	    (!has_vsync_timeline && !choreo_post64 && !choreo_post32)) {
 		blog(LOG_INFO, "Android VSync presenter: required EGL/AChoreographer symbols missing; using sync present");
 		return NULL;
 	}
@@ -729,9 +1136,23 @@ struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay displa
 	p->destroy_sync = destroy_sync;
 	p->wait_sync = wait_sync;
 	p->client_wait_sync = client_wait_sync;
+	p->presentation_time = presentation_time;
 	p->choreo_get_instance = choreo_get;
 	p->choreo_post_cb64 = choreo_post64;
 	p->choreo_post_cb = choreo_post32;
+	if (has_vsync_timeline) {
+		p->choreo_post_vsync_cb = choreo_post_vsync;
+		p->choreo_data_frame_time = choreo_data_ft;
+		p->choreo_data_timelines_len = choreo_data_len;
+		p->choreo_data_pref_timeline = choreo_data_pref;
+		p->choreo_data_exp_present = choreo_data_exp;
+		p->choreo_data_deadline = choreo_data_ddl;
+	}
+	if (choreo_reg_refresh && choreo_unreg_refresh) {
+		p->choreo_reg_refresh_cb = choreo_reg_refresh;
+		p->choreo_unreg_refresh_cb = choreo_unreg_refresh;
+	}
+	p->pacing_enabled = vsync_pacing_property_enabled();
 	p->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	pthread_mutex_init(&p->mutex, NULL);
 	pthread_condattr_t cond_attr;
@@ -889,7 +1310,7 @@ struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presen
 	s->surface = surface;
 	s->surface_is_srgb = surface_is_srgb;
 	s->write_slot = 0;
-	s->pending_slot = -1;
+	s->pending_count = 0;
 	s->presenting_slot = -1;
 
 	if (!ensure_slot_gl(&s->slots[0], width, height, surface_is_srgb)) {
@@ -913,7 +1334,7 @@ void android_vsync_swap_destroy(struct android_vsync_swap *s)
 	bool detached = true;
 	pthread_mutex_lock(&p->mutex);
 	s->detaching = true;
-	s->pending_slot = -1;
+	s->pending_count = 0;
 	if (p->thread_started && !p->stopping) {
 		wake_presenter(p);
 		struct timespec deadline;
@@ -989,7 +1410,7 @@ GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *s, uint32_t wid
 	const int start = (s->write_slot >= 0 && s->write_slot < VSYNC_SLOT_COUNT) ? s->write_slot : 0;
 	for (int i = 0; i < VSYNC_SLOT_COUNT; i++) {
 		const int idx = (start + i) % VSYNC_SLOT_COUNT;
-		if (idx != s->presenting_slot && idx != s->pending_slot) {
+		if (idx != s->presenting_slot && !swap_slot_in_pending_locked(s, idx)) {
 			candidates[cand_count] = idx;
 			cand_syncs[cand_count] = s->slots[idx].consumed_sync;
 			s->slots[idx].consumed_sync = EGL_NO_SYNC_KHR;
@@ -1053,7 +1474,7 @@ GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *s)
 	return s->slots[s->write_slot].fbo;
 }
 
-bool android_vsync_swap_submit(struct android_vsync_swap *s)
+bool android_vsync_swap_submit(struct android_vsync_swap *s, uint64_t content_ts_ns, uint64_t content_interval_ns)
 {
 	if (!s)
 		return false;
@@ -1068,29 +1489,63 @@ bool android_vsync_swap_submit(struct android_vsync_swap *s)
 	else
 		glFinish();
 
+	const uint64_t submit_ts_ns = os_gettime_ns();
 	bool lost = false;
 	bool need_wake = false;
-	EGLSyncKHR stale_sync = EGL_NO_SYNC_KHR;
+	EGLSyncKHR stale_syncs[VSYNC_PENDING_CAP + 1];
+	int stale_count = 0;
 
 	pthread_mutex_lock(&p->mutex);
 	lost = s->surface_lost;
 	if (!lost) {
-		if (s->pending_slot >= 0 && s->pending_slot != slot_idx) {
-			stale_sync = s->slots[s->pending_slot].produced_sync;
-			s->slots[s->pending_slot].produced_sync = EGL_NO_SYNC_KHR;
-			p->stats.superseded++;
+		const uint64_t td = presenter_effective_vsync_period_locked(p);
+		const bool content_faster_than_display =
+			content_interval_ns > 0 && valid_vsync_period(td) && content_interval_ns < (td * 19ULL) / 20ULL;
+		const int max_q = (p->pacing_enabled && !content_faster_than_display) ? VSYNC_PENDING_CAP : 1;
+
+		int existing_pos = -1;
+		for (int i = 0; i < s->pending_count; i++) {
+			if (s->pending_queue[i] == slot_idx) {
+				existing_pos = i;
+				break;
+			}
 		}
-		if (s->slots[slot_idx].produced_sync != EGL_NO_SYNC_KHR)
-			p->destroy_sync(p->display, s->slots[slot_idx].produced_sync);
-		s->slots[slot_idx].produced_sync = sync;
-		sync = EGL_NO_SYNC_KHR;
-		s->pending_slot = slot_idx;
+
+		if (existing_pos >= 0) {
+			if (s->slots[slot_idx].produced_sync != EGL_NO_SYNC_KHR)
+				stale_syncs[stale_count++] = s->slots[slot_idx].produced_sync;
+			s->slots[slot_idx].produced_sync = sync;
+			sync = EGL_NO_SYNC_KHR;
+			s->slots[slot_idx].content_ts_ns = content_ts_ns;
+			s->slots[slot_idx].content_interval_ns = content_interval_ns;
+			s->slots[slot_idx].submit_ts_ns = submit_ts_ns;
+		} else {
+			while (s->pending_count >= max_q) {
+				const int dropped_slot = s->pending_queue[0];
+				if (s->slots[dropped_slot].produced_sync != EGL_NO_SYNC_KHR) {
+					stale_syncs[stale_count++] = s->slots[dropped_slot].produced_sync;
+					s->slots[dropped_slot].produced_sync = EGL_NO_SYNC_KHR;
+				}
+				for (int i = 1; i < s->pending_count; i++)
+					s->pending_queue[i - 1] = s->pending_queue[i];
+				s->pending_count--;
+				p->stats.superseded++;
+			}
+			if (s->slots[slot_idx].produced_sync != EGL_NO_SYNC_KHR)
+				stale_syncs[stale_count++] = s->slots[slot_idx].produced_sync;
+			s->slots[slot_idx].produced_sync = sync;
+			sync = EGL_NO_SYNC_KHR;
+			s->slots[slot_idx].content_ts_ns = content_ts_ns;
+			s->slots[slot_idx].content_interval_ns = content_interval_ns;
+			s->slots[slot_idx].submit_ts_ns = submit_ts_ns;
+			s->pending_queue[s->pending_count++] = slot_idx;
+		}
 		need_wake = !p->vsync_armed;
 	}
 	pthread_mutex_unlock(&p->mutex);
 
-	if (stale_sync != EGL_NO_SYNC_KHR)
-		p->destroy_sync(p->display, stale_sync);
+	for (int i = 0; i < stale_count; i++)
+		p->destroy_sync(p->display, stale_syncs[i]);
 	if (sync != EGL_NO_SYNC_KHR)
 		p->destroy_sync(p->display, sync);
 	if (need_wake)

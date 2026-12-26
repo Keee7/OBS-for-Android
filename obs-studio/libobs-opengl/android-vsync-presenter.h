@@ -25,8 +25,9 @@ GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *swap, uint32_t 
 GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *swap);
 
 /* Graphics-thread API: publishes the current write slot to the VSync presenter
- * thread with a GPU fence and wakes the presenter. Returns false only if the
- * underlying EGLSurface was lost on the presenter thread (caller should
- * invalidate and retry the window surface). */
-bool android_vsync_swap_submit(struct android_vsync_swap *swap);
+ * thread with a GPU fence, optional OBS content timestamp/interval for cadence
+ * pacing, and wakes the presenter. Returns false only if the underlying
+ * EGLSurface was lost on the presenter thread (caller should invalidate and
+ * retry the window surface). */
+bool android_vsync_swap_submit(struct android_vsync_swap *swap, uint64_t content_ts_ns, uint64_t content_interval_ns);
 bool android_vsync_swap_surface_lost(struct android_vsync_swap *swap);

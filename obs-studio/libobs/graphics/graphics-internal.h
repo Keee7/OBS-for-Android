@@ -58,6 +58,8 @@ struct gs_exports {
 	void (*device_android_texture_disable_ahb)(gs_texture_t *);
 	bool (*device_android_texture_last_upload_failed)(gs_texture_t *);
 	int (*device_android_last_present_status)(gs_device_t *device);
+	void (*device_android_set_present_pacing)(gs_device_t *device, uint64_t frame_time_ns,
+						  uint64_t frame_interval_ns);
 	void (*device_android_gpu_timer_begin)(gs_device_t *device);
 	void (*device_android_gpu_timer_end)(gs_device_t *device);
 	void (*device_android_gpu_stage_begin)(gs_device_t *device, enum gs_android_gpu_stage stage);
