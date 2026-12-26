@@ -191,6 +191,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
   2. Provide a JSON or key-value file containing `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`.
   3. Passwords are passed to `apksigner` via process environment variables and are never logged or committed.
 * **Release builds (`ci-build-android.sh`)**: Generate a keystore with [scripts/generate-release-key.sh](scripts/generate-release-key.sh) and export `SIGN_KEYSTORE`, `SIGN_KEY_ALIAS`, `SIGN_STORE_PASS`, and `SIGN_KEY_PASS`.
+* **GitHub Actions CI**: Forks can run **Build Android APK** directly (`signing_mode=auto` falls back to `scripts/signing/debug.keystore`). For signed releases (`v*` tags or `create_release=true`), add the 4 secrets printed by [scripts/generate-release-key.sh](scripts/generate-release-key.sh) (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`) in repository **Settings → Secrets and variables → Actions**.
 
 ---
 

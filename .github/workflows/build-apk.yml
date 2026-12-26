@@ -1,11 +1,12 @@
 name: Build Android APK
 
-# 触发（节省 Actions 配额策略）：
-#   push tag v*                      → 必定构建 + 签名 + 创建 GitHub Release
-#   workflow_dispatch                → 手动触发，可勾"签名 / 发布 Release"
-#   pull_request（非 Draft）         → 使用公开开发密钥签名
-#   schedule（每周一）               → 刷新 main 上 deps/Qt/ccache/Gradle 基线缓存，防止 7 天过期与 PR 冷编
-#   push 到 main（提交含 [build-apk]） → 显式请求构建（普通代码/文档 push 跳过不计费）
+# 触发与配额策略：
+#   quick-checks（~30s）              → 每次 push main / 非 Draft PR / 手动触发，校验脚本语法、JNI 契约与快速单测
+#   push tag v*                      → 构建 + 正式密钥签名 + 创建 GitHub Release（附带 APK 与插件 SDK，不占 Artifact 配额）
+#   push 到 main（命中代码 paths）    → 自动构建并保鲜缓存（公开仓分钟数免费；如偶发想跳过可在 commit message 加 [skip ci]）
+#   pull_request（非 Draft）         → 使用公开开发密钥签名（产物保留 1 天，防 500 MB Artifact 配额堆积）
+#   workflow_dispatch                → 手动触发，signing_mode=auto 在无 Secrets 的 fork 上自动回退公开调试密钥，开箱可装
+#   schedule（每周一，仅主仓）        → 刷新 main 上 deps/Qt/extsrc/ccache/Gradle 基线缓存，防止 7 天过期与 PR 冷编
 on:
   schedule:
     - cron: '0 3 * * 1'
@@ -23,6 +24,8 @@ on:
       - '!obs-studio/plugins/linux-*/**'
       - 'deps-android/**'
       - '!deps-android/**/*.md'
+      - 'examples/**'
+      - '!examples/**/*.md'
       - 'scripts/**'
       - '!scripts/**/*.md'
       - '!scripts/build-frontend-apk-windows.ps1'
@@ -41,6 +44,8 @@ on:
       - '!obs-studio/plugins/linux-*/**'
       - 'deps-android/**'
       - '!deps-android/**/*.md'
+      - 'examples/**'
+      - '!examples/**/*.md'
       - 'scripts/**'
       - '!scripts/**/*.md'
       - '!scripts/build-frontend-apk-windows.ps1'
@@ -49,12 +54,17 @@ on:
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
     inputs:
-      sign:
-        description: '用 Secrets 里的密钥签名（需先配好 4 个 Secrets）'
-        type: boolean
-        default: true
+      signing_mode:
+        description: '签名方式（auto：有 Secrets 用正式密钥，否则自动用公开调试密钥）'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - release
+          - debug
+          - unsigned
       create_release:
-        description: '构建成功后创建 GitHub Release 并上传 APK'
+        description: '构建成功后创建 GitHub Release 并上传 APK 与插件 SDK（必须配置正式密钥 Secrets）'
         type: boolean
         default: false
       release_tag:
@@ -71,14 +81,51 @@ permissions:
   contents: read
 
 jobs:
+  quick-checks:
+    name: Quick Checks & Host Unit Tests
+    if: |
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Load toolchain versions
+        run: |
+          set -euo pipefail
+          while IFS='=' read -r k v || [ -n "$k" ]; do
+            case "$k" in ''|'#'*) continue ;; esac
+            echo "$k=$v" >> "$GITHUB_ENV"
+          done < scripts/toolchain-versions.env
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JDK_VERSION }}
+
+      - name: Run syntax, JNI contract, and host unit tests
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh deps-android/*.sh
+          python3 -m py_compile scripts/*.py scripts/tests/*.py scripts/qt-android-ime/*.py
+          python3 scripts/verify-android-apk.py --source-only
+          python3 scripts/tests/test-android-surface-repeats.py
+          python3 scripts/tests/test-android-codec-capabilities.py
+
   build:
     name: Build arm64-v8a APK
     if: |
       startsWith(github.ref, 'refs/tags/v') ||
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule' ||
+      (github.event_name == 'schedule' && github.repository == 'Keee7/OBS-for-Android') ||
       (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, '[build-apk]'))
+      github.event_name == 'push'
     # Ubuntu 24.04：自带 NDK r30、Android SDK (36/36.0.0) 与 CMake 3.31.6。
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -106,17 +153,23 @@ jobs:
           echo "PLATFORM=android-$COMPILE_SDK_VERSION" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$BUILD_TOOLS_VERSION" >> "$GITHUB_ENV"
 
-      # ---- 先恢复预编依赖缓存，据此决定需要安装哪些宿主包 ----
-      - name: Compute dependency cache key
+      # ---- 先恢复预编依赖与外部源码缓存，据此决定需要安装哪些宿主包 ----
+      - name: Compute dependency and external source cache keys
         id: depkey
         run: |
           set -euo pipefail
-          HASH="$( { find deps-android -maxdepth 1 -type f -name '*.sh'; \
-                     find scripts/android-native-deps -maxdepth 1 -type f; \
-                     echo scripts/relocate-android-pkgconfig.sh; } \
-                   | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16 )"
-          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
-          echo "依赖缓存键哈希=$HASH"
+          # 排除 obs-websocket-* 补丁：它属于 OBS 主构建，不属于 deps-android/prebuilt，避免误作废 45 分钟依赖缓存。
+          DEPS_HASH="$( { find deps-android -maxdepth 1 -type f -name '*.sh'; \
+                          find scripts/android-native-deps -maxdepth 1 -type f ! -name 'obs-websocket-*'; \
+                          echo scripts/relocate-android-pkgconfig.sh; } \
+                        | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16 )"
+          EXT_HASH="$( { grep -E '^(LIBDATACHANNEL_|OBS_WEBSOCKET_)|git clone.*github\.com/' scripts/ci-build-android.sh; \
+                         cat scripts/android-native-deps/obs-websocket-android-connectinfo.patch; } \
+                       | sha256sum | cut -c1-16 )"
+          echo "hash=$DEPS_HASH" >> "$GITHUB_OUTPUT"
+          echo "ext_hash=$EXT_HASH" >> "$GITHUB_OUTPUT"
+          echo "依赖缓存键哈希=$DEPS_HASH"
+          echo "外部源码缓存键哈希=$EXT_HASH"
 
       - name: Cache prebuilt dependencies
         id: deps_cache
@@ -124,6 +177,13 @@ jobs:
         with:
           path: deps-android/prebuilt
           key: obsdeps-v3-${{ runner.os }}-ndk${{ env.NDK_VERSION }}-${{ steps.depkey.outputs.hash }}
+
+      - name: Cache external sources (libdatachannel & obs-websocket)
+        id: extsrc_cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.DL_ROOT }}
+          key: obsextsrc-v1-${{ steps.depkey.outputs.ext_hash }}
 
       - name: Set up JDK
         uses: actions/setup-java@v5
@@ -181,6 +241,7 @@ jobs:
           fi
 
       - name: Cache Qt toolchain
+        id: qt_cache
         uses: actions/cache@v5
         with:
           path: ~/Qt
@@ -216,30 +277,41 @@ jobs:
           restore-keys: |
             obsccache-v2-${{ runner.os }}-ndk${{ env.NDK_VERSION }}-qt${{ env.QT_VERSION }}-
 
-      # 独立一步恢复密钥：这样"有没有密钥"的判断只在一处，构建步骤里不再套条件表达式。
-      - name: Restore signing keystore from secrets
-        id: keystore
-        if: |
-          github.event_name != 'pull_request' &&
-          github.event_name != 'schedule' &&
-          (github.event_name != 'workflow_dispatch' || inputs.sign || inputs.create_release)
+      # 统一在一处解析签名模式与密钥：
+      #   - PR / schedule：始终使用公开调试密钥
+      #   - tag / create_release：严格要求正式密钥 Secrets + 校验 Release tag
+      #   - workflow_dispatch / push main：auto 模式下有 Secrets 用正式密钥，无 Secrets 自动回退公开调试密钥（fork 开箱可装）
+      - name: Resolve signing configuration
+        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_SIGNING_MODE: ${{ inputs.signing_mode }}
           INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
         run: |
           set -euo pipefail
-          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_CREATE_RELEASE:-false}" = "true" ] && [ "${INPUT_SIGN:-false}" != "true" ]; then
-            echo "FATAL: 手动发布 Release（create_release=true）必须同时勾选 sign=true" >&2
-            exit 1
+          if [ "${EVENT_NAME:-}" = "pull_request" ] || [ "${EVENT_NAME:-}" = "schedule" ]; then
+            echo "PR / schedule 构建：使用仓库公开开发密钥签名（debug）"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          MODE="auto"
+          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ -n "${INPUT_SIGNING_MODE:-}" ]; then
+            MODE="$INPUT_SIGNING_MODE"
+          fi
+
           if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
+            if [ "$MODE" = "debug" ] || [ "$MODE" = "unsigned" ]; then
+              echo "FATAL: 发版构建（create_release=true / tag）必须使用正式签名密钥，不能选择 signing_mode=$MODE" >&2
+              exit 1
+            fi
+            MODE="release"
             RELEASE_TAG=""
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               RELEASE_TAG="${GITHUB_REF#refs/tags/}"
@@ -263,15 +335,29 @@ jobs:
               fi
             fi
           fi
-          if [ -z "${KEYSTORE_B64:-}" ]; then
-            if [ "${REQUIRE_RELEASE_SIGNING:-false}" = "true" ]; then
-              echo "FATAL: 发版构建（tag / create_release）必须配置 ANDROID_KEYSTORE_BASE64 等签名 Secrets" >&2
-              exit 1
-            fi
-            echo "未配置 ANDROID_KEYSTORE_BASE64 —— 本次将只产出未签名 APK"
-            echo "available=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$MODE" = "unsigned" ]; then
+            echo "已指定 signing_mode=unsigned —— 本次只产出未签名 APK"
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
+          if [ "$MODE" = "debug" ]; then
+            echo "已指定 signing_mode=debug —— 使用仓库公开开发密钥签名"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            if [ "$MODE" = "release" ]; then
+              echo "FATAL: 需要正式签名（tag / create_release / signing_mode=release），但未配置 ANDROID_KEYSTORE_BASE64 等 Secrets" >&2
+              exit 1
+            fi
+            echo "未配置 ANDROID_KEYSTORE_BASE64 —— 自动回退为仓库公开开发密钥签名（debug），产出可直接安装用于测试"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           for var in STORE_PASS KEY_ALIAS KEY_PASS; do
             if [ -z "${!var:-}" ]; then
               echo "FATAL: 已配置 ANDROID_KEYSTORE_BASE64，但缺少对应的签名 Secret（$var）" >&2
@@ -285,15 +371,16 @@ jobs:
           keytool -list -keystore "$RUNNER_TEMP/release.jks" \
             -storepass:env STORE_PASS \
             -alias "$KEY_ALIAS" >/dev/null
-          echo "密钥库可用"
-          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "正式密钥库可用（release）"
+          echo "mode=release" >> "$GITHUB_OUTPUT"
 
       - name: Build APK
         env:
-          SIGN_KEYSTORE: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && format('{0}/scripts/signing/debug.keystore', github.workspace) || (steps.keystore.outputs.available == 'true' && format('{0}/release.jks', runner.temp) || '') }}
-          SIGN_KEY_ALIAS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'androiddebugkey' || secrets.ANDROID_KEY_ALIAS }}
-          SIGN_STORE_PASS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'android' || secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SIGN_KEY_PASS: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule') && 'android' || secrets.ANDROID_KEY_PASSWORD }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode == 'unsigned' && '' || steps.signing.outputs.mode }}
+          SIGN_KEYSTORE: ${{ steps.signing.outputs.mode == 'release' && format('{0}/release.jks', runner.temp) || (steps.signing.outputs.mode == 'debug' && format('{0}/scripts/signing/debug.keystore', github.workspace) || '') }}
+          SIGN_KEY_ALIAS: ${{ steps.signing.outputs.mode == 'release' && secrets.ANDROID_KEY_ALIAS || (steps.signing.outputs.mode == 'debug' && 'androiddebugkey' || '') }}
+          SIGN_STORE_PASS: ${{ steps.signing.outputs.mode == 'release' && secrets.ANDROID_KEYSTORE_PASSWORD || (steps.signing.outputs.mode == 'debug' && 'android' || '') }}
+          SIGN_KEY_PASS: ${{ steps.signing.outputs.mode == 'release' && secrets.ANDROID_KEY_PASSWORD || (steps.signing.outputs.mode == 'debug' && 'android' || '') }}
         run: bash scripts/ci-build-android.sh
 
       - name: Save ccache objects
@@ -308,19 +395,33 @@ jobs:
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+          DEPS_HIT: ${{ steps.deps_cache.outputs.cache-hit || 'false' }}
+          QT_HIT: ${{ steps.qt_cache.outputs.cache-hit || 'false' }}
+          EXT_HIT: ${{ steps.extsrc_cache.outputs.cache-hit || 'false' }}
         run: |
           set -euo pipefail
-          # 脚本把最终产物路径写在这个文件里（签名过就是签名包，否则是未签名包）。
+          # 脚本把最终产物路径写在这个文件里（正式签名 / 调试签名 / 未签名）。
           APK_FILE="$(cat build-fe-arm64-v8a-ci/.final-apk-path)"
           [ -f "$APK_FILE" ] || { echo "FATAL: 路径文件指向的 APK 不存在：$APK_FILE"; exit 1; }
           SHA="$(sha256sum "$APK_FILE" | cut -d' ' -f1)"
           SIZE="$(stat -c %s "$APK_FILE")"
-          # 判定"是否签名"要按**文件名精确比对**，不能用 *release.apk 这类通配：
-          # 未签名包的路径里也常含 "release"（.../outputs/apk/release/xxx-unsigned.apk），
-          # 通配会把未签名的包误判成已签名，进而把一个装不上的包发成 Release。
+          SIZE_MB="$(awk "BEGIN { printf \"%.1f MB\", $SIZE / 1048576 }")"
+          # 判定签名类型按文件名精确比对，避免把 debug 或未签名包误发成 Release。
           SIGNED="no"
-          if [ "$(basename "$APK_FILE")" = "OBS-Android-arm64-v8a-release.apk" ]; then
-            SIGNED="yes"
+          SIGNED_LABEL="否（未签名，无法直接安装）"
+          case "$(basename "$APK_FILE")" in
+            OBS-Android-arm64-v8a-release.apk)
+              SIGNED="release"
+              SIGNED_LABEL="正式密钥（release）"
+              ;;
+            OBS-Android-arm64-v8a-debug.apk)
+              SIGNED="debug"
+              SIGNED_LABEL="公开开发密钥（debug，仅用于测试安装）"
+              ;;
+          esac
+          SDK_TARBALL=""
+          if [ -f "build-fe-arm64-v8a-ci/OBS-Android-plugin-sdk-arm64-v8a.tar.gz" ]; then
+            SDK_TARBALL="build-fe-arm64-v8a-ci/OBS-Android-plugin-sdk-arm64-v8a.tar.gz"
           fi
           RELEASE_TAG=""
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -353,9 +454,10 @@ jobs:
             echo "name=$(basename "$APK_FILE")"
             echo "sha256=$SHA"
             echo "signed=$SIGNED"
+            echo "sdk_tarball=$SDK_TARBALL"
             echo "release_tag=$RELEASE_TAG"
           } >> "$GITHUB_OUTPUT"
-          echo "APK       : $APK_FILE"
+          echo "APK       : $APK_FILE ($SIZE_MB)"
           echo "SHA-256   : $SHA"
           echo "签名      : $SIGNED"
           {
@@ -365,35 +467,39 @@ jobs:
             echo "| --- | --- |"
             echo "| 文件 | \`$(basename "$APK_FILE")\` |"
             echo "| SHA-256 | \`$SHA\` |"
-            echo "| 大小 | $SIZE 字节 |"
-            echo "| 已签名 | $SIGNED |"
+            echo "| 大小 | $SIZE_MB ($SIZE 字节) |"
+            echo "| 签名 | $SIGNED_LABEL |"
             echo "| ABI / API | arm64-v8a / minSdk 29 |"
+            echo "| 缓存命中 | obsdeps=\`$DEPS_HIT\` · obsqt=\`$QT_HIT\` · extsrc=\`$EXT_HIT\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Release 资产不计入 Actions Artifact 500 MB 存储配额，发版及定时缓存预热均跳过重复的 artifact 上传。
+      # Release 资产不计入 Actions Artifact 500 MB 存储配额；发版及定时缓存预热均跳过重复的 artifact 上传。
+      # PR 产物保留 1 天、main/手动触发保留 2 天，避免高频提交撞上免费账户 500 MB 存储上限。
       - name: Upload APK artifact
         if: |
           github.event_name != 'schedule' &&
-          !(steps.apk.outputs.signed == 'yes' && steps.apk.outputs.release_tag != '')
+          !(steps.apk.outputs.signed == 'release' && steps.apk.outputs.release_tag != '')
         uses: actions/upload-artifact@v4
         with:
           name: obs-android-apk-${{ github.sha }}
           path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
-          retention-days: 3
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 2 }}
           compression-level: 0
 
       - name: Create GitHub Release
         # 只在打 v* tag 时发布（手动触发要先勾 create_release）；
-        # 且必须真的签过名并有有效 tag_name —— 发一个装不上的包比不发更糟。
+        # 且必须由正式密钥签名并有有效 tag_name —— 绝不把 debug 或未签名包发成 Release。
         if: |
-          steps.apk.outputs.signed == 'yes' &&
+          steps.apk.outputs.signed == 'release' &&
           steps.apk.outputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.apk.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          files: ${{ steps.apk.outputs.path }}
+          files: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.sdk_tarball }}
           generate_release_notes: true
           body: |
             OBS for Android —— arm64-v8a 自签名 release 包（用仓库维护者自己的密钥签名）。
@@ -405,6 +511,8 @@ jobs:
 
             安装：`adb install -r <apk>`。此包与仓库里的 debug 测试包**签名不同**，
             覆盖安装前请先备份配置（跨签名升级需要先卸载，用户数据会丢）。
+
+            同时附带 `OBS-Android-plugin-sdk-arm64-v8a.tar.gz`，供第三方原生插件开发者使用。
 
             未在真机验证的范围见仓库 README 的 Limitations 一节。
           fail_on_unmatched_files: true
@@ -459,4 +567,4 @@ jobs:
             build-fe-*/frontend/android-build/build/outputs/logs/*.txt
             build-fe-*/.final-apk-path
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 2

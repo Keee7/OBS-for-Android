@@ -19,12 +19,14 @@ concurrency:
 
 jobs:
   build:
+    # Fork 默认未开启 GitHub Pages，push 触发仅在主仓自动部署；fork 仍可通过 workflow_dispatch 手动部署。
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'Keee7/OBS-for-Android'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: docs/tutorial
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
         with:
           node-version: 22

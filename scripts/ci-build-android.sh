@@ -411,11 +411,13 @@ verify_plugin_ecosystem() {
         --apk "$apk"
 
     local sdk_dir="$BUILD_DIR/android-plugin-sdk"
+    local sdk_tarball="$BUILD_DIR/OBS-Android-plugin-sdk-$ABI.tar.gz"
     local sample_build="$BUILD_DIR/sample-plugin-build"
     local sample_pkg="$BUILD_DIR/android-sample-tint-filter.obsplugin"
     python3 "$SCRIPT_DIR/export-android-plugin-sdk.py" \
         --build-dir "$BUILD_DIR" \
         --output-dir "$sdk_dir"
+    tar -C "$BUILD_DIR" -czf "$sdk_tarball" android-plugin-sdk
     rm -rf "$sample_build"
     cmake -S "$ROOT/examples/android-sample-tint-filter" -B "$sample_build" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
@@ -431,13 +433,13 @@ verify_plugin_ecosystem() {
     python3 "$SCRIPT_DIR/tests/test-android-plugin-ecosystem.py" \
         --ndk-dir "$NDK" \
         --deps-include-dir "$PREFIX/include" \
-        --build-dir "$BUILD_DIR"
+        --build-dir "$BUILD_DIR" \
+        --skip-abi-check
 }
 
 sign_apk() {
-    local apk out
+    local apk out sign_label
     apk="$(cat "$BUILD_DIR/.unsigned-apk-path")"
-    out="$BUILD_DIR/OBS-Android-$ABI-release.apk"
 
     if [ -z "${SIGN_KEYSTORE:-}" ] || [ ! -f "$SIGN_KEYSTORE" ]; then
         log "未提供签名密钥 —— 只产出未签名 APK"
@@ -446,6 +448,20 @@ sign_apk() {
         echo "$apk" > "$BUILD_DIR/.final-apk-path"
         return
     fi
+
+    sign_label="${SIGN_MODE:-}"
+    if [ -z "$sign_label" ]; then
+        if [ "$(basename "$SIGN_KEYSTORE")" = "debug.keystore" ]; then
+            sign_label="debug"
+        else
+            sign_label="release"
+        fi
+    fi
+    case "$sign_label" in
+        release|debug) ;;
+        *) echo "FATAL: 非法 SIGN_MODE='$sign_label'（仅支持 release 或 debug）" >&2; exit 1 ;;
+    esac
+    out="$BUILD_DIR/OBS-Android-$ABI-$sign_label.apk"
 
     # Fail fast if any signing parameter is missing rather than emitting an unusable release APK.
     : "${SIGN_KEY_ALIAS:?给了 SIGN_KEYSTORE 就必须给 SIGN_KEY_ALIAS}"

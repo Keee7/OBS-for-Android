@@ -191,6 +191,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
   2. 配置文件支持 JSON 或键值对格式，需包含 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_PASSWORD`。
   3. 密钥口令仅通过进程环境变量传递给 `apksigner`，不会写入日志或提交至仓库。
 * **正式发布签名（`ci-build-android.sh`）**：可使用 [scripts/generate-release-key.sh](scripts/generate-release-key.sh) 生成密钥，并通过 `SIGN_KEYSTORE`、`SIGN_KEY_ALIAS`、`SIGN_STORE_PASS`、`SIGN_KEY_PASS` 传入。
+* **GitHub Actions CI**：Fork 仓库可直接手动运行 **Build Android APK**（`signing_mode=auto` 在未配 Secrets 时自动回退到 `scripts/signing/debug.keystore`）。如需发正式 Release（`v*` tag 或勾选 `create_release`），将 [scripts/generate-release-key.sh](scripts/generate-release-key.sh) 输出的 4 项写入仓库 **Settings → Secrets and variables → Actions**（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_PASSWORD`）。
 
 ---
 
