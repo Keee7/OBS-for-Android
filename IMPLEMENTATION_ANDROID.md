@@ -24,7 +24,7 @@ This document provides a technical overview of the architectural changes, hardwa
 
 #### 1.3 WebView Browser Source (`android-browser`)
 * **Unified `AImageReader` RGBA Pipeline**: Hosts Android System WebView inside an app-owned `VirtualDisplay` + `Presentation` (`PixelFormat.TRANSLUCENT`) backed by `AImageReader (RGBA_8888)` + `AHardwareBuffer` sampled via fenced `EGLImage` (`gs_android_external_texture`), preserving alpha transparency with zero CPU memory copying and desktop-aligned default CSS.
-* **Direct JNI, Lifecycle & Page Permissions (`browser-jni.cpp` ↔ `ObsBrowserHost`)**: Pushes Web Audio/media PCM directly through JNI (preserving sample rates), supports Desktop Mode (Client Hints + `160 dpi` viewport), Fit Width, custom frame rate (`fps_custom`), scene lifecycle hooks (`shutdown`, `restart_when_active`), touch/pinch-to-zoom/right-click/wheel interaction, and all 6 OBS Browser page permission levels (`window.obsstudio` over HTTPS/loopback via `WebViewCompat.addWebMessageListener`).
+* **Direct JNI, Local Files, Lifecycle & Page Permissions (`browser-jni.cpp` ↔ `ObsBrowserHost`)**: Pushes Web Audio/media PCM (`nativeOnPcm`, preserving sample rates; cross-origin media requires CORS headers) directly through JNI, serves local SAF HTML/XHTML files (`content://`) over an isolated virtual `https://<hash>.obs-local.invalid/` origin (or `file://`), and supports Desktop Mode (Client Hints + `160 dpi` viewport), Fit Width, custom frame rate (`fps_custom`, `1–60` fps), scene lifecycle hooks (`shutdown`, `restart_when_active`), touch/pinch-to-zoom/right-click/wheel/Back/Refresh controls, and all 6 OBS Browser page permission levels (`window.obsstudio` over HTTPS/loopback via `WebViewCompat.addWebMessageListener`).
 
 #### 1.4 Camera2 GPU Zero-Copy & Unified Java Hosting (`android-camera`)
 * **Unified Java Camera2 Bridge (`camera2-jni.cpp` ↔ `ObsCameraHost`)**: Replaces legacy NDK camera management with `ObsCameraHost`, isolating camera enumeration, executable mode tables, regular sessions, and constrained high-speed sessions per-camera on a dedicated Java `Handler` without linking `libcamera2ndk`.
@@ -59,9 +59,18 @@ This document provides a technical overview of the architectural changes, hardwa
 * **Space Optimization**: Compact mode adjusts list row heights from 48px to 32px and automatically collapses idle toolbars to maximize video canvas preview area.
 * **Clamped Dialog Geometry & Edge-to-Edge Safe Insets (`fitLimit` & `ObsWindowInsetsHost`)**: Constrains properties dialogs to the visible window/screen intersection (hardened for nested layouts such as `obs-websocket`), enables `ExpandedClientAreaHint`, and computes safe insets covering system bars, cutouts, and rounded corners while excluding system gesture zones.
 
-#### 3.2 Qt Window Coordinates, Startup Gating & IME Handling
+#### 3.2 Qt Window Coordinates, Startup Gating & Runtime Patches (`scripts/qt-android-ime/`)
 * **Unified Window Geometry & Startup Gating**: Standardizes parent and preview coordinates using `getLocationInWindow`, and defers startup permission/projection/USB dialogs until the Qt main window surface is exposed (`OBSAndroidPermissionsAttachMainWindowReadyGate`).
-* **Non-Blocking IME & Drag Dispatch (`qt-6.12.0-deadlock-protector.patch`)**: Filters redundant `showSoftInput` storms and replaces blocking `AndroidDeadlockProtector` + `BlockingQueuedConnection` calls in IME/drag/location QPA callbacks with bounded queued dispatch (paired with asynchronous drop dialogs in `OBSBasic` / `OBSRemux`) to prevent UI↔Qt deadlocks and `eglSurface()` `qFatal` aborts.
+* **Qt 6.12.1 Java Runtime Patches (`patch-qt-android-jar.py`)**: Applied at packaging time to a SHA-256-verified copy of `Qt6Android.jar` (leaving the installed Qt SDK untouched):
+  * `qt-6.12.1-ime.patch` (`QtInputDelegate`): suppresses redundant Android 11+ `InsetsController.show(ime)` storms when focus/input hints are unchanged, and cleans up cursor handles on view detach or dialog close.
+  * `qt-6.12.1-root-layout.patch` (`QtRootLayout`): syncs attached non-zero root dimensions once native initialization finishes, fixing split-screen and floating-window startup geometry mismatches.
+  * `qt-6.12.1-window-insets.patch` (`QtWindowInsetsController`): hides the status bar on landscape phones outside multi-window mode while keeping the navigation bar visible.
+  * `qt-6.12.1-drag-null-mime.patch` (`QtDragManager`): guards against null `mimeTypes` / `clipData` during internal list drag-and-drop.
+* **Qt 6.12.1 Platform Plugin Patches (`scripts/qt-android-ime/android-platform/`)**: Compiled from a SHA-256-pinned `qtbase` source archive and verified in the final APK by `scripts/verify-android-apk.py`:
+  * `qt-6.12.1-accessibility.patch`: keeps the accessibility bridge enabled while bounding queries that could block the Android UI thread during EGL window creation ([QTBUG-140674](https://bugreports.qt.io/browse/QTBUG-140674)).
+  * `qt-6.12.1-backingstore.patch`: enables partial-damage RHI backingstore updates on Android.
+  * `qt-6.12.1-deadlock-protector.patch`: replaces blocking `AndroidDeadlockProtector` + `Qt::BlockingQueuedConnection` calls in `QAndroidInputContext::runOnQtThread()`, `QAndroidPlatformDrag::handleDragEvent()`, and `handleLocationChanged` with bounded queued dispatch (paired with asynchronous drop dialogs in `OBSBasic` / `OBSRemux`) to prevent UI↔Qt deadlocks and `eglSurface()` `qFatal` aborts.
+* **IME Diagnostics**: Set `OBS_ANDROID_IME_DIAGNOSTICS=1` or pass `--android-ime-diagnostics` to log focus and cursor geometry without recording typed text.
 
 #### 3.3 External HDMI/DP Presentation, obs-websocket & Lua Scripting
 * **External Display Presentation (`ObsPresentationHost`)**: Drives full-screen projectors directly on external HDMI/DP displays with saved display identity, while keeping draggable windowed projectors and Floating Stats above `OBSBasic` on activation.
@@ -114,7 +123,7 @@ Kept behaviour: MANIFEST SHA-256 verification (extraction path only), atomic dir
 
 #### 1.3 WebView 浏览器源 (`android-browser`)
 * **统一 `AImageReader` RGBA 管线**：在独立虚拟屏与 `Presentation`（`PixelFormat.TRANSLUCENT`）中托管系统 WebView，统一经 `AImageReader (RGBA_8888)` + `AHardwareBuffer` 和带 fence 同步的 `EGLImage` 采样，默认透明背景 CSS，零 CPU 内存拷贝即可保留完整透明通道。
-* **插件直连 JNI、生命周期与页面权限 (`browser-jni.cpp` ↔ `ObsBrowserHost`)**：通过 JNI 直推网页音频（保留 Web Audio 原始采样率），支持桌面模式（Client Hints + 160 dpi 视口）、适应宽度、自定义帧率（`fps_custom`）、场景生命周期控制（`shutdown` / `restart_when_active`）、单指/双指缩放/右键/滚轮交互，以及基于 `WebViewCompat.addWebMessageListener` 的六档 `window.obsstudio` 页面权限。
+* **插件直连 JNI、本地文件、生命周期与页面权限 (`browser-jni.cpp` ↔ `ObsBrowserHost`)**：通过 JNI 直推网页音频（`nativeOnPcm`，保留 Web Audio 原始采样率；跨域媒体需服务端 CORS 头），本地 SAF HTML/XHTML（`content://`）通过隔离的虚拟 `https://<hash>.obs-local.invalid/` 源（或 `file://`）加载；支持桌面模式（Client Hints + 160 dpi 视口）、适应宽度、自定义帧率（`fps_custom`，`1–60` fps）、场景生命周期控制（`shutdown` / `restart_when_active`）、单指/双指缩放/右键/滚轮/返回/刷新交互，以及基于 `WebViewCompat.addWebMessageListener` 的六档 `window.obsstudio` 页面权限。
 
 #### 1.4 内置摄像头 GPU 零拷贝与统一 Java 宿主 (`android-camera`)
 * **统一 Java Camera2 桥接 (`camera2-jni.cpp` ↔ `ObsCameraHost`)**：由 `ObsCameraHost` 统一负责相机枚举、可执行模式表查询、常规会话及受限高速会话调度，按相机隔离在专用 Java `Handler` 上，不再链接 `libcamera2ndk`。
@@ -152,9 +161,18 @@ Kept behaviour: MANIFEST SHA-256 verification (extraction path only), atomic dir
   * 紧凑模式下触控行高压缩为 32px，并自动折叠未选中状态的上下文工具栏，最大化视频画布预览面积。
 * **弹窗边界约束与全面屏安全区 (`fitLimit` & `ObsWindowInsetsHost`)**：属性与设置对话框严格限制在窗口可视可用区内（加固 `obs-websocket` 等嵌套布局包裹）；主窗口启用 `ExpandedClientAreaHint`，计算覆盖状态栏、刘海挖孔与圆角的安全边距并排除系统手势区域。
 
-#### 3.2 坐标几何、启动门控与输入法适配
+#### 3.2 坐标几何、启动门控与 Qt 运行时补丁 (`scripts/qt-android-ime/`)
 * **统一坐标与启动门控**：统一采用 `getLocationInWindow` 对齐 Qt 界面与 Android 原生容器，并通过 `OBSAndroidPermissionsAttachMainWindowReadyGate` 将启动期系统权限、录屏与 USB 授权弹窗统一延后至主窗口表面就绪后放行。
-* **非阻塞输入法与拖拽派发 (`qt-6.12.0-deadlock-protector.patch`)**：过滤多余 `showSoftInput` 请求，并将输入法/拖拽/位置 QPA 回调中的 `AndroidDeadlockProtector` + `BlockingQueuedConnection` 替换为有界队列派发（配合 `OBSBasic` / `OBSRemux` 异步拖放确认框），避免 UI↔Qt 互锁与 `eglSurface()` `qFatal` 闪退。
+* **Qt 6.12.1 Java 运行时补丁 (`patch-qt-android-jar.py`)**：打包阶段自动对经过 SHA-256 校验的 `Qt6Android.jar` 副本打补丁并替换暂存目录中的 Jar，不改动本机 Qt SDK：
+  * `qt-6.12.1-ime.patch`（`QtInputDelegate`）：在 Android 11+ 软键盘已可见且焦点/输入选项未变时跳过多余的 `InsetsController.show(ime)` 请求，并在视图解绑或对话框关闭时自动清理光标手柄。
+  * `qt-6.12.1-root-layout.patch`（`QtRootLayout`）：原生初始化完成后同步当前实际非零根布局尺寸，修复分屏与小窗冷启动几何错位。
+  * `qt-6.12.1-window-insets.patch`（`QtWindowInsetsController`）：手机横屏且非多窗口模式下隐藏状态栏、保留导航栏（顶部下滑可临时呼出）。
+  * `qt-6.12.1-drag-null-mime.patch`（`QtDragManager`）：防护内部列表拖拽传入空 `mimeTypes` / `clipData` 引发 `NullPointerException`。
+* **Qt 6.12.1 平台插件补丁 (`scripts/qt-android-ime/android-platform/`)**：从 SHA-256 固定的 `qtbase` 源码包编译并在打包后由 `scripts/verify-android-apk.py` 核验所有补丁标记：
+  * `qt-6.12.1-accessibility.patch`：保留无障碍桥接，并为 EGL 窗口创建期间可能阻塞 Android UI 线程的查询设置等待上限（[QTBUG-140674](https://bugreports.qt.io/browse/QTBUG-140674)）。
+  * `qt-6.12.1-backingstore.patch`：为 Android RHI 后端启用局部脏区更新。
+  * `qt-6.12.1-deadlock-protector.patch`：将 `QAndroidInputContext::runOnQtThread()`、`QAndroidPlatformDrag::handleDragEvent()` 与 `handleLocationChanged` 中的 `AndroidDeadlockProtector` + `BlockingQueuedConnection` 替换为有界队列派发（配合 `OBSBasic` / `OBSRemux` 异步拖放确认框），避免 UI↔Qt 互锁与 `eglSurface()` `qFatal` 闪退。
+* **输入法诊断开关**：设置 `OBS_ANDROID_IME_DIAGNOSTICS=1` 或以 `--android-ime-diagnostics` 启动 OBS，可记录焦点与光标几何日志（不含输入的文字）。
 
 #### 3.3 外接 HDMI/DP 投影、obs-websocket 与 Lua 脚本
 * **外接显示器投影 (`ObsPresentationHost`)**：通过 Android `Presentation` 直接驱动外接 HDMI/DP 显示器输出全屏投影并记忆显示器身份；窗口投影与独立悬浮统计窗口在主界面激活时保持置顶并支持拖拽。

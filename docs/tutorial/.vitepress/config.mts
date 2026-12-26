@@ -45,12 +45,11 @@ export default withMermaid(
             },
             {
               text: '项目',
-              activeMatch: '^/(README|project/)',
+              activeMatch: '^/project/',
               items: [
-                { text: '文档总目录', link: '/README' },
                 { text: '更新日志', link: '/project/changelog' },
-                { text: '参与贡献', link: '/project/contributing' },
-                { text: '开源许可证', link: '/project/license' },
+                { text: '参与贡献', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87' },
+                { text: '开源许可证与声明', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/NOTICE.md#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87' },
                 { text: 'GitHub Releases', link: 'https://github.com/Keee7/OBS-for-Android/releases' },
               ],
             },
@@ -123,8 +122,8 @@ export default withMermaid(
               collapsed: false,
               items: [
                 { text: '更新日志', link: '/project/changelog' },
-                { text: '参与贡献', link: '/project/contributing' },
-                { text: '开源许可证', link: '/project/license' },
+                { text: '参与贡献', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87' },
+                { text: '开源许可证与声明', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/NOTICE.md#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87' },
               ],
             },
           ],
@@ -183,12 +182,11 @@ export default withMermaid(
             },
             {
               text: 'Project',
-              activeMatch: '^/en/(README|project/)',
+              activeMatch: '^/en/project/',
               items: [
-                { text: 'Full Index', link: '/en/README' },
                 { text: 'Changelog', link: '/en/project/changelog' },
-                { text: 'Contributing', link: '/en/project/contributing' },
-                { text: 'Licenses & Notices', link: '/en/project/license' },
+                { text: 'Contributing', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#english' },
+                { text: 'Licenses & Notices', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/NOTICE.md#english' },
                 { text: 'GitHub Releases', link: 'https://github.com/Keee7/OBS-for-Android/releases' },
               ],
             },
@@ -261,8 +259,8 @@ export default withMermaid(
               collapsed: false,
               items: [
                 { text: 'Changelog', link: '/en/project/changelog' },
-                { text: 'Contributing', link: '/en/project/contributing' },
-                { text: 'Licenses & Notices', link: '/en/project/license' },
+                { text: 'Contributing', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#english' },
+                { text: 'Licenses & Notices', link: 'https://github.com/Keee7/OBS-for-Android/blob/main/NOTICE.md#english' },
               ],
             },
           ],

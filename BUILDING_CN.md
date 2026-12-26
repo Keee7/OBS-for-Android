@@ -27,7 +27,7 @@
 
 * **Android SDK**：Platform `android-36`、Build-Tools `36.0.0`、Platform-Tools（`adb`）
 * **Android NDK**：`r30`（`30.0.16248370`）
-* **Qt**：`6.12.0`（`android_arm64_v8a` + 对应宿主 Qt，含 `androiddeployqt`）
+* **Qt**：`6.12.1`（`android_arm64_v8a` + 对应宿主 Qt，含 `androiddeployqt`）
 * **Java**：JDK `21`
 * **Gradle**：`9.5.1`
 * **构建工具**：CMake `3.31.6`（最低 `3.28+`）、Ninja、**SWIG**（Lua 脚本编译必需）、Python 3、可选 `ccache`
@@ -59,8 +59,8 @@ SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
 "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses
 "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" \
   "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370"
-aqt install-qt all_os android 6.12.0 android_arm64_v8a -O "$QT_ROOT"
-aqt install-qt linux desktop 6.12.0 linux_gcc_64 -O "$QT_ROOT"
+aqt install-qt all_os android 6.12.1 android_arm64_v8a -O "$QT_ROOT"
+aqt install-qt linux desktop 6.12.1 linux_gcc_64 -O "$QT_ROOT"
 ```
 
 ### 第二步：执行构建
@@ -105,7 +105,7 @@ cat build-fe-arm64-v8a-ci/.final-apk-path
 ```sh
 export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
 export NDK_ROOT="$ANDROID_SDK_ROOT/ndk/30.0.16248370"
-export QT_DIR="$HOME/Qt/6.12.0"
+export QT_DIR="$HOME/Qt/6.12.1"
 export QT_HOST_PATH="$QT_DIR/gcc_64"
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 export GRADLE_BIN="$HOME/toolchain/gradle-9.5.1/bin"
@@ -140,8 +140,8 @@ bash scripts/build-frontend-apk-wsl.sh
 build-tools/
   android-sdk/                     # 包含 platforms/android-36、build-tools/36.0.0 与可选 ndk/30.0.16248370/
   ndk/android-ndk-r30/             # 未安装 android-sdk/ndk/30.0.16248370 时的回退目录
-  Qt/6.12.0/android_arm64_v8a/     # Qt Android ARM64
-  Qt/6.12.0/msvc2022_64/           # 宿主 Qt（含 bin/androiddeployqt.exe）
+  Qt/6.12.1/android_arm64_v8a/     # Qt Android ARM64
+  Qt/6.12.1/msvc2022_64/           # 宿主 Qt（含 bin/androiddeployqt.exe）
   jdk-21/                          # JDK 21（或 jdk-21.x；兼容回退到 jdk-17*）
   gradle/gradle-9.5.1/             # Gradle
   cmake/cmake-3.31.6-windows-x86_64/
@@ -227,10 +227,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-frontend-apk-w
   bash scripts/build-deps-windows.sh x265
   ```
 
-  用 `-NativeDeps <isolated-prefix>/arm64-v8a` 或环境变量 `OBS_ANDROID_NATIVE_DEPS` 选择依赖目录，命令行参数优先。若两者均未设置，Windows 脚本先检查 `android-deps-ffmpeg8/arm64-v8a`。如果默认目录缺少多位深 x265，脚本只会尝试 `ToolsRoot` 下当前工作区对应的 `android-deps-<工作区名>-multilib/arm64-v8a`。工作区名取仓库目录名，并去掉开头的 `OBS_for_Android-`。例如，`OBS_for_Android-review` 对应 `android-deps-review-multilib/arm64-v8a`。切换依赖目录时，建议使用新的构建目录，避免复用旧的 FFmpeg 缓存路径。
+  用 `-NativeDeps <isolated-prefix>/arm64-v8a` 或环境变量 `OBS_ANDROID_NATIVE_DEPS` 选择依赖目录，命令行参数优先。若两者均未设置，Windows 脚本先检查 `android-deps-ffmpeg8/arm64-v8a`。如果默认目录缺少多位深 x265，脚本只会尝试 `ToolsRoot` 下当前工作区对应的 `android-deps-<工作区名>-multilib/arm64-v8a`。工作区名取仓库目录名，并去掉开头的 `OBS_for_Android-`。例如，`OBS_for_Android-dev` 对应 `android-deps-dev-multilib/arm64-v8a`。切换依赖目录时，建议使用新的构建目录，避免复用旧的 FFmpeg 缓存路径。
 
 </details>
-
-### HDR RTMP `colorInfo` 兼容选项（Android）
-
-Android 默认发送 `colorInfo`。如果接收端无法解析该包，可在当前配置的 `basic.ini` 的 `[Output]` 段设置 `HdrRtmpColorInfoCompat=true`。此选项只对单轨 HEVC PQ 输出省略该包。启用前请确认编码器在码流中提供所需的色彩信息和 HDR10 元数据。SDR、HLG、多轨流和桌面平台保持原有行为。

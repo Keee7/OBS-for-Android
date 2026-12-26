@@ -97,11 +97,11 @@
 2. **添加来源**：点击“来源”面板中的 **+**，按需添加 **屏幕采集**、**内置摄像头**、**USB 摄像头**、**浏览器** 或 **媒体源**。
 3. **开始录制或推流**：硬件编码默认已启用。在 **设置** 中选择录像保存目录（如 `Movies/OBS`）或填写推流地址与推流码，点击 **开始录制** 或 **开始直播** 即可。
 
-> 初次上手？查看 [使用教程](docs/tutorial/README.md) 获取从安装到进阶的完整图文指南。
+> 初次上手？查看 [使用教程](https://keee7.github.io/OBS-for-Android/) 获取从安装到进阶的完整图文指南。
 
 ## 文档与开源许可
 
-* **使用教程**：[docs/tutorial/README.md](docs/tutorial/README.md)（[English Guide](docs/tutorial/en/README.md)）— 安装配置、来源添加、推流录制与常见问题排查
+* **使用教程**：[中文教程](https://keee7.github.io/OBS-for-Android/)（[English Guide](https://keee7.github.io/OBS-for-Android/en/)）— 安装配置、来源添加、推流录制与常见问题排查
 * **构建指南**：[BUILDING_CN.md](BUILDING_CN.md)（[English](BUILDING.md)）— 从源码编译 APK 说明
 * **架构实现**：[IMPLEMENTATION_ANDROID.md](IMPLEMENTATION_ANDROID.md) — 底层技术设计与 Android 适配细节
 * **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) — 问题反馈与 PR 规范

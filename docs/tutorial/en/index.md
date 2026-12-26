@@ -16,8 +16,8 @@ hero:
       text: Your First Stream
       link: /en/quick-start/first-stream
     - theme: alt
-      text: Full Index
-      link: /en/README
+      text: Changelog
+      link: /en/project/changelog
 
 features:
   - icon: ⚡

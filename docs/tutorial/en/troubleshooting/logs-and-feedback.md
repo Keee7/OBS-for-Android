@@ -39,4 +39,4 @@ If you suspect a specific module causes device-specific instability, disable it 
 
 ## 4. What to Include When Reporting an Issue
 
-Include your **device model, Android version, APK version, reproduction steps, and observed behavior**, and **strongly consider attaching a sanitized OBS log** (see [Contributing](../project/contributing.md)).
+Include your **device model, Android version, APK version, reproduction steps, and observed behavior**, and **strongly consider attaching a sanitized OBS log** (see [Contributing](https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#english)).

@@ -97,11 +97,11 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 2. **Add Sources**: Tap **+** in the Sources dock to add **Screen Capture**, **Built-in Camera**, **USB Camera**, **Browser**, or **Media Source**.
 3. **Stream or Record**: Hardware encoding is enabled by default. Choose a save folder (e.g. `Movies/OBS`) or enter your stream server URL &amp; key in **Settings**, then hit **Start Recording** or **Start Streaming**.
 
-> New to OBS on Android? Check the [User Guide](docs/tutorial/en/README.md) for a step-by-step walkthrough.
+> New to OBS on Android? Check the [User Guide](https://keee7.github.io/OBS-for-Android/en/) for a step-by-step walkthrough.
 
 ## Documentation & License
 
-* **User Guide**: [docs/tutorial/en/README.md](docs/tutorial/en/README.md) ([中文教程](docs/tutorial/README.md)) — Setup, sources, streaming, recording, and troubleshooting
+* **User Guide**: [English Guide](https://keee7.github.io/OBS-for-Android/en/) ([中文教程](https://keee7.github.io/OBS-for-Android/)) — Setup, sources, streaming, recording, and troubleshooting
 * **Build Guide**: [BUILDING.md](BUILDING.md) — Building the APK from source
 * **Architecture**: [IMPLEMENTATION_ANDROID.md](IMPLEMENTATION_ANDROID.md) — Technical design and Android implementation details
 * **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md) — Bug reports and pull requests

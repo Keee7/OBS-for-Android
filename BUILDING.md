@@ -27,7 +27,7 @@ Shared default versions are tracked in [scripts/toolchain-versions.env](scripts/
 
 * **Android SDK**: Platform `android-36`, Build-Tools `36.0.0`, Platform-Tools (`adb`)
 * **Android NDK**: `r30` (`30.0.16248370`)
-* **Qt**: `6.12.0` (`android_arm64_v8a` + matching host Qt with `androiddeployqt`)
+* **Qt**: `6.12.1` (`android_arm64_v8a` + matching host Qt with `androiddeployqt`)
 * **Java**: JDK `21`
 * **Gradle**: `9.5.1`
 * **Build Tools**: CMake `3.31.6` (minimum `3.28+`), Ninja, **SWIG** (required for Lua scripting), Python 3, optional `ccache`
@@ -59,8 +59,8 @@ SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
 "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses
 "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" \
   "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370"
-aqt install-qt all_os android 6.12.0 android_arm64_v8a -O "$QT_ROOT"
-aqt install-qt linux desktop 6.12.0 linux_gcc_64 -O "$QT_ROOT"
+aqt install-qt all_os android 6.12.1 android_arm64_v8a -O "$QT_ROOT"
+aqt install-qt linux desktop 6.12.1 linux_gcc_64 -O "$QT_ROOT"
 ```
 
 ### Step 2: Run the Build
@@ -105,7 +105,7 @@ Unlike `ci-build-android.sh`, the local WSL and Windows scripts expect `libdatac
 ```sh
 export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
 export NDK_ROOT="$ANDROID_SDK_ROOT/ndk/30.0.16248370"
-export QT_DIR="$HOME/Qt/6.12.0"
+export QT_DIR="$HOME/Qt/6.12.1"
 export QT_HOST_PATH="$QT_DIR/gcc_64"
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 export GRADLE_BIN="$HOME/toolchain/gradle-9.5.1/bin"
@@ -140,8 +140,8 @@ bash scripts/build-frontend-apk-wsl.sh
 build-tools/
   android-sdk/                     # platforms/android-36, build-tools/36.0.0, optional ndk/30.0.16248370/
   ndk/android-ndk-r30/             # Fallback NDK r30 if android-sdk/ndk/30.0.16248370 is absent
-  Qt/6.12.0/android_arm64_v8a/     # Qt Android ARM64
-  Qt/6.12.0/msvc2022_64/           # Host Qt (with bin/androiddeployqt.exe)
+  Qt/6.12.1/android_arm64_v8a/     # Qt Android ARM64
+  Qt/6.12.1/msvc2022_64/           # Host Qt (with bin/androiddeployqt.exe)
   jdk-21/                          # JDK 21 (or jdk-21.x; falls back to jdk-17*)
   gradle/gradle-9.5.1/             # Gradle
   cmake/cmake-3.31.6-windows-x86_64/
@@ -227,10 +227,6 @@ Fresh builds via `deps-android/build.sh` already include all required packages. 
   bash scripts/build-deps-windows.sh x265
   ```
 
-  Select the prefix with `-NativeDeps <isolated-prefix>/arm64-v8a` or set `OBS_ANDROID_NATIVE_DEPS`. The command-line argument takes precedence. Without either override, Windows tries `android-deps-ffmpeg8/arm64-v8a` first. If that prefix lacks multilib x265, the script checks only `android-deps-<checkout>-multilib/arm64-v8a` under `ToolsRoot`. The checkout name comes from the repository directory with any leading `OBS_for_Android-` removed. For example, `OBS_for_Android-review` uses `android-deps-review-multilib/arm64-v8a`. Use a fresh build directory when switching prefixes to avoid reusing cached FFmpeg paths.
+  Select the prefix with `-NativeDeps <isolated-prefix>/arm64-v8a` or set `OBS_ANDROID_NATIVE_DEPS`. The command-line argument takes precedence. Without either override, Windows tries `android-deps-ffmpeg8/arm64-v8a` first. If that prefix lacks multilib x265, the script checks only `android-deps-<checkout>-multilib/arm64-v8a` under `ToolsRoot`. The checkout name comes from the repository directory with any leading `OBS_for_Android-` removed. For example, `OBS_for_Android-dev` uses `android-deps-dev-multilib/arm64-v8a`. Use a fresh build directory when switching prefixes to avoid reusing cached FFmpeg paths.
 
 </details>
-
-### HDR RTMP `colorInfo` Compatibility (Android)
-
-Android sends `colorInfo` by default. If a receiver cannot parse this packet, set `HdrRtmpColorInfoCompat=true` under `[Output]` in the active profile’s `basic.ini`. This skips the packet for single-track HEVC PQ output only. Verify that the encoder supplies the required color information and HDR10 metadata in the bitstream before enabling this option. SDR, HLG, multitrack streams and desktop builds retain their normal behavior.

@@ -16,8 +16,8 @@ hero:
       text: 第一次直播
       link: /quick-start/first-stream
     - theme: alt
-      text: 完整目录
-      link: /README
+      text: 更新日志
+      link: /project/changelog
 
 features:
   - icon: ⚡

@@ -39,4 +39,4 @@ adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCa
 
 ## 4. 提交问题时建议附带的信息
 
-请附上**机型、Android 版本、APK 版本号、复现步骤与现象**，并**强烈建议附带脱敏后的 OBS 日志**（详见 [参与贡献](../project/contributing.md)）。
+请附上**机型、Android 版本、APK 版本号、复现步骤与现象**，并**强烈建议附带脱敏后的 OBS 日志**（详见 [参与贡献](https://github.com/Keee7/OBS-for-Android/blob/main/CONTRIBUTING.md#%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）。

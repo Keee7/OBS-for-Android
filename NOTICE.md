@@ -21,11 +21,13 @@ This repository is an Android port of [OBS Studio](https://github.com/obsproject
   * **librist**: BSD-2-Clause. [Source package and license](https://sources.debian.org/src/librist/)
   * **libxml2 / cJSON**: MIT. [libxml2 license](https://gitlab.gnome.org/GNOME/libxml2/-/blob/v2.15.4/Copyright), [cJSON license](https://github.com/DaveGamble/cJSON/blob/v1.7.19/LICENSE)
   * **libusb**: LGPL-2.1-or-later. [Upstream license](https://github.com/libusb/libusb/blob/v1.0.28/COPYING)
+  * **libuvc (0.0.9)**: BSD-3-Clause (bundled Android-hardened UVC compatibility backend; see [obs-studio/plugins/android-capture/third_party/libuvc/LICENSE.txt](obs-studio/plugins/android-capture/third_party/libuvc/LICENSE.txt)).
   * **mbedTLS / curl / FreeType / libjpeg-turbo / Jansson / RNNoise / SpeexDSP**: See the respective upstream licenses.
 
 ### Trademarks and Project Independence
 
 * "OBS" and "OBS Studio" are trademarks or registered trademarks of the OBS Project. This repository is an independent community port and is not affiliated with, sponsored by, or endorsed by the OBS Project.
+* "NDI®" is a registered trademark of Vizrt NDI AB. This project is not affiliated with or sponsored by Vizrt; the proprietary `libndi.so` runtime is acquired directly by the user under Vizrt's NDI SDK license terms (BYOR).
 * All other product names, trademarks, and registered trademarks mentioned in this documentation are the property of their respective owners.
 
 ---
@@ -47,9 +49,11 @@ This repository is an Android port of [OBS Studio](https://github.com/obsproject
   * **librist**：BSD-2-Clause。[源码包及许可证](https://sources.debian.org/src/librist/)
   * **libxml2 / cJSON**：MIT。[libxml2 许可证](https://gitlab.gnome.org/GNOME/libxml2/-/blob/v2.15.4/Copyright)，[cJSON 许可证](https://github.com/DaveGamble/cJSON/blob/v1.7.19/LICENSE)
   * **libusb**：LGPL-2.1-or-later。[上游许可证](https://github.com/libusb/libusb/blob/v1.0.28/COPYING)
+  * **libuvc (0.0.9)**：BSD-3-Clause（内嵌 Android 加固版 UVC 兼容后端，详见 [obs-studio/plugins/android-capture/third_party/libuvc/LICENSE.txt](obs-studio/plugins/android-capture/third_party/libuvc/LICENSE.txt)）。
   * **mbedTLS / curl / FreeType / libjpeg-turbo / Jansson / RNNoise / SpeexDSP** 等组件的许可见各自的上游项目。
 
 ### 商标与独立性声明
 
 * “OBS”及“OBS Studio”为 OBS Project 的商标或注册商标。本工程为社区发起的独立开源移植项目，非 OBS Project 官方发起或支持的项目。
+* “NDI®”为 Vizrt NDI AB 的注册商标。本项目与 Vizrt 无隶属或赞助关系；官方闭源 `libndi.so` 运行库由用户依据 BYOR 机制自行从官网获取，并受 NDI SDK 许可协议约束。
 * 本文档提及的所有其他产品名称、商标和注册商标均属于其各自所有者。
