@@ -904,11 +904,11 @@ float raw_rgba_byte(int boff, int row_bytes)
 	return raw_rgba_pick(t, in_row & 3);
 }
 
-float raw_rgba_p010_u10(float lo, float hi)
+float raw_rgba_p010_u16(float lo, float hi)
 {
 	uint lo8 = uint(floor(lo * 255.0 + 0.5));
 	uint hi8 = uint(floor(hi * 255.0 + 0.5));
-	return float((hi8 << 2u) | (lo8 >> 6u)) / 1023.0;
+	return float((hi8 << 8u) | lo8);
 }
 
 float2 raw_rgba_nv12_uv(int cx, int cy, int w, int h)
@@ -922,28 +922,31 @@ float2 raw_rgba_p010_uv(int cx, int cy, int w, int h)
 {
 	int uv_tx = (cy & 1) * (w >> 1) + cx;
 	float4 uv4 = image.Load(int3(uv_tx, (h >> 1) + (cy >> 1), 0));
-	return float2(raw_rgba_p010_u10(uv4.x, uv4.y), raw_rgba_p010_u10(uv4.z, uv4.w));
+	return float2(raw_rgba_p010_u16(uv4.x, uv4.y), raw_rgba_p010_u16(uv4.z, uv4.w));
 }
 
-float3 sample_p010_raw_rgba(int px, int py, int w, int h)
+float3 sample_p010_raw_rgba(int px, int py, int w, int h, bool top_left)
 {
 	int y_tx = (py & 1) * (w >> 1) + (px >> 1);
 	float4 y4 = image.Load(int3(y_tx, py >> 1, 0));
-	float y = ((px & 1) == 0) ? raw_rgba_p010_u10(y4.x, y4.y) : raw_rgba_p010_u10(y4.z, y4.w);
+	float y = ((px & 1) == 0) ? raw_rgba_p010_u16(y4.x, y4.y) : raw_rgba_p010_u16(y4.z, y4.w);
 
-	int cx0 = max((px - 1) >> 1, 0);
+	int cx0 = px >> 1;
 	int cx1 = min((px + 1) >> 1, (w >> 1) - 1);
 	int cy0 = max((py - 1) >> 1, 0);
 	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
-	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
-	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
+	float fx = ((px & 1) == 0) ? 0.0 : 0.5;
+	float fy = top_left ? (((py & 1) == 0) ? 0.5 : 0.0) : (((py & 1) == 0) ? 0.75 : 0.25);
 
 	float2 uv00 = raw_rgba_p010_uv(cx0, cy0, w, h);
 	float2 uv10 = raw_rgba_p010_uv(cx1, cy0, w, h);
 	float2 uv01 = raw_rgba_p010_uv(cx0, cy1, w, h);
 	float2 uv11 = raw_rgba_p010_uv(cx1, cy1, w, h);
 	float2 cbcr = lerp(lerp(uv00, uv10, fx), lerp(uv01, uv11, fx), fy);
-	return float3(y, cbcr);
+
+	float3 yuv_65535 = floor(float3(y, cbcr) + 0.5);
+	float3 yuv_1023 = floor(yuv_65535 * 0.015625);
+	return yuv_1023 / 1023.0;
 }
 
 float3 sample_bgr3_raw_rgba(int px, int py, int w)
@@ -975,11 +978,11 @@ float4 PSNV12_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	float4 y4 = image.Load(int3(y_byte >> 2, py >> 1, 0));
 	float y = raw_rgba_pick(y4, y_byte & 3);
 
-	int cx0 = max((px - 1) >> 1, 0);
+	int cx0 = px >> 1;
 	int cx1 = min((px + 1) >> 1, (w >> 1) - 1);
 	int cy0 = max((py - 1) >> 1, 0);
 	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
-	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fx = ((px & 1) == 0) ? 0.0 : 0.5;
 	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
 
 	float2 uv00 = raw_rgba_nv12_uv(cx0, cy0, w, h);
@@ -1006,11 +1009,11 @@ float4 PSI420_Reverse_RawRGBA(FragPos frag_in) : TARGET
 
 	float y = raw_rgba_byte(py * w + px, rb);
 
-	int cx0 = max((px - 1) >> 1, 0);
+	int cx0 = px >> 1;
 	int cx1 = min((px + 1) >> 1, cw - 1);
 	int cy0 = max((py - 1) >> 1, 0);
 	int cy1 = min((py + 1) >> 1, (h >> 1) - 1);
-	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fx = ((px & 1) == 0) ? 0.0 : 0.5;
 	float fy = ((py & 1) == 0) ? 0.75 : 0.25;
 
 	float u0 = lerp(raw_rgba_byte(u_base + cy0 * cw + cx0, rb), raw_rgba_byte(u_base + cy0 * cw + cx1, rb), fx);
@@ -1033,9 +1036,9 @@ float4 PSI422_Reverse_RawRGBA(FragPos frag_in) : TARGET
 	int v_row = y_sz + (y_sz >> 1) + py * cw;
 
 	float y = raw_rgba_byte(py * w + px, rb);
-	int cx0 = max((px - 1) >> 1, 0);
+	int cx0 = px >> 1;
 	int cx1 = min((px + 1) >> 1, cw - 1);
-	float fx = ((px & 1) == 0) ? 0.75 : 0.25;
+	float fx = ((px & 1) == 0) ? 0.0 : 0.5;
 
 	float u = lerp(raw_rgba_byte(u_row + cx0, rb), raw_rgba_byte(u_row + cx1, rb), fx);
 	float v = lerp(raw_rgba_byte(v_row + cx0, rb), raw_rgba_byte(v_row + cx1, rb), fx);
@@ -1059,14 +1062,14 @@ float4 PSI444_Reverse_RawRGBA(FragPos frag_in) : TARGET
 
 float4 PSP010_SRGB_Reverse_RawRGBA(FragPos frag_in) : TARGET
 {
-	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height), false);
 	float3 rgb = srgb_nonlinear_to_linear(YUV_to_RGB(yuv));
 	return float4(rgb, 1.);
 }
 
 float4 PSP010_PQ_2020_709_Reverse_RawRGBA(FragPos frag_in) : TARGET
 {
-	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height), true);
 	float3 pq = YUV_to_RGB(yuv);
 	float3 hdr2020 = st2084_to_linear_eetf(pq, hdr_lw, hdr_lmax) * maximum_over_sdr_white_nits;
 	return float4(rec2020_to_rec709(hdr2020), 1.);
@@ -1074,7 +1077,7 @@ float4 PSP010_PQ_2020_709_Reverse_RawRGBA(FragPos frag_in) : TARGET
 
 float4 PSP010_HLG_2020_709_Reverse_RawRGBA(FragPos frag_in) : TARGET
 {
-	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height));
+	float3 yuv = sample_p010_raw_rgba(int(frag_in.pos.x), int(frag_in.pos.y), int(width), int(height), true);
 	float3 hlg = YUV_to_RGB(yuv);
 	float3 hdr2020 = hlg_to_linear(hlg, hlg_exponent) * maximum_over_sdr_white_nits;
 	return float4(rec2020_to_rec709(hdr2020), 1.);

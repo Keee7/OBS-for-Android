@@ -2298,11 +2298,14 @@ bool set_async_texture_size(struct obs_source *source, const struct obs_source_f
 	const enum gs_color_format format = convert_video_format(frame->format, frame->trc);
 	bool async_gpu_conversion = (cur != CONVERT_NONE) && init_gpu_conversion(source, frame);
 #ifdef __ANDROID__
-	if (!async_gpu_conversion && cur == CONVERT_NONE && frame->android_ahb != NULL) {
+	if (!async_gpu_conversion && cur == CONVERT_NONE &&
+	    (frame->android_ahb != NULL || frame->format == VIDEO_FORMAT_BGRX)) {
 		source->async_convert_width[0] = frame->width;
 		source->async_convert_height[0] = frame->height;
 		/* Use UNORM for the CPU fallback upload texture so texelFetch() (image.Load)
-		 * matches the R8G8B8A8_UNORM AHB import without sRGB decode divergence. */
+		 * matches the R8G8B8A8_UNORM AHB import without sRGB decode divergence.
+		 * Also route full-range BGRX through RGBX_Full_RawRGBA from frame 1 so the X
+		 * padding byte is always ignored on Android GLES 4-channel textures. */
 		source->async_texture_formats[0] = android_async_ahb_unorm_format(frame->format, format);
 		source->async_channel_count = 1;
 		async_gpu_conversion = true;
