@@ -56,6 +56,9 @@ CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/st
            b'Lcom/obsproject/studio/ObsProjectionSession;',
            b'Lcom/obsproject/studio/ObsCameraHost;',
            b'Lcom/obsproject/studio/ObsForegroundService;', b'Lcom/obsproject/studio/ObsFloatingControlsHost;',
+           b'Lcom/obsproject/studio/ObsBaseTileService;', b'Lcom/obsproject/studio/ObsRecordTileService;',
+           b'Lcom/obsproject/studio/ObsStreamTileService;', b'Lcom/obsproject/studio/ObsReplayTileService;',
+           b'Lcom/obsproject/studio/ObsFloatingTileService;', b'Lcom/obsproject/studio/ObsShortcutDispatchActivity;',
            b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;',
            b'Lcom/obsproject/studio/ObsPluginInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
 QUICK_CONTROL_DEX_SYMBOLS = (

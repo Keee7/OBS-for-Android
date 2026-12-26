@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Counter-clockwise replay arrow -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,5V2L7,6.5L12,11V7.2C15.2,7.2 17.8,9.8 17.8,13C17.8,16.2 15.2,18.8 12,18.8C8.8,18.8 6.2,16.2 6.2,13H4C4,17.4 7.6,21 12,21C16.4,21 20,17.4 20,13C20,8.6 16.4,5 12,5Z" />
+</vector>

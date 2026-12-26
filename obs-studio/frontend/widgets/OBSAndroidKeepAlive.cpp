@@ -17,6 +17,7 @@
  * 全是 public static，和 ObsDisplayHost 一样只走 callStaticMethod。 */
 static const char kServiceClass[] = "com/obsproject/studio/ObsForegroundService";
 static const char kFloatingClass[] = "com/obsproject/studio/ObsFloatingControlsHost";
+static const char kTileClass[] = "com/obsproject/studio/ObsBaseTileService";
 
 static QString callDescribe()
 {
@@ -222,6 +223,7 @@ bool obsAndroidKeepAliveSetRunning(bool running, const char *state, bool &captur
 
 void obsAndroidKeepAliveShutdown()
 {
+	obsAndroidKeepAliveSetLifecycleState(OBS_ANDROID_LIFECYCLE_SHUTTING_DOWN);
 	{
 		std::lock_guard<std::mutex> lk(g_actionHandlerMutex);
 		g_actionHandler = nullptr;
@@ -230,6 +232,47 @@ void obsAndroidKeepAliveShutdown()
 	obsAndroidFloatingControlsShutdown();
 	applyKeepAlive(false, "idle", {}, 0);
 	obsAndroidKeepAliveSetScreenOn(false, false);
+}
+
+void obsAndroidKeepAliveSetLifecycleState(ObsAndroidLifecycleState state)
+{
+	const QJniObject context = obsAndroidContext();
+	QJniObject::callStaticMethod<void>(kServiceClass, "setLifecycleState", "(Landroid/content/Context;I)V",
+					   context.isValid() ? context.object<jobject>() : nullptr,
+					   jint(static_cast<int>(state)));
+}
+
+void obsAndroidKeepAliveSyncQuickTileState(int actionFlags)
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return;
+	QJniObject::callStaticMethod<void>(kServiceClass, "syncQuickTileState", "(Landroid/content/Context;I)V",
+					   context.object<jobject>(), jint(actionFlags));
+}
+
+void obsAndroidKeepAliveBringToFront()
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return;
+	QJniObject::callStaticMethod<void>(kServiceClass, "bringAppToFrontForce", "(Landroid/content/Context;)V",
+					   context.object<jobject>());
+}
+
+bool obsAndroidQuickTilesSupportsAddRequest()
+{
+	return QJniObject::callStaticMethod<jboolean>(kTileClass, "supportsAddTileRequest", "()Z") != 0;
+}
+
+bool obsAndroidQuickTilesRequestAdd(ObsAndroidQuickTileId tileId)
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return false;
+	return QJniObject::callStaticMethod<jboolean>(kTileClass, "requestAddTile", "(Landroid/content/Context;I)Z",
+						      context.object<jobject>(),
+						      jint(static_cast<int>(tileId))) != 0;
 }
 
 bool obsAndroidFloatingControlsSupportsSingleAppCapture()

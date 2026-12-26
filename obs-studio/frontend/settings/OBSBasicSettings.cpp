@@ -397,17 +397,48 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	floatingControlsHideOnScreenCapture =
 		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsHideOnScreenCapture"), ui->groupBox_16);
 	floatingControlsHideOnScreenCapture->setObjectName(QStringLiteral("floatingControlsHideOnScreenCapture"));
+	quickLaunchAutoRecord =
+		new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoRecord"), ui->groupBox_16);
+	quickLaunchAutoRecord->setObjectName(QStringLiteral("quickLaunchAutoRecord"));
+	quickLaunchAutoStream =
+		new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoStream"), ui->groupBox_16);
+	quickLaunchAutoStream->setObjectName(QStringLiteral("quickLaunchAutoStream"));
 	if (ui->formLayout_2) {
 		ui->formLayout_2->addRow(QString(), keepScreenOnDuringCapture);
 		ui->formLayout_2->addRow(QString(), notificationQuickActions);
 		ui->formLayout_2->addRow(QString(), floatingControlsEnabled);
 		ui->formLayout_2->addRow(QString(), floatingControlsHideOnScreenCapture);
+
+		auto *quickTitle = new QLabel(QTStr("Basic.Settings.General.AndroidSystemQuickActions"), ui->groupBox_16);
+		QFont titleFont = quickTitle->font();
+		titleFont.setBold(true);
+		quickTitle->setFont(titleFont);
+		ui->formLayout_2->addRow(quickTitle);
+
+		if (obsAndroidQuickTilesSupportsAddRequest()) {
+			auto addTileRow = [&](const char *labelKey, ObsAndroidQuickTileId tileId) {
+				auto *btn = new QPushButton(QTStr("Basic.Settings.General.AndroidTileAdd"),
+							    ui->groupBox_16);
+				btn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+				connect(btn, &QPushButton::clicked, this,
+					[tileId] { obsAndroidQuickTilesRequestAdd(tileId); });
+				ui->formLayout_2->addRow(QTStr(labelKey), btn);
+			};
+			addTileRow("Basic.Settings.General.AndroidTileRecord", OBS_ANDROID_TILE_RECORD);
+			addTileRow("Basic.Settings.General.AndroidTileStream", OBS_ANDROID_TILE_STREAM);
+			addTileRow("Basic.Settings.General.AndroidTileReplay", OBS_ANDROID_TILE_REPLAY);
+			addTileRow("Basic.Settings.General.AndroidTileFloating", OBS_ANDROID_TILE_FLOATING);
+		}
+		ui->formLayout_2->addRow(QString(), quickLaunchAutoRecord);
+		ui->formLayout_2->addRow(QString(), quickLaunchAutoStream);
 	}
 	connect(floatingControlsEnabled, &QCheckBox::toggled, floatingControlsHideOnScreenCapture, &QWidget::setEnabled);
 	HookWidget(keepScreenOnDuringCapture, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(notificationQuickActions, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(floatingControlsEnabled, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(floatingControlsHideOnScreenCapture, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(quickLaunchAutoRecord, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(quickLaunchAutoStream, CHECK_CHANGED, GENERAL_CHANGED);
 #endif
 	HookWidget(ui->systemTrayEnabled,    CHECK_CHANGED,  GENERAL_CHANGED);
 	HookWidget(ui->systemTrayWhenStarted,CHECK_CHANGED,  GENERAL_CHANGED);
@@ -1687,6 +1718,14 @@ void OBSBasicSettings::LoadGeneralSettings()
 			floatingControlsHideOnScreenCapture->setChecked(hideOnCapture);
 			floatingControlsHideOnScreenCapture->setEnabled(floatingOn);
 		}
+	}
+	if (quickLaunchAutoRecord) {
+		bool autoRec = config_get_bool(App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoRecord");
+		quickLaunchAutoRecord->setChecked(autoRec);
+	}
+	if (quickLaunchAutoStream) {
+		bool autoStream = config_get_bool(App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoStream");
+		quickLaunchAutoStream->setChecked(autoStream);
 	}
 #endif
 
@@ -3635,7 +3674,8 @@ void OBSBasicSettings::SaveGeneralSettings()
 		config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate", hz);
 		obsAndroidSetPreferredRefreshRate(hz);
 	}
-	bool syncAndroidControls = false;
+	bool syncAndroidControls =
+		WidgetChanged(ui->warnBeforeStreamStart) || WidgetChanged(ui->warnBeforeStreamStop);
 	if (keepScreenOnDuringCapture && WidgetChanged(keepScreenOnDuringCapture)) {
 		const bool enabled = keepScreenOnDuringCapture->isChecked();
 		config_set_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture", enabled);
@@ -3658,6 +3698,14 @@ void OBSBasicSettings::SaveGeneralSettings()
 		config_set_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture",
 				floatingControlsHideOnScreenCapture->isChecked());
 		syncAndroidControls = true;
+	}
+	if (quickLaunchAutoRecord && WidgetChanged(quickLaunchAutoRecord)) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoRecord",
+				quickLaunchAutoRecord->isChecked());
+	}
+	if (quickLaunchAutoStream && WidgetChanged(quickLaunchAutoStream)) {
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoStream",
+				quickLaunchAutoStream->isChecked());
 	}
 	if (syncAndroidControls)
 		main->SyncAndroidKeepAlive();

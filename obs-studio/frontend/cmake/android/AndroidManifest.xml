@@ -82,6 +82,66 @@
             android:excludeFromRecents="true"
             android:screenOrientation="sensorLandscape" />
 
+        <!-- Isolated singleInstance proxy for launcher App Shortcuts (Issue #60).
+             Empty taskAffinity absorbs Launcher's implicit FLAG_ACTIVITY_CLEAR_TASK
+             without destroying an active QtActivity streaming/recording session. -->
+        <activity
+            android:name="com.obsproject.studio.ObsShortcutDispatchActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="true" />
+
+        <!-- Quick Settings TileServices (Issue #60), protected by BIND_QUICK_SETTINGS_TILE.
+             Use passive mode (no ACTIVE_TILE=true) so SystemUI/HyperOS always invokes
+             onStartListening() whenever the shade opens, while live bound instances are
+             also pushed immediate tile.updateTile() refreshes on state changes. -->
+        <service
+            android:name="com.obsproject.studio.ObsRecordTileService"
+            android:label="@string/obs_tile_record_label"
+            android:icon="@drawable/ic_qs_obs_record"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name="com.obsproject.studio.ObsStreamTileService"
+            android:label="@string/obs_tile_stream_label"
+            android:icon="@drawable/ic_qs_obs_stream"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name="com.obsproject.studio.ObsReplayTileService"
+            android:label="@string/obs_tile_replay_label"
+            android:icon="@drawable/ic_qs_obs_replay"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name="com.obsproject.studio.ObsFloatingTileService"
+            android:label="@string/obs_tile_floating_label"
+            android:icon="@drawable/ic_qs_obs_floating"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <activity
             android:name="org.qtproject.qt.android.bindings.QtActivity"
             android:theme="@style/ObsAndroidTheme"

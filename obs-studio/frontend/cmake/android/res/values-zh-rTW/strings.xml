@@ -30,4 +30,25 @@
     <string name="obs_floating_short_resume">繼續</string>
     <string name="obs_floating_short_replay">存重播</string>
     <string name="obs_floating_short_home">主畫面</string>
+    <string name="obs_shortcut_safe_mode_short">安全模式</string>
+    <string name="obs_shortcut_safe_mode_long">以安全模式啟動 OBS</string>
+    <string name="obs_shortcut_record_short">快捷錄影</string>
+    <string name="obs_shortcut_record_long">開啟 OBS 並開始錄影</string>
+    <string name="obs_shortcut_stream_short">快捷串流</string>
+    <string name="obs_shortcut_stream_long">開啟 OBS 並確認開播</string>
+    <string name="obs_tile_record_label">OBS 錄影</string>
+    <string name="obs_tile_stream_label">OBS 串流</string>
+    <string name="obs_tile_replay_label">儲存重播</string>
+    <string name="obs_tile_floating_label">OBS 懸浮球</string>
+    <string name="obs_tile_state_ready">就緒</string>
+    <string name="obs_tile_state_recording">錄影中</string>
+    <string name="obs_tile_state_paused">已暫停</string>
+    <string name="obs_tile_state_live">串流中</string>
+    <string name="obs_tile_state_replay_ready">點擊儲存</string>
+    <string name="obs_tile_state_replay_off">未開啟</string>
+    <string name="obs_tile_state_on">已開啟</string>
+    <string name="obs_tile_state_off">已關閉</string>
+    <string name="obs_tile_state_starting">啟動中…</string>
+    <string name="obs_tile_state_stopping">正在結束…</string>
+    <string name="obs_tile_state_tap_to_open">點擊啟動</string>
 </resources>

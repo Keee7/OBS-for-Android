@@ -1,6 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
+        android:shortcutId="obs_start_record"
+        android:enabled="true"
+        android:icon="@drawable/ic_qs_obs_record"
+        android:shortcutShortLabel="@string/obs_shortcut_record_short"
+        android:shortcutLongLabel="@string/obs_shortcut_record_long">
+        <intent
+            android:action="com.obsproject.studio.shortcut.RECORD"
+            android:targetPackage="com.obsproject.studio"
+            android:targetClass="com.obsproject.studio.ObsShortcutDispatchActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="obs_start_stream"
+        android:enabled="true"
+        android:icon="@drawable/ic_qs_obs_stream"
+        android:shortcutShortLabel="@string/obs_shortcut_stream_short"
+        android:shortcutLongLabel="@string/obs_shortcut_stream_long">
+        <intent
+            android:action="com.obsproject.studio.shortcut.STREAM"
+            android:targetPackage="com.obsproject.studio"
+            android:targetClass="com.obsproject.studio.ObsShortcutDispatchActivity" />
+    </shortcut>
+
+    <shortcut
         android:shortcutId="obs_safe_mode"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher"

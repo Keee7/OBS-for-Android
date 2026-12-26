@@ -128,6 +128,16 @@ public final class ObsFloatingControlsHost {
         return Settings.canDrawOverlays(ctx.getApplicationContext());
     }
 
+    static Intent buildOverlayPermissionIntent(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
+            return null;
+        final Context app = ctx.getApplicationContext();
+        Intent it = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + app.getPackageName()));
+        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return it;
+    }
+
     public static void requestOverlayPermission(Context ctx) {
         if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
             return;
@@ -138,10 +148,9 @@ public final class ObsFloatingControlsHost {
             @Override
             public void run() {
                 try {
-                    Intent it = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:" + app.getPackageName()));
-                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    app.startActivity(it);
+                    Intent it = buildOverlayPermissionIntent(app);
+                    if (it != null)
+                        app.startActivity(it);
                 } catch (Throwable t) {
                     Log.w(TAG, "打开悬浮窗权限设置页失败: " + t);
                 }
@@ -170,13 +179,19 @@ public final class ObsFloatingControlsHost {
         });
     }
 
+    static boolean isDesiredEnabled() {
+        return desiredEnabled;
+    }
+
     public static void syncState(final Context ctx, final boolean enabled,
                                  final boolean hideOnScreenCapture, final int actionFlags) {
         desiredEnabled = enabled;
         desiredHideOnScreenCapture = hideOnScreenCapture;
         currentActionFlags = actionFlags;
-        if (ctx != null)
+        if (ctx != null) {
             appContext = ctx.getApplicationContext();
+            ObsBaseTileService.requestAllTilesRefresh(appContext, false);
+        }
         MAIN_HANDLER.post(new Runnable() {
             @Override
             public void run() {
@@ -187,6 +202,8 @@ public final class ObsFloatingControlsHost {
 
     public static void shutdown() {
         desiredEnabled = false;
+        if (appContext != null)
+            ObsBaseTileService.requestAllTilesRefresh(appContext, false);
         MAIN_HANDLER.post(new Runnable() {
             @Override
             public void run() {

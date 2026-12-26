@@ -271,6 +271,20 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 				    auto *main = OBSBasic::Get();
 				    if (!main || main->isClosing())
 					    return;
+				    auto runInForegroundThen = [](OBSBasic *target, std::function<void(OBSBasic *)> fn) {
+					    if (QGuiApplication::applicationState() == Qt::ApplicationActive &&
+						target->isVisible()) {
+						    fn(target);
+						    return;
+					    }
+					    obsAndroidKeepAliveBringToFront();
+					    QPointer<OBSBasic> guard(target);
+					    QTimer::singleShot(350, qGuiApp, [guard, fn = std::move(fn)] {
+						    if (!guard || guard->isClosing())
+							    return;
+						    fn(guard.data());
+					    });
+				    };
 				    switch (action) {
 				    case OBS_ANDROID_NOTIF_ACTION_START_STREAM:
 					    if (!main->StreamingActive())
@@ -301,6 +315,94 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 					    if (main->ReplayBufferActive())
 						    main->ReplayBufferSave();
 					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_TOGGLE_FLOATING: {
+					    const bool next = !config_get_bool(App()->GetUserConfig(), "BasicWindow",
+									       "FloatingControlsEnabled");
+					    config_set_bool(App()->GetUserConfig(), "BasicWindow",
+							    "FloatingControlsEnabled", next);
+					    config_save_safe(App()->GetUserConfig(), "tmp", nullptr);
+					    if (next && !obsAndroidFloatingControlsCanDraw() &&
+						QGuiApplication::applicationState() == Qt::ApplicationActive)
+						    obsAndroidFloatingControlsRequestPermission();
+					    main->SyncAndroidKeepAlive();
+					    break;
+				    }
+				    case OBS_ANDROID_NOTIF_ACTION_TILE_TOGGLE_RECORD:
+					    if (main->RecordingActive())
+						    main->StopRecording();
+					    else
+						    main->StartRecording();
+					    break;
+				    case OBS_ANDROID_NOTIF_ACTION_TILE_TOGGLE_STREAM: {
+					    if (main->StreamingActive()) {
+						    const bool warnStop = config_get_bool(App()->GetUserConfig(),
+											  "BasicWindow",
+											  "WarnBeforeStoppingStream");
+						    if (warnStop)
+							    runInForegroundThen(main, [](OBSBasic *m) {
+								    if (m->StreamingActive())
+									    m->StreamActionTriggered();
+							    });
+						    else
+							    main->StopStreaming();
+					    } else {
+						    const bool warnStart = config_get_bool(App()->GetUserConfig(),
+											   "BasicWindow",
+											   "WarnBeforeStartingStream");
+						    if (warnStart)
+							    runInForegroundThen(main, [](OBSBasic *m) {
+								    if (!m->StreamingActive())
+									    m->StreamActionTriggered();
+							    });
+						    else
+							    main->StartStreaming();
+					    }
+					    break;
+				    }
+				    case OBS_ANDROID_NOTIF_ACTION_TILE_COLD_START_RECORD: {
+					    extern bool safe_mode;
+					    const bool autoRec = config_get_bool(App()->GetUserConfig(), "BasicWindow",
+										 "QuickLaunchAutoRecord");
+					    if (!safe_mode && autoRec && !main->RecordingActive())
+						    main->StartRecording();
+					    break;
+				    }
+				    case OBS_ANDROID_NOTIF_ACTION_TILE_COLD_START_STREAM: {
+					    extern bool safe_mode;
+					    const bool autoStream = config_get_bool(
+						    App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoStream");
+					    if (!safe_mode && autoStream && !main->StreamingActive()) {
+						    runInForegroundThen(main, [](OBSBasic *m) {
+							    if (!m->StreamingActive())
+								    m->StreamActionTriggered();
+						    });
+					    }
+					    break;
+				    }
+				    case OBS_ANDROID_NOTIF_ACTION_SHORTCUT_RECORD: {
+					    extern bool safe_mode;
+					    const bool autoRec = config_get_bool(App()->GetUserConfig(), "BasicWindow",
+										 "QuickLaunchAutoRecord");
+					    if (!safe_mode && autoRec && !main->RecordingActive()) {
+						    runInForegroundThen(main, [](OBSBasic *m) {
+							    if (!m->RecordingActive())
+								    m->StartRecording();
+						    });
+					    }
+					    break;
+				    }
+				    case OBS_ANDROID_NOTIF_ACTION_SHORTCUT_STREAM: {
+					    extern bool safe_mode;
+					    const bool autoStream = config_get_bool(
+						    App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoStream");
+					    if (!safe_mode && autoStream && !main->StreamingActive()) {
+						    runInForegroundThen(main, [](OBSBasic *m) {
+							    if (!m->StreamingActive())
+								    m->StreamActionTriggered();
+						    });
+					    }
+					    break;
+				    }
 				    default:
 					    break;
 				    }
@@ -308,6 +410,8 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 			    Qt::QueuedConnection);
 	    })) {
 		blog(LOG_WARNING, "OBSBasic: Android 快捷操作 JNI 回调注册失败，通知栏与悬浮窗将隐藏控制按钮");
+	} else {
+		obsAndroidKeepAliveSetLifecycleState(OBS_ANDROID_LIFECYCLE_INITIALIZING);
 	}
 	QMetaObject::invokeMethod(this, [this] { SyncAndroidKeepAlive(); }, Qt::QueuedConnection);
 
@@ -1785,6 +1889,15 @@ void OBSBasic::OBSInit()
 	 * surface is actually exposed; occluding QtActivity before createSurface()
 	 * can leave QAndroidPlatformOpenGLWindow::eglSurface() blocked indefinitely. */
 	obsAndroidPermissionsAttachMainWindowReadyGate(this);
+	auto markQuickActionsReady = [this]() {
+		if (!isClosing()) {
+			obsAndroidKeepAliveSetLifecycleState(OBS_ANDROID_LIFECYCLE_READY);
+			SyncAndroidKeepAlive();
+		}
+	};
+	if (!obsAndroidPermissionsDeferUntilMainWindowReady("quick_action_ready", markQuickActionsReady)) {
+		markQuickActionsReady();
+	}
 #endif
 
 	App()->handlePluginLoadState();
@@ -2679,7 +2792,12 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 		actionFlags |= OBS_ANDROID_NOTIF_FLAG_RECORDING_PAUSEABLE;
 	if (replay)
 		actionFlags |= OBS_ANDROID_NOTIF_FLAG_REPLAY_ACTIVE;
+	if (config_get_bool(App()->GetUserConfig(), "BasicWindow", "WarnBeforeStartingStream"))
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_WARN_START_STREAM;
+	if (config_get_bool(App()->GetUserConfig(), "BasicWindow", "WarnBeforeStoppingStream"))
+		actionFlags |= OBS_ANDROID_NOTIF_FLAG_WARN_STOP_STREAM;
 	obsAndroidKeepAliveSetQuickActionsEnabled(notifQuickActions);
+	obsAndroidKeepAliveSyncQuickTileState(actionFlags);
 	bool captureActive;
 	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording || replay, state, captureActive,
 							  actionFlags);

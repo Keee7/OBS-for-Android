@@ -32,4 +32,23 @@
     <string name="obs_floating_short_home">OBS</string>
     <string name="obs_shortcut_safe_mode_short">Safe Mode</string>
     <string name="obs_shortcut_safe_mode_long">Launch OBS in Safe Mode</string>
+    <string name="obs_shortcut_record_short">Record</string>
+    <string name="obs_shortcut_record_long">Start Recording in OBS</string>
+    <string name="obs_shortcut_stream_short">Stream</string>
+    <string name="obs_shortcut_stream_long">Start Streaming in OBS</string>
+    <string name="obs_tile_record_label">OBS Record</string>
+    <string name="obs_tile_stream_label">OBS Stream</string>
+    <string name="obs_tile_replay_label">Save Replay</string>
+    <string name="obs_tile_floating_label">OBS Floating</string>
+    <string name="obs_tile_state_ready">Ready</string>
+    <string name="obs_tile_state_recording">Recording</string>
+    <string name="obs_tile_state_paused">Paused</string>
+    <string name="obs_tile_state_live">Live</string>
+    <string name="obs_tile_state_replay_ready">Tap to save</string>
+    <string name="obs_tile_state_replay_off">Buffer off</string>
+    <string name="obs_tile_state_on">On</string>
+    <string name="obs_tile_state_off">Off</string>
+    <string name="obs_tile_state_starting">Starting…</string>
+    <string name="obs_tile_state_stopping">Closing…</string>
+    <string name="obs_tile_state_tap_to_open">Tap to open</string>
 </resources>

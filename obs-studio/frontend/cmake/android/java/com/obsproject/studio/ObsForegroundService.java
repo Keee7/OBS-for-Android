@@ -65,6 +65,8 @@ public final class ObsForegroundService extends Service {
     public static final int ACTION_FLAG_RECORDING_PAUSED = 1 << 2;
     public static final int ACTION_FLAG_RECORDING_PAUSEABLE = 1 << 3;
     public static final int ACTION_FLAG_REPLAY_ACTIVE = 1 << 4;
+    public static final int ACTION_FLAG_WARN_START_STREAM = 1 << 5;
+    public static final int ACTION_FLAG_WARN_STOP_STREAM = 1 << 6;
 
     public static final int ACTION_START_STREAM = 1;
     public static final int ACTION_STOP_STREAM = 2;
@@ -73,6 +75,20 @@ public final class ObsForegroundService extends Service {
     public static final int ACTION_PAUSE_RECORD = 5;
     public static final int ACTION_RESUME_RECORD = 6;
     public static final int ACTION_SAVE_REPLAY = 7;
+    public static final int ACTION_TOGGLE_FLOATING = 8;
+    public static final int ACTION_TILE_TOGGLE_RECORD = 9;
+    public static final int ACTION_TILE_TOGGLE_STREAM = 10;
+    public static final int ACTION_TILE_COLD_START_RECORD = 11;
+    public static final int ACTION_TILE_COLD_START_STREAM = 12;
+    public static final int ACTION_SHORTCUT_RECORD = 13;
+    public static final int ACTION_SHORTCUT_STREAM = 14;
+
+    public static final int LIFECYCLE_NOT_STARTED = 0;
+    public static final int LIFECYCLE_INITIALIZING = 1;
+    public static final int LIFECYCLE_READY = 2;
+    public static final int LIFECYCLE_SHUTTING_DOWN = 3;
+
+    private static final long PENDING_QUICK_ACTION_TTL_MS = 15_000L;
 
     private static final String INTENT_ACTION_START_STREAM = "com.obsproject.studio.action.START_STREAM";
     private static final String INTENT_ACTION_STOP_STREAM = "com.obsproject.studio.action.STOP_STREAM";
@@ -93,6 +109,11 @@ public final class ObsForegroundService extends Service {
     private static volatile String lastState = "<idle>";
     private static volatile int lastActionFlags = 0;
     private static volatile boolean nativeActionReady = false;
+    private static volatile int lifecycleState = LIFECYCLE_NOT_STARTED;
+    private static final Object PENDING_ACTION_LOCK = new Object();
+    private static int pendingQuickAction = 0;
+    private static long pendingQuickActionAtMs = 0L;
+    private static volatile Context savedAppContext = null;
     private static volatile boolean quickActionsEnabled = true;
     private static volatile boolean appInForeground = true;
     private static volatile boolean startPending = false;
@@ -190,6 +211,87 @@ public final class ObsForegroundService extends Service {
         return nativeActionReady;
     }
 
+    public static int getLifecycleState() {
+        return lifecycleState;
+    }
+
+    public static int getLastActionFlags() {
+        return lastActionFlags;
+    }
+
+    public static String getAppLocale() {
+        return appLocale;
+    }
+
+    /**
+     * Transition the 4-state quick-action lifecycle (NOT_STARTED -> INITIALIZING -> READY -> SHUTTING_DOWN).
+     * When entering READY, drains at most one non-expired in-process pending action.
+     * When entering SHUTTING_DOWN, clears any pending action immediately.
+     */
+    public static void setLifecycleState(Context ctx, int state) {
+        if (ctx != null)
+            savedAppContext = ctx.getApplicationContext();
+        final int clamped = (state < LIFECYCLE_NOT_STARTED || state > LIFECYCLE_SHUTTING_DOWN)
+                ? LIFECYCLE_NOT_STARTED
+                : state;
+        int toDispatch = 0;
+        synchronized (PENDING_ACTION_LOCK) {
+            lifecycleState = clamped;
+            if (clamped == LIFECYCLE_SHUTTING_DOWN || clamped == LIFECYCLE_NOT_STARTED) {
+                pendingQuickAction = 0;
+                pendingQuickActionAtMs = 0L;
+            } else if (clamped == LIFECYCLE_READY && pendingQuickAction != 0) {
+                final long age = android.os.SystemClock.elapsedRealtime() - pendingQuickActionAtMs;
+                if (age >= 0L && age <= PENDING_QUICK_ACTION_TTL_MS) {
+                    toDispatch = pendingQuickAction;
+                }
+                pendingQuickAction = 0;
+                pendingQuickActionAtMs = 0L;
+            }
+        }
+        if (savedAppContext != null)
+            ObsBaseTileService.requestAllTilesRefresh(savedAppContext, false);
+        if (toDispatch != 0) {
+            final int action = toDispatch;
+            MAIN_HANDLER.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (lifecycleState == LIFECYCLE_READY)
+                        dispatchQuickAction(action);
+                }
+            });
+        }
+    }
+
+    /**
+     * Queue a single in-process pending quick action while OBS is NOT_STARTED or INITIALIZING.
+     * Overwrites any older queued action to prevent double-triggers from rapid taps.
+     */
+    public static void queuePendingQuickAction(int actionCode, boolean trusted) {
+        if (actionCode == 0)
+            return;
+        synchronized (PENDING_ACTION_LOCK) {
+            if (lifecycleState == LIFECYCLE_SHUTTING_DOWN) {
+                pendingQuickAction = 0;
+                pendingQuickActionAtMs = 0L;
+                return;
+            }
+            pendingQuickAction = actionCode;
+            pendingQuickActionAtMs = android.os.SystemClock.elapsedRealtime();
+            Log.i(TAG, "暂存待执行快捷动作 code=" + actionCode + " trusted=" + trusted
+                    + " lifecycle=" + lifecycleState);
+        }
+    }
+
+    /** Sync output action flags even when the foreground service is idle so Quick Settings tiles stay accurate. */
+    public static void syncQuickTileState(Context ctx, int actionFlags) {
+        if (ctx != null)
+            savedAppContext = ctx.getApplicationContext();
+        lastActionFlags = actionFlags;
+        if (savedAppContext != null)
+            ObsBaseTileService.requestAllTilesRefresh(savedAppContext, false);
+    }
+
     /** 供 C++ 看门狗核查上次 startForeground 是否实际失败或服务已异常退出，避免跳过重试。 */
     public static boolean needsRetry() {
         return lastPromoteFailed || (!startPending && instance == null);
@@ -214,8 +316,9 @@ public final class ObsForegroundService extends Service {
     }
 
     static boolean dispatchQuickAction(int actionCode) {
-        if (!nativeActionReady) {
-            Log.w(TAG, "忽略快捷操作 code=" + actionCode + "：native 回调未就绪");
+        if (!nativeActionReady || lifecycleState != LIFECYCLE_READY) {
+            Log.w(TAG, "忽略快捷操作 code=" + actionCode + "：nativeActionReady=" + nativeActionReady
+                    + " lifecycle=" + lifecycleState);
             return false;
         }
         try {
@@ -238,9 +341,7 @@ public final class ObsForegroundService extends Service {
         return appInForeground;
     }
 
-    static void bringAppToFront(Context ctx) {
-        if (ctx == null || appInForeground)
-            return;
+    static Intent buildBringToFrontIntent(Context ctx) {
         final Context app = ctx.getApplicationContext();
         final Intent open = new Intent(Intent.ACTION_MAIN);
         open.addCategory(Intent.CATEGORY_LAUNCHER);
@@ -249,6 +350,20 @@ public final class ObsForegroundService extends Service {
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return open;
+    }
+
+    public static void bringAppToFront(Context ctx) {
+        if (ctx == null || appInForeground)
+            return;
+        bringAppToFrontForce(ctx);
+    }
+
+    public static void bringAppToFrontForce(Context ctx) {
+        if (ctx == null)
+            return;
+        final Context app = ctx.getApplicationContext();
+        final Intent open = buildBringToFrontIntent(app);
         try {
             app.startActivity(open);
         } catch (Throwable t) {
@@ -317,6 +432,8 @@ public final class ObsForegroundService extends Service {
     public static void setAppLocale(String bcp47Locale) {
         appLocale = bcp47Locale == null ? "" : bcp47Locale.trim();
         ObsFloatingControlsHost.setAppLocale(appLocale);
+        if (savedAppContext != null)
+            ObsBaseTileService.requestAllTilesRefresh(savedAppContext, false);
         final ObsForegroundService svc = instance;
         if (svc != null && svc.nm != null) {
             new Handler(Looper.getMainLooper()).post(new Runnable() {

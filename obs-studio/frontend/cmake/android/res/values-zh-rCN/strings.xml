@@ -32,4 +32,23 @@
     <string name="obs_floating_short_home">主界面</string>
     <string name="obs_shortcut_safe_mode_short">安全模式</string>
     <string name="obs_shortcut_safe_mode_long">以安全模式启动 OBS</string>
+    <string name="obs_shortcut_record_short">快捷录制</string>
+    <string name="obs_shortcut_record_long">打开 OBS 并开始录制</string>
+    <string name="obs_shortcut_stream_short">快捷直播</string>
+    <string name="obs_shortcut_stream_long">打开 OBS 并确认开播</string>
+    <string name="obs_tile_record_label">OBS 录制</string>
+    <string name="obs_tile_stream_label">OBS 直播</string>
+    <string name="obs_tile_replay_label">保存回放</string>
+    <string name="obs_tile_floating_label">OBS 悬浮球</string>
+    <string name="obs_tile_state_ready">就绪</string>
+    <string name="obs_tile_state_recording">录制中</string>
+    <string name="obs_tile_state_paused">已暂停</string>
+    <string name="obs_tile_state_live">直播中</string>
+    <string name="obs_tile_state_replay_ready">点击保存</string>
+    <string name="obs_tile_state_replay_off">未开启</string>
+    <string name="obs_tile_state_on">已开启</string>
+    <string name="obs_tile_state_off">已关闭</string>
+    <string name="obs_tile_state_starting">启动中…</string>
+    <string name="obs_tile_state_stopping">正在退出…</string>
+    <string name="obs_tile_state_tap_to_open">点击启动</string>
 </resources>
