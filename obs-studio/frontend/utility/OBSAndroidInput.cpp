@@ -39,6 +39,8 @@
 #include <QScrollArea>
 #include <QScopedValueRollback>
 #include <QScrollBar>
+#include <QScrollEvent>
+#include <QScrollPrepareEvent>
 #include <QScroller>
 #include <QScrollerProperties>
 #include <QSizeGrip>
@@ -46,10 +48,13 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStyle>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidget>
 #include <QWindow>
 
@@ -656,6 +661,119 @@ static bool isAndroidScrollTargetAllowed(const QWidget *area)
 	return true;
 }
 
+static bool isTabBarVertical(const QTabBar *bar)
+{
+	if (!bar)
+		return false;
+	const QTabBar::Shape s = bar->shape();
+	return s == QTabBar::RoundedWest || s == QTabBar::RoundedEast || s == QTabBar::TriangularWest ||
+	       s == QTabBar::TriangularEast;
+}
+
+static void disableDockTabBarDrag(QTabBar *bar)
+{
+	if (bar && bar->inherits("QMainWindowTabBar") && bar->isMovable())
+		bar->setMovable(false);
+}
+
+static bool tabBarScrollRange(const QTabBar *bar, qreal &posOut, qreal &maxOut, qreal &viewportOut)
+{
+	posOut = 0.0;
+	maxOut = 0.0;
+	viewportOut = 0.0;
+	if (!bar || bar->count() <= 1)
+		return false;
+
+	const bool vertical = isTabBarVertical(bar);
+	int firstStart = 0;
+	int lastEnd = 0;
+	bool found = false;
+	for (int i = 0; i < bar->count(); ++i) {
+		if (!bar->isTabVisible(i))
+			continue;
+		const QRect r = bar->tabRect(i);
+		if (r.isEmpty())
+			continue;
+		const int s = vertical ? r.top() : r.left();
+		const int e = vertical ? r.bottom() : r.right();
+		if (!found) {
+			firstStart = s;
+			lastEnd = e;
+			found = true;
+		} else {
+			firstStart = qMin(firstStart, s);
+			lastEnd = qMax(lastEnd, e);
+		}
+	}
+	if (!found)
+		return false;
+
+	int arrowExtent = 0;
+	for (const QToolButton *btn : bar->findChildren<QToolButton *>(Qt::FindDirectChildrenOnly)) {
+		if (!btn || !btn->isVisibleTo(bar))
+			continue;
+		const Qt::ArrowType at = btn->arrowType();
+		if (at == Qt::LeftArrow || at == Qt::RightArrow || at == Qt::UpArrow || at == Qt::DownArrow)
+			arrowExtent += vertical ? btn->height() : btn->width();
+	}
+
+	const int totalExtent = vertical ? bar->height() : bar->width();
+	const int viewExtent = qMax(1, totalExtent - arrowExtent);
+	const int contentExtent = lastEnd - firstStart + 1;
+	const int maxScroll = qMax(0, contentExtent - viewExtent);
+	if (maxScroll <= 0)
+		return false;
+
+	posOut = static_cast<qreal>(qBound(0, -firstStart, maxScroll));
+	maxOut = static_cast<qreal>(maxScroll);
+	viewportOut = static_cast<qreal>(viewExtent);
+	return true;
+}
+
+static const QPointingDevice *androidTabPixelScrollDevice()
+{
+	static QPointingDevice dev(QStringLiteral("AndroidTabScroll"), 0, QInputDevice::DeviceType::TouchPad,
+				   QPointingDevice::PointerType::Finger,
+				   QInputDevice::Capability::Position | QInputDevice::Capability::PixelScroll, 1, 0);
+	return &dev;
+}
+
+static void applyTabBarScrollDelta(QTabBar *bar, int deltaPx)
+{
+	if (!bar || deltaPx == 0)
+		return;
+	const bool vertical = isTabBarVertical(bar);
+	int d = deltaPx;
+	if (!vertical && bar->layoutDirection() == Qt::RightToLeft)
+		d = -d;
+	const QPoint pixelDelta = vertical ? QPoint(0, d) : QPoint(d, 0);
+	const QPoint angleDelta = vertical ? QPoint(0, d > 0 ? 120 : -120) : QPoint(d > 0 ? 120 : -120, 0);
+	const QPointF center = QRectF(bar->rect()).center();
+	const QPointF globalCenter = bar->mapToGlobal(center);
+	QWheelEvent ev(center, globalCenter, pixelDelta, angleDelta, Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate,
+		       false, Qt::MouseEventSynthesizedByQt, androidTabPixelScrollDevice());
+	QApplication::sendEvent(bar, &ev);
+}
+
+static QScroller *configureFlickScroller(QWidget *target)
+{
+	if (!target)
+		return nullptr;
+	if (QScroller::hasScroller(target))
+		return QScroller::scroller(target);
+
+	QScroller *scroller = QScroller::scroller(target);
+	if (!scroller)
+		return nullptr;
+	QScrollerProperties props = scroller->scrollerProperties();
+	props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.002);
+	props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.0);
+	props.setScrollMetric(QScrollerProperties::HorizontalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
+	props.setScrollMetric(QScrollerProperties::VerticalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
+	scroller->setScrollerProperties(props);
+	return scroller;
+}
+
 static QScroller *flickScrollerForArea(QAbstractScrollArea *area)
 {
 	if (!isAndroidScrollTargetAllowed(area))
@@ -672,16 +790,7 @@ static QScroller *flickScrollerForArea(QAbstractScrollArea *area)
 		itemView->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
 	}
 
-	QScroller *scroller = QScroller::scroller(vp);
-	if (!scroller)
-		return nullptr;
-	QScrollerProperties props = scroller->scrollerProperties();
-	props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.002);
-	props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.0);
-	props.setScrollMetric(QScrollerProperties::HorizontalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
-	props.setScrollMetric(QScrollerProperties::VerticalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
-	scroller->setScrollerProperties(props);
-	return scroller;
+	return configureFlickScroller(vp);
 }
 
 static void fitPopupToSafeArea(QWidget *popup, const QWidget *anchor, int paddingPx, bool clampSize)
@@ -878,6 +987,23 @@ private:
 			return nullptr;
 		if (QWidget *pop = QApplication::activePopupWidget(); pop && !pop->isAncestorOf(leaf) && pop != leaf)
 			return nullptr;
+
+		/* Overflowing QTabBar (including dock tab bars like 混音器 / 转场动画 / 多路推流):
+		 * reuse the exact same single-finger touch scroll guard + QScroller flow instead
+		 * of letting QTabBar start tab dragging on touch move. Leave its ◀/▶ buttons intact. */
+		if (!qobject_cast<QToolButton *>(leaf)) {
+			for (QWidget *cur = leaf; cur; cur = cur->isWindow() ? nullptr : cur->parentWidget()) {
+				auto *bar = qobject_cast<QTabBar *>(cur);
+				if (!bar)
+					continue;
+				disableDockTabBarDrag(bar);
+				qreal pos = 0.0, maxScroll = 0.0, vpW = 0.0;
+				if (isAndroidScrollTargetAllowed(bar) && tabBarScrollRange(bar, pos, maxScroll, vpW))
+					return bar;
+				break;
+			}
+		}
+
 		for (QWidget *cur = leaf; cur; cur = cur->isWindow() ? nullptr : cur->parentWidget()) {
 			auto *area = qobject_cast<QAbstractScrollArea *>(cur->parentWidget());
 			if (!area || area->viewport() != cur)
@@ -971,7 +1097,8 @@ private:
 
 		QAbstractScrollArea *area = nullptr;
 		QWidget *vp = findScrollTarget(widget, &area);
-		if (!area || !vp)
+		auto *tabBar = qobject_cast<QTabBar *>(vp);
+		if (!vp || (!area && !tabBar))
 			return false;
 
 		QScroller *scroller = QScroller::hasScroller(vp) ? QScroller::scroller(vp) : nullptr;
@@ -988,16 +1115,18 @@ private:
 				scroller->stop();
 		}
 
-		if (auto *slider = qobject_cast<QSlider *>(widget); slider && slider->isEnabled()) {
-			const bool canScrollPerp =
-				(slider->orientation() == Qt::Horizontal)
-					? canScrollAxis(area->verticalScrollBar())
-					: canScrollAxis(area->horizontalScrollBar());
-			if (!canScrollPerp) {
-				activeHoldTarget = slider;
-				return false;
+		if (area) {
+			if (auto *slider = qobject_cast<QSlider *>(widget); slider && slider->isEnabled()) {
+				const bool canScrollPerp =
+					(slider->orientation() == Qt::Horizontal)
+						? canScrollAxis(area->verticalScrollBar())
+						: canScrollAxis(area->horizontalScrollBar());
+				if (!canScrollPerp) {
+					activeHoldTarget = slider;
+					return false;
+				}
+				pendingSlider = slider;
 			}
-			pendingSlider = slider;
 		}
 
 		pendingTarget = widget;
@@ -1008,7 +1137,7 @@ private:
 		pressElapsedMs = monotonicClock.elapsed();
 		heldPress = cloneMouseEvent(me);
 		// Keep the press pending in dropdowns so a slow drag cannot start item selection.
-		if (!comboBoxForPopup(area->window()))
+		if (!area || !comboBoxForPopup(area->window()))
 			holdTimer.start(HOLD_DELAY_MS);
 		outResult = true;
 		return true;
@@ -1055,7 +1184,8 @@ private:
 			return true;
 		}
 		if (postHoldTarget) {
-			if (!postHoldViewport || !postHoldArea || QApplication::activePopupWidget()) {
+			if (!postHoldViewport || (!postHoldArea && !qobject_cast<QTabBar *>(postHoldViewport)) ||
+			    QApplication::activePopupWidget()) {
 				postHoldTarget.clear();
 				postHoldArea.clear();
 				postHoldViewport.clear();
@@ -1134,7 +1264,14 @@ private:
 		if (!vp)
 			return false;
 		// Hidden pages and untouched controls do not need a scroller.
-		auto *scroller = flickScrollerForArea(qobject_cast<QAbstractScrollArea *>(vp->parentWidget()));
+		QScroller *scroller = nullptr;
+		if (auto *bar = qobject_cast<QTabBar *>(vp)) {
+			if (!isAndroidScrollTargetAllowed(bar))
+				return false;
+			scroller = configureFlickScroller(bar);
+		} else {
+			scroller = flickScrollerForArea(qobject_cast<QAbstractScrollArea *>(vp->parentWidget()));
+		}
 		if (!scroller)
 			return false;
 		if (!slider) {
@@ -1295,8 +1432,43 @@ protected:
 			break;
 		case QEvent::Polish: {
 			auto *pw = qobject_cast<QWidget *>(watched);
+			if (auto *bar = qobject_cast<QTabBar *>(pw))
+				disableDockTabBarDrag(bar);
 			if (pw && pw->isWindow() && pw != static_cast<OBSApp *>(qApp)->GetMainWindow())
 				clampTopLevelToScreen(pw);
+			break;
+		}
+		case QEvent::ScrollPrepare: {
+			if (auto *bar = qobject_cast<QTabBar *>(watched)) {
+				qreal pos = 0.0, maxScroll = 0.0, vpExtent = 0.0;
+				auto *spe = static_cast<QScrollPrepareEvent *>(ev);
+				if (tabBarScrollRange(bar, pos, maxScroll, vpExtent)) {
+					const bool vertical = isTabBarVertical(bar);
+					spe->setViewportSize(vertical ? QSizeF(bar->width(), vpExtent)
+								      : QSizeF(vpExtent, bar->height()));
+					spe->setContentPosRange(vertical ? QRectF(0.0, 0.0, 0.0, maxScroll)
+									 : QRectF(0.0, 0.0, maxScroll, 0.0));
+					spe->setContentPos(vertical ? QPointF(0.0, pos) : QPointF(pos, 0.0));
+					spe->accept();
+					return true;
+				}
+			}
+			break;
+		}
+		case QEvent::Scroll: {
+			if (auto *bar = qobject_cast<QTabBar *>(watched)) {
+				qreal curPos = 0.0, maxScroll = 0.0, vpExtent = 0.0;
+				if (tabBarScrollRange(bar, curPos, maxScroll, vpExtent)) {
+					auto *se = static_cast<QScrollEvent *>(ev);
+					const bool vertical = isTabBarVertical(bar);
+					const qreal targetPos = vertical ? se->contentPos().y() : se->contentPos().x();
+					const int delta = qRound(curPos - targetPos);
+					if (delta != 0)
+						applyTabBarScrollDelta(bar, delta);
+					se->accept();
+					return true;
+				}
+			}
 			break;
 		}
 		case QEvent::Show:
@@ -1304,6 +1476,10 @@ protected:
 		case QEvent::Close:
 		case QEvent::Expose: {
 			QWidget *pw = static_cast<QWidget *>(watched);
+			if (ev->type() == QEvent::Show) {
+				if (auto *bar = qobject_cast<QTabBar *>(pw))
+					disableDockTabBarDrag(bar);
+			}
 			if (longPressMenuShown && ev->type() == QEvent::Show && qobject_cast<QMenu *>(pw))
 				*longPressMenuShown = true;
 			if (ev->type() == QEvent::Show && qobject_cast<QScrollArea *>(pw)) {
