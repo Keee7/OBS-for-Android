@@ -461,16 +461,18 @@ def main():
     parser.add_argument("--ndk-dir", type=Path, help="Optional explicit Android NDK directory")
     parser.add_argument("--deps-include-dir", type=Path, help="Optional android-deps include dir containing simde/")
     parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6120-review")
+    parser.add_argument("--skip-abi-check", action="store_true", help="Skip running verify-android-plugin-abi.py (when already run separately)")
     parser.add_argument("--device", help="ADB serial to run arm64-v8a C++ Store+Validator tests on-device")
     args = parser.parse_args()
 
-    # 1. Run ABI baseline verification
-    abi_cmd = [sys.executable, str(VERIFY_ABI_SCRIPT), "--build-dir", str(args.build_dir)]
-    if args.ndk_dir:
-        abi_cmd.extend(["--ndk-dir", str(args.ndk_dir)])
-    if args.deps_include_dir:
-        abi_cmd.extend(["--deps-include-dir", str(args.deps_include_dir)])
-    subprocess.run(abi_cmd, check=True)
+    # 1. Run ABI baseline verification unless caller already ran it (e.g. with --apk).
+    if not args.skip_abi_check:
+        abi_cmd = [sys.executable, str(VERIFY_ABI_SCRIPT), "--build-dir", str(args.build_dir)]
+        if args.ndk_dir:
+            abi_cmd.extend(["--ndk-dir", str(args.ndk_dir)])
+        if args.deps_include_dir:
+            abi_cmd.extend(["--deps-include-dir", str(args.deps_include_dir)])
+        subprocess.run(abi_cmd, check=True)
 
     ndk_dir = args.ndk_dir if (args.ndk_dir and args.ndk_dir.is_dir()) else find_ndk_dir(args.tools_root)
     host = "windows-x86_64" if os.name == "nt" else "linux-x86_64"

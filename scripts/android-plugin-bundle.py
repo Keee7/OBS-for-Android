@@ -8,9 +8,10 @@ from zipfile import ZipFile
 
 ASSETS = 'assets/obs-plugins/'
 NAME = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*[.]so')
-REQUIRED = {'android-browser.so', 'android-mediacodec.so', 'android-capture.so',
-            'frontend-tools.so', 'obs-ffmpeg.so', 'obs-libfdk.so', 'obs-outputs.so',
-            'obs-websocket.so', 'obs-x264.so'}
+REQUIRED = {'android-browser.so', 'android-camera.so', 'android-capture.so',
+            'android-mediacodec.so', 'android-ndi.so', 'android-screen.so',
+            'frontend-tools.so', 'obs-ffmpeg.so', 'obs-libfdk.so',
+            'obs-outputs.so', 'obs-websocket.so', 'obs-x264.so'}
 
 
 def describe(name, stream):
@@ -44,20 +45,25 @@ def generate(directory):
     (directory / 'MANIFEST').write_bytes(''.join(entries).encode('ascii'))
 
 
+def verify_zip(package: ZipFile) -> int:
+    assets = [n for n in package.namelist() if n.startswith(ASSETS)]
+    if len(assets) != len(set(assets)):
+        raise ValueError('Duplicate bundled plugin entries in APK')
+    plugins = sorted(n for n in assets if n.endswith('.so'))
+    check_required(n.removeprefix(ASSETS) for n in plugins)
+    entries = []
+    for plugin in plugins:
+        with package.open(plugin) as stream:
+            entries.append(describe(plugin.removeprefix(ASSETS), stream))
+    if package.read(ASSETS + 'MANIFEST') != ''.join(entries).encode('ascii'):
+        raise ValueError('Bundled plugin manifest does not match APK contents')
+    return len(plugins)
+
+
 def verify(apk):
     with ZipFile(apk) as package:
-        assets = [n for n in package.namelist() if n.startswith(ASSETS)]
-        if len(assets) != len(set(assets)):
-            raise ValueError('Duplicate bundled plugin entries in APK')
-        plugins = sorted(n for n in assets if n.endswith('.so'))
-        check_required(n.removeprefix(ASSETS) for n in plugins)
-        entries = []
-        for plugin in plugins:
-            with package.open(plugin) as stream:
-                entries.append(describe(plugin.removeprefix(ASSETS), stream))
-        if package.read(ASSETS + 'MANIFEST') != ''.join(entries).encode('ascii'):
-            raise ValueError('Bundled plugin manifest does not match APK contents')
-    print(f'PASS: verified {len(plugins)} bundled Android plugins')
+        count = verify_zip(package)
+    print(f'PASS: verified {count} bundled Android plugins')
 
 
 def main():

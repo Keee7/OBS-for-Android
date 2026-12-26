@@ -243,8 +243,6 @@ def package_apk(args: argparse.Namespace) -> Path:
 
     unsigned_apk = locate_unsigned_apk(android_build, apk_placeholder)
     if args.verify_unsigned or args.require_whip or args.require_nondebuggable:
-        _run([sys.executable, str(scripts_dir / "qt-android-ime" / "verify-runtime-apk.py"), str(unsigned_apk)])
-        _run([sys.executable, str(scripts_dir / "android-plugin-bundle.py"), "verify", str(unsigned_apk)])
         verify_cmd = [
             sys.executable,
             str(scripts_dir / "verify-android-apk.py"),

@@ -447,12 +447,6 @@ if ($Action -in @('package','all')) {
             '--readelf', "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe",
             '--require-whip', '--require-nondebuggable')
         Invoke-BuildTool $python $verifyArgs 'strict-apk-check.log'
-        Invoke-BuildTool $python @("$PSScriptRoot/qt-android-ime/verify-runtime-apk.py", $signed) 'qt-runtime-apk-check.log'
-        Invoke-BuildTool $python @("$PSScriptRoot/android-plugin-bundle.py", 'verify', $signed) 'plugin-bundle-apk.log'
-        $touchVerifyScript = Join-Path $PSScriptRoot 'verify-android-touch.py'
-        if (Test-Path -LiteralPath $touchVerifyScript -PathType Leaf) {
-            Invoke-BuildTool $python @($touchVerifyScript, '--apk', $signed) 'android-touch-check.log'
-        }
     }
     Get-FileHash -Algorithm SHA256 -LiteralPath $signed
     Write-Host "Test APK: $signed"

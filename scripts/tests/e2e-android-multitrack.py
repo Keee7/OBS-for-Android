@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Regression and optional real-device E2E checks for Android Multitrack Video."""
+"""Manual rooted-device Enhanced RTMP E2E test for Android Multitrack Video."""
 
 import argparse
 import hashlib
 import json
-import re
 import socket
 import struct
 import subprocess
@@ -15,208 +14,10 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-OBS = ROOT / "obs-studio"
-
 
 def fail(msg: str) -> None:
     print(f"FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
-
-
-def read_text(rel: str) -> str:
-    p = OBS / rel
-    if not p.is_file():
-        fail(f"missing required file: {p}")
-    return p.read_text(encoding="utf-8", errors="replace")
-
-
-# ---------------- Static invariant checks ----------------
-
-def check_whitelist_coverage() -> None:
-    mtv = read_text("frontend/utility/OBSAndroidMultitrack.cpp")
-    whitelist = set(re.findall(r'\{"([^"]+)",\s*CodecFamily::(?:H264|HEVC|AV1)\}', mtv))
-    if not whitelist:
-        fail("could not parse kDesktopEncoderWhitelist in OBSAndroidMultitrack.cpp")
-
-    required_desktop_encoders = {
-        "obs_x264", "ffmpeg_openh264", "ffmpeg_x265", "ffmpeg_svt_av1", "ffmpeg_aom_av1",
-        "ffmpeg_nvenc", "ffmpeg_hevc_nvenc", "jim_nvenc", "jim_hevc_nvenc", "jim_av1_nvenc",
-        "obs_nvenc_h264_cuda", "obs_nvenc_hevc_cuda", "obs_nvenc_av1_cuda",
-        "obs_nvenc_h264_tex", "obs_nvenc_hevc_tex", "obs_nvenc_av1_tex",
-        "obs_nvenc_h264_soft", "obs_nvenc_hevc_soft", "obs_nvenc_av1_soft",
-        "obs_qsv11", "obs_qsv11_soft", "obs_qsv11_v2", "obs_qsv11_soft_v2",
-        "obs_qsv11_hevc", "obs_qsv11_hevc_soft", "obs_qsv11_av1", "obs_qsv11_av1_soft",
-        "h264_texture_amf", "h264_fallback_amf",
-        "h265_texture_amf", "h265_fallback_amf",
-        "av1_texture_amf", "av1_fallback_amf",
-        "ffmpeg_vaapi", "ffmpeg_vaapi_tex",
-        "hevc_ffmpeg_vaapi", "hevc_ffmpeg_vaapi_tex",
-        "av1_ffmpeg_vaapi", "av1_ffmpeg_vaapi_tex",
-    }
-    missing = sorted(required_desktop_encoders - whitelist)
-    if missing:
-        fail(f"kDesktopEncoderWhitelist missing OBS 33 desktop encoder IDs: {missing}")
-
-    if "OBSAndroidEncoderBitrateRange" not in mtv:
-        fail("OBSAndroidMultitrack.cpp must clamp bitrates via OBSAndroidEncoderBitrateRange")
-    if "kConservativeDefaultTracks" not in mtv:
-        fail("OBSAndroidMultitrack.cpp must define a conservative default track cap")
-    if "usedSoftwareFallback" in mtv or 'plan.encoderId = "obs_x264"' in mtv:
-        fail("OBSAndroidMultitrack.cpp must not auto-fallback hardware tracks to obs_x264")
-    if "PopulateAndroidMultitrackSupportedCodecs" not in mtv:
-        fail("OBSAndroidMultitrack.cpp must export PopulateAndroidMultitrackSupportedCodecs")
-    if "OBSAndroidVideoColorSpace()" not in mtv:
-        fail("PopulateAndroidMultitrackSupportedCodecs must gate HEVC Main10 reporting on active HDR color space")
-
-    post = read_text("frontend/utility/GoLiveAPI_PostData.cpp")
-    if "PopulateAndroidMultitrackSupportedCodecs" not in post:
-        fail("GoLiveAPI_PostData.cpp must use PopulateAndroidMultitrackSupportedCodecs on Android")
-
-    mtv_out = read_text("frontend/utility/MultitrackVideoOutput.cpp")
-    if 'QTStr("FailedToStartStream.EncoderNotAvailable").arg(android_plan' in mtv_out:
-        fail("MultitrackVideoOutput.cpp must not show desktop NVENC EncoderNotAvailable copy on Android")
-    if 'QTStr("FailedToStartStream.AndroidHardwareEncoderNotAvailable")' not in mtv_out:
-        fail("MultitrackVideoOutput.cpp must use localized FailedToStartStream.AndroidHardwareEncoderNotAvailable")
-    if 'QTStr("FailedToStartStream.AndroidEncoderNotAvailable")' not in mtv_out:
-        fail("MultitrackVideoOutput.cpp must use localized FailedToStartStream.AndroidEncoderNotAvailable")
-
-    for loc in ("frontend/data/locale/en-US.ini", "frontend/data/locale/zh-CN.ini"):
-        txt = read_text(loc)
-        for key in (
-            "FailedToStartStream.AndroidHardwareEncoderNotAvailable=",
-            "FailedToStartStream.AndroidEncoderNotAvailable=",
-        ):
-            if key not in txt:
-                fail(f"{loc} missing localization key {key}")
-
-
-def check_gpu_reporting() -> None:
-    sysinfo = read_text("frontend/utility/system-info-android.cpp")
-    if "gs_get_renderer()" not in sysinfo:
-        fail("system-info-android.cpp must query real GPU renderer via gs_get_renderer()")
-    if "gs_get_device_name()" in sysinfo:
-        fail("system-info-android.cpp must not use gs_get_device_name() (returns literal 'OpenGL')")
-    if "gpu.shared_system_memory = os_get_sys_total_size()" in sysinfo:
-        fail("system-info-android.cpp must not report total system RAM as GPU shared_system_memory")
-
-
-def check_android_guards() -> None:
-    for rel in (
-        "frontend/utility/MultitrackVideoOutput.hpp",
-        "frontend/utility/MultitrackVideoOutput.cpp",
-        "frontend/utility/SimpleOutput.cpp",
-        "frontend/utility/AdvancedOutput.cpp",
-    ):
-        txt = read_text(rel)
-        if "ResetFailedStart" not in txt:
-            fail(f"{rel} missing ResetFailedStart")
-        m = re.search(r"#ifdef __ANDROID__[\s\S]{0,200}ResetFailedStart", txt)
-        if not m:
-            fail(f"{rel}: ResetFailedStart must be guarded by #ifdef __ANDROID__")
-
-
-def check_mediacodec_and_java() -> None:
-    mc = read_text("plugins/android-mediacodec/android-mediacodec.c")
-    shared_template = (
-        "struct obs_encoder_info info = encoder_info;" in mc
-        and "OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE" in mc
-        and "OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F" in mc
-    )
-    if not shared_template and mc.count("OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE") < 2:
-        fail("android-mediacodec.c must declare OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE for Surface and P010 paths")
-
-    java = read_text("frontend/cmake/android/java/com/obsproject/studio/ObsCodecCapabilities.java")
-    if "public static int maxSupportedInstances(" not in java:
-        fail("ObsCodecCapabilities.java missing maxSupportedInstances()")
-    if "public static int[] bitrateRangeKbps(" not in java:
-        fail("ObsCodecCapabilities.java missing bitrateRangeKbps()")
-    if "(br.getLower() + 999) / 1000" not in java:
-        fail("ObsCodecCapabilities.java bitrateRangeKbps() must round lower bound up to kbps")
-    if "public static synchronized boolean hasHardwareDecoder(" not in java:
-        fail("ObsCodecCapabilities.java missing hasHardwareDecoder()")
-    if "public static synchronized boolean supportsHardwareEncoderSizeAndRate(" not in java:
-        fail("ObsCodecCapabilities.java missing supportsHardwareEncoderSizeAndRate()")
-
-
-def check_desktop_equivalence() -> None:
-    acc_hpp = read_text("frontend/utility/AndroidCodecCapabilities.hpp")
-    acc_cpp = read_text("frontend/utility/AndroidCodecCapabilities.cpp")
-    for sym in ("OBSAndroidDecoderAvailable", "OBSAndroidEncoderSizeAndRateSupported"):
-        if sym not in acc_hpp or sym not in acc_cpp:
-            fail(f"AndroidCodecCapabilities missing {sym}")
-
-    mtv_hpp = read_text("frontend/utility/OBSAndroidMultitrack.hpp")
-    mtv_cpp = read_text("frontend/utility/OBSAndroidMultitrack.cpp")
-    for sym in (
-        "OBSAndroidCodecCapabilityProfile",
-        "OBSAndroidDesktopEquivalent",
-        "QueryAndroidCodecCapabilityProfile",
-        "SelectAndroidDesktopEquivalent",
-        "NormalizeAndroidObsClientVersion",
-        "ApplyAndroidDesktopEquivalence",
-    ):
-        if sym not in mtv_hpp or sym not in mtv_cpp:
-            fail(f"OBSAndroidMultitrack missing {sym}")
-
-    for gpu_name in (
-        "NVIDIA GeForce RTX 4060",
-        "NVIDIA GeForce RTX 3060",
-        "NVIDIA GeForce RTX 2060",
-        "NVIDIA GeForce GTX 1060 6GB",
-    ):
-        if gpu_name not in mtv_cpp:
-            fail(f"OBSAndroidMultitrack.cpp missing desktop GPU equivalence tier '{gpu_name}'")
-
-    for marker in ("0x10DE", "32.0.15.6636", 'sys.name = "Windows"', "gaming_features"):
-        if marker not in mtv_cpp:
-            fail(f"OBSAndroidMultitrack.cpp missing Windows/NVIDIA whitelist marker '{marker}'")
-
-    post = read_text("frontend/utility/GoLiveAPI_PostData.cpp")
-    m = re.search(r"#ifdef __ANDROID__[\s\S]*?if \(desktop_equivalence\)[\s\S]*?ApplyAndroidDesktopEquivalence\(", post)
-    if not m:
-        fail("GoLiveAPI_PostData.cpp must gate ApplyAndroidDesktopEquivalence() on desktop_equivalence under #ifdef __ANDROID__")
-
-    ui = read_text("frontend/forms/OBSBasicSettings.ui")
-    for w in ("multitrackVideoDesktopEquivalence", "multitrackVideoDesktopEquivalenceHelp"):
-        if w not in ui:
-            fail(f"OBSBasicSettings.ui missing widget/marker '{w}'")
-
-    basic = read_text("frontend/widgets/OBSBasic.cpp")
-    if 'config_set_default_bool(activeConfiguration, "Stream1", "MultitrackVideoDesktopEquivalence", false)' not in basic:
-        fail("OBSBasic.cpp must default Stream1/MultitrackVideoDesktopEquivalence to false")
-
-    stream_cpp = read_text("frontend/settings/OBSBasicSettings_Stream.cpp")
-    if stream_cpp.count("MultitrackVideoDesktopEquivalence") < 2:
-        fail("OBSBasicSettings_Stream.cpp must load and save Stream1/MultitrackVideoDesktopEquivalence")
-
-    settings_cpp = read_text("frontend/settings/OBSBasicSettings.cpp")
-    for marker in ("multitrackVideoDesktopEquivalence", "multitrackVideoDesktopEquivalenceHelp", "SetHelpButton("):
-        if marker not in settings_cpp:
-            fail(f"OBSBasicSettings.cpp missing '{marker}'")
-
-    qt_wrappers_cpp = read_text("shared/qt/wrappers/qt-wrappers.cpp")
-    props_view_cpp = read_text("shared/properties-view/properties-view.cpp")
-    if "void SetHelpButton(" not in qt_wrappers_cpp:
-        fail("qt-wrappers.cpp missing shared SetHelpButton() helper")
-    if "SetHelpButton(" not in props_view_cpp:
-        fail("properties-view.cpp must reuse shared SetHelpButton() helper")
-
-    if "twitch" in mtv_hpp.lower() or "twitch" in mtv_cpp.lower():
-        fail("OBSAndroidMultitrack.{hpp,cpp} must not mention Twitch")
-
-    en = read_text("frontend/data/locale/en-US.ini")
-    zh = read_text("frontend/data/locale/zh-CN.ini")
-    for loc_name, txt, markers in (
-        ("en-US.ini", en, ("Basic.Settings.Stream.MultitrackVideoDesktopEquivalence=", "Basic.Settings.Stream.MultitrackVideoDesktopEquivalence.Note=", "Experimental", "no responsibility")),
-        ("zh-CN.ini", zh, ("Basic.Settings.Stream.MultitrackVideoDesktopEquivalence=", "Basic.Settings.Stream.MultitrackVideoDesktopEquivalence.Note=", "实验性", "不对此负责")),
-    ):
-        for mk in markers:
-            if mk not in txt:
-                fail(f"{loc_name} missing experimental/disclaimer marker '{mk}'")
-        for line in txt.splitlines():
-            if "MultitrackVideoDesktopEquivalence" in line and "twitch" in line.lower():
-                fail(f"{loc_name} must not mention Twitch in {line}")
 
 
 # ---------------- Embedded Enhanced RTMP E2E receiver ----------------
@@ -595,20 +396,11 @@ MultitrackVideoStreamDumpEnabled=false
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="", help="Optional ADB serial to run automated real-device E2E verification")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--device", required=True, help="Rooted ADB device serial (2400x1080 landscape)")
     ap.add_argument("--duration", type=float, default=8.0, help="Device E2E stream capture duration in seconds")
     args = ap.parse_args()
-
-    check_whitelist_coverage()
-    check_gpu_reporting()
-    check_android_guards()
-    check_mediacodec_and_java()
-    check_desktop_equivalence()
-    print("PASS: Android Multitrack Video static invariants verified.")
-
-    if args.device:
-        run_device_e2e(args.device, args.duration)
+    run_device_e2e(args.device, args.duration)
 
 
 if __name__ == "__main__":

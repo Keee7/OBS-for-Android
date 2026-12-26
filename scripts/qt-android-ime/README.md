@@ -40,7 +40,7 @@ The Android build also compiles the Qt 6.12.0 platform plugin from a SHA-256-pin
 * `qt-6.12.0-backingstore.patch`: enables partial-damage RHI backingstore updates on Android.
 * `qt-6.12.0-deadlock-protector.patch`: replaces blocking `AndroidDeadlockProtector` + `Qt::BlockingQueuedConnection` calls in `QAndroidInputContext::runOnQtThread()`, `QAndroidPlatformDrag::handleDragEvent()`, and `handleLocationChanged` with bounded queued dispatch so IME/drag callbacks on the Android UI thread never trigger `eglSurface()` `qFatal` aborts or UI↔Qt deadlocks.
 
-Packaging replaces the staged plugin alongside the jar, and `verify-runtime-apk.py` checks that every runtime patch marker is present in the final APK.
+Packaging replaces the staged plugin alongside the jar, and `scripts/verify-android-apk.py` checks that every runtime patch marker is present in the final APK.
 
 Set `OBS_ANDROID_IME_DIAGNOSTICS=1` or start OBS with `--android-ime-diagnostics` to log focus and cursor geometry without recording typed text.
 
@@ -82,6 +82,6 @@ Android 构建也会从校验过 SHA-256 的源码包编译 Qt 6.12.0 平台插�
 * `qt-6.12.0-backingstore.patch`：为 Android RHI 后端启用局部脏区更新。
 * `qt-6.12.0-deadlock-protector.patch`：将 `QAndroidInputContext::runOnQtThread()`、`QAndroidPlatformDrag::handleDragEvent()` 与 `handleLocationChanged` 中的 `AndroidDeadlockProtector` + 无界 `BlockingQueuedConnection` 替换为有界队列派发，避免软键盘或拖拽回调与 `eglSurface()` 撞锁触发 `qFatal` 闪退或 UI/Qt 线程互锁。
 
-打包时会一并替换暂存的插件，并由 `verify-runtime-apk.py` 核验所有运行时补丁标记均已打入最终 APK。
+打包时会一并替换暂存的插件，并由 `scripts/verify-android-apk.py` 核验所有运行时补丁标记均已打入最终 APK。
 
 设置 `OBS_ANDROID_IME_DIAGNOSTICS=1` 或用 `--android-ime-diagnostics` 启动 OBS，可记录焦点和光标位置，日志不含输入的文字。

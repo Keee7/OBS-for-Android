@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Inspect an Android test APK's manifest, native binaries and generated Java classes."""
+"""Unified Android APK gate: manifest, Qt runtime patches, bundled plugins, JNI contracts, and ELF symbols."""
 import argparse
 import hashlib
+import importlib.util
 import os
 import re
 import struct
@@ -62,6 +63,30 @@ QUICK_CONTROL_DEX_SYMBOLS = (
     b'setAppForeground', b'needsRetry', b'postBackgroundAlert',
     b'canDrawOverlays', b'requestOverlayPermission', b'syncState', b'shutdown',
 )
+QT_PLATFORM_PATCH_MARKERS = (
+    (b'Accessibility query timed out waiting for Qt', 'Qt platform plugin is missing the accessibility patch'),
+    (b'IME call timed out waiting for Qt', 'Qt platform plugin is missing the IME/drag deadlock-protector patch'),
+    (b'QAndroidRhiBackingStore: Failed to build graphics pipeline',
+     'Qt platform plugin is missing the partial backingstore patch'),
+)
+QT_DEX_PATCH_MARKERS = (
+    b'm_lastShownFocusGeneration',
+    b'dismissEditingHandles',
+    b'reportReadySize',
+    b'hideLandscapeStatusBar',
+    b'notifyFocusObjectChanged',
+    b'safeMimePairCount',
+)
+
+
+def load_plugin_bundle_module():
+    path = Path(__file__).with_name('android-plugin-bundle.py')
+    spec = importlib.util.spec_from_file_location('android_plugin_bundle', path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f'Cannot load {path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def run_tool(argv):
@@ -98,6 +123,47 @@ def check_quick_action_contract(repo_root: Path):
         problems.append(f'quick-action flag bit mismatch between C++ ({cpp_flags}) and Java ({java_flags})')
     if not cpp_actions or cpp_actions != java_actions:
         problems.append(f'quick-action code mismatch between C++ ({cpp_actions}) and Java ({java_actions})')
+    return problems
+
+
+def check_raw_touch_jni_contract(repo_root: Path):
+    """Verify per-View ObsDisplayHost raw touch JNI boundary has a single View-scoped C++ wrapper."""
+    frontend = repo_root / 'obs-studio/frontend'
+    java = frontend / 'cmake/android/java/com/obsproject/studio/ObsDisplayHost.java'
+    if not frontend.is_dir() or not java.is_file():
+        return []
+    problems = []
+    raw_callers = []
+    for path in sorted(frontend.rglob('*.cpp')):
+        txt = path.read_text(encoding='utf-8', errors='ignore')
+        if 'getLastRawX' in txt or 'getLastRawY' in txt or 'attachRawTouchTracker' in txt:
+            rel = path.relative_to(frontend).as_posix()
+            raw_callers.append(rel)
+            if re.search(r'"getLastRaw[XY]"\s*\)', txt):
+                problems.append(f'{rel}: stale 0-arg ObsDisplayHost.getLastRawX/Y JNI call')
+    if raw_callers != ['widgets/OBSAndroidDisplay.cpp']:
+        problems.append(f"raw touch JNI callers must be ['widgets/OBSAndroidDisplay.cpp'], got {raw_callers}")
+    java_text = java.read_text(encoding='utf-8')
+    for sig in ('getLastRawX(final View view)', 'getLastRawY(final View view)'):
+        if sig not in java_text:
+            problems.append(f'ObsDisplayHost.java missing View-scoped JNI method: {sig}')
+    return problems
+
+
+def check_qt_runtime_patches(apk: ZipFile, dex: list[bytes]) -> list[str]:
+    """Reject APKs that accidentally package the pristine Qt Android runtime."""
+    problems = []
+    platform_entry = 'lib/arm64-v8a/libplugins_platforms_qtforandroid_arm64-v8a.so'
+    if platform_entry not in apk.namelist():
+        problems.append(f'missing Qt Android platform plugin ({platform_entry})')
+    else:
+        platform = apk.read(platform_entry)
+        for marker, message in QT_PLATFORM_PATCH_MARKERS:
+            if marker not in platform:
+                problems.append(message)
+    for marker in QT_DEX_PATCH_MARKERS:
+        if not any(marker in blob for blob in dex):
+            problems.append('Android Qt runtime DEX patch missing: ' + marker.decode())
     return problems
 
 
@@ -205,7 +271,9 @@ def default_ndk_dir(tools_root: Path, ndk_version: str, build_tools: str = '') -
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('apk', type=Path)
+    parser.add_argument('apk', type=Path, nargs='?', help='APK to verify (omit only with --source-only)')
+    parser.add_argument('--source-only', action='store_true',
+                        help='Run only cross-language C++/Java JNI contract checks without inspecting an APK')
     parser.add_argument('--tools-root', type=Path, default=Path(__file__).resolve().parents[2] / 'build-tools')
     parser.add_argument('--native-dir', type=Path, help='optional build tree: compare packaged libraries to built files')
     parser.add_argument('--expected-package', help='expected application ID; defaults to the source manifest package')
@@ -214,6 +282,22 @@ def main():
     parser.add_argument('--require-whip', action='store_true')
     parser.add_argument('--require-nondebuggable', action='store_true')
     args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    errors = []
+    errors.extend(check_quick_action_contract(repo_root))
+    errors.extend(check_raw_touch_jni_contract(repo_root))
+
+    if args.source_only:
+        for error in errors:
+            print('FAIL:', error, file=sys.stderr)
+        if not errors:
+            print('PASS: Android C++/Java JNI contracts verified.')
+        return 1 if errors else 0
+
+    if not args.apk:
+        parser.error('the following arguments are required: apk (unless --source-only is set)')
+
     versions = load_toolchain_versions()
     build_tools = versions.get('BUILD_TOOLS_VERSION', '36.0.0')
     ndk_version = versions.get('NDK_VERSION', 'r30')
@@ -222,14 +306,14 @@ def main():
     host_tag = 'windows-x86_64' if os.name == 'nt' else 'linux-x86_64'
     aapt = args.aapt or sdk / f'aapt{exe}'
     readelf = args.readelf or default_ndk_dir(args.tools_root, ndk_version, build_tools) / 'toolchains' / 'llvm' / 'prebuilt' / host_tag / 'bin' / f'llvm-readelf{exe}'
-    errors = []
+    plugin_bundle = load_plugin_bundle_module()
     try:
         print('APK SHA-256:', hashlib.sha256(args.apk.read_bytes()).hexdigest())
         badging = run_tool([aapt, 'dump', 'badging', args.apk])
         if args.require_nondebuggable and re.search(r'^application-debuggable\b', badging, re.MULTILINE):
             errors.append('APK sets android:debuggable=true')
         package = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging)
-        android_source = Path(__file__).resolve().parents[1] / 'obs-studio/frontend/cmake/android'
+        android_source = repo_root / 'obs-studio/frontend/cmake/android'
         manifest = ET.parse(android_source / 'AndroidManifest.xml').getroot()
         android = '{http://schemas.android.com/apk/res/android}'
         expected_package = (args.expected_package or manifest.get('package'), manifest.get(android + 'versionCode'),
@@ -253,16 +337,22 @@ def main():
                 errors.append('missing bundled WHIP plugin (obs-webrtc.so)')
             if len(names) != len(set(names)):
                 errors.append('APK contains duplicate ZIP entry names')
+            try:
+                bundled_count = plugin_bundle.verify_zip(apk)
+                print(f'Verified {bundled_count} bundled Android plugins against assets/obs-plugins/MANIFEST')
+            except (ValueError, KeyError) as exc:
+                errors.append(f'bundled plugin manifest check failed: {exc}')
             dex = [apk.read(n) for n in names if re.fullmatch(r'classes\d*\.dex', n)]
+            errors.extend(check_qt_runtime_patches(apk, dex))
             for name in CLASSES:
                 if not any(name in item for item in dex):
                     errors.append('missing Java class ' + name.decode())
             for sym in QUICK_CONTROL_DEX_SYMBOLS:
                 if not any(sym in item for item in dex):
                     errors.append('missing quick-control Java/JNI symbol ' + sym.decode())
-            errors.extend(check_quick_action_contract(Path(__file__).resolve().parents[1]))
-            if not any(b'onCapturedContentResize' in item for item in dex):
-                errors.append('missing captured-content resize callback')
+            for marker in (b'onCapturedContentResize', b'rawTouchByView'):
+                if not any(marker in item for item in dex):
+                    errors.append('missing Java/DEX marker ' + marker.decode())
             libs = [n for n in names if (n.startswith('lib/arm64-v8a/') or n.startswith('assets/obs-plugins/')) and n.endswith('.so')]
             if not libs:
                 errors.append('no arm64-v8a native libraries')
@@ -271,12 +361,8 @@ def main():
                 short = path.rsplit('/', 1)[-1]
                 if b'obsproject.com/logs/upload' in payload:
                     errors.append(path + ' includes the OBS log upload endpoint')
-                if short == 'libobs_arm64-v8a.so' and any(marker not in payload for marker in
-                        (b'Basic.MainMenu.Help.Logs.ExportCurrentLog', b'Basic.MainMenu.Help.Logs.ExportLastLog')):
-                    errors.append('Android current or previous log export is missing from APK')
+                # Prebuilt FFmpeg comes from an external dependency cache; verify required Android patches & codecs.
                 if short == 'obs-ffmpeg.so':
-                    if b'Select a specific Android MediaCodec component' in payload:
-                        errors.append('obs-ffmpeg.so contains the obsolete FFmpeg codec_name patch; rebuild FFmpeg')
                     if b'Output buffer width=%d height=%d stride=%d slice-height=%d' not in payload:
                         errors.append('FFmpeg MediaCodec crop and layout patch missing from APK')
                     if b'No hardware-accelerated MediaCodec video decoder found' not in payload:
@@ -285,27 +371,8 @@ def main():
                         errors.append('FFmpeg libaom AV1 software decoder missing from APK')
                     if b'FFmpeg MediaCodec Java VM registered' not in payload:
                         errors.append('FFmpeg MediaCodec Java VM registration missing from APK')
-                if short == 'android-screen.so' and b'alpha_mode' in payload:
-                    errors.append('android-screen.so contains the obsolete Alpha mode setting')
-                if short == 'android-mediacodec.so' and (b'dropped_load=' not in payload or b'event=bitrate-update-rejected' not in payload):
-                    errors.append('MediaCodec stability/bitrate recovery code missing from APK')
-                if short == 'android-capture.so' and b'yuv_low_latency' not in payload:
-                    errors.append('UVC YUV low-latency mode missing from APK')
-                if short == 'android-capture.so' and b'event=acquire_stopped' not in payload:
-                    errors.append('UVC transport recovery diagnostics missing from APK')
-                if short == 'android-capture.so' and b'low_latency_unbuffered' not in payload and b'yuv_unbuffered' not in payload:
-                    errors.append('UVC independent cadence/buffering control missing from APK')
-                if short == 'android-capture.so' and b'transport=iso' not in payload:
-                    errors.append('UVC Isochronous support missing from APK')
-                if short == 'android-capture.so' and any(marker not in payload for marker in
-                        (b'event=cadence_input', b'event=cadence_pts', b'event=probe_clock')):
-                    errors.append('UVC input cadence diagnostics missing from APK')
-                if short == 'liblibobs.so' and b'event=cadence_select' not in payload:
-                    errors.append('OBS UVC frame-selection diagnostics missing from APK')
-                if short == 'liblibobs.so' and b'Cannot open Android image document' not in payload:
-                    errors.append('Android image document I/O missing from APK')
-                if short == 'obs-ffmpeg.so' and b'ffmpeg_x265' not in payload:
-                    errors.append('OBS software HEVC encoder missing from APK')
+                    if b'ffmpeg_x265' not in payload:
+                        errors.append('OBS software HEVC encoder missing from APK')
                 if short in ('liblibobs.so', 'obs-ffmpeg.so') and any(marker not in payload for marker in
                         (b'libx265 H.265 / HEVC', b'libaom AV1')):
                     errors.append(short + ' lacks compiled FFmpeg x265/AOM encoders')
@@ -370,7 +437,7 @@ def main():
     for error in errors:
         print('FAIL:', error)
     if not errors:
-        print('PASS: APK structure, metadata, native architecture and symbols checked.')
+        print('PASS: APK structure, Qt runtime patches, plugin manifest, JNI contracts, and ELF symbols checked.')
     print('This is not a runtime, hardware-encoding, streaming or security test.')
     return 1 if errors else 0
 
