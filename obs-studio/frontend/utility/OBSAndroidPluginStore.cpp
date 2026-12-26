@@ -562,13 +562,13 @@ BootRecoveryResult Store::prepareBootBeforePluginLoad(bool alreadySafeMode)
 				res.notice = "上次启动在插件生效阶段异常退出，已自动回滚到上一个健康插件配置。";
 			} else if (next.consecutive_failures >= 2) {
 				res.force_safe_mode = true;
-				res.notice = "检测到启动阶段连续异常退出，已自动进入安全模式（所有第三方插件已暂停）。";
+				res.notice = "检测到启动连续异常，已进入安全模式并暂停第三方插件。";
 			}
 		}
 
 		if (next.consecutive_failures >= 3 && !res.force_safe_mode) {
 			res.force_safe_mode = true;
-			res.notice = "检测到连续多次启动异常，已自动进入安全模式（所有第三方插件已暂停）。";
+			res.notice = "检测到启动连续异常，已进入安全模式并暂停第三方插件。";
 		}
 
 		if (!res.notice.empty())
