@@ -398,8 +398,12 @@ bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 		uint32_t w = swap->info.cx;
 		uint32_t h = swap->info.cy;
 		if ((!w || !h) && swap->wi->window) {
-			w = (uint32_t)ANativeWindow_getWidth(swap->wi->window);
-			h = (uint32_t)ANativeWindow_getHeight(swap->wi->window);
+			const int32_t nw = ANativeWindow_getWidth(swap->wi->window);
+			const int32_t nh = ANativeWindow_getHeight(swap->wi->window);
+			if (nw > 0 && nh > 0) {
+				w = (uint32_t)nw;
+				h = (uint32_t)nh;
+			}
 		}
 		swap->wi->vsync_swap = android_vsync_swap_create(plat->vsync_presenter, swap->wi->surface, srgb, w, h);
 	}
@@ -407,21 +411,32 @@ bool gl_platform_init_swapchain(struct gs_swap_chain *swap)
 	return true;
 }
 
+static void destroy_swap_surface(struct gl_platform *plat, struct gl_windowinfo *wi)
+{
+	bool destroy_surface = true;
+	if (wi->vsync_swap) {
+		if (!eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context))
+			blog(LOG_ERROR, "destroy_swap_surface: eglMakeCurrent(pbuffer) failed: %s", egl_error_str());
+		destroy_surface = android_vsync_swap_destroy(wi->vsync_swap, wi->window);
+		wi->vsync_swap = NULL;
+	}
+	if (wi->surface != EGL_NO_SURFACE) {
+		if (destroy_surface) {
+			if (!eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context))
+				blog(LOG_ERROR, "destroy_swap_surface: fallback eglMakeCurrent(pbuffer) failed: %s",
+				     egl_error_str());
+			eglDestroySurface(plat->display, wi->surface);
+		}
+		wi->surface = EGL_NO_SURFACE;
+		wi->applied_swap_interval = -1;
+	}
+}
+
 void gl_platform_cleanup_swapchain(struct gs_swap_chain *swap)
 {
 	struct gl_platform *plat = swap->device->plat;
 
-	if (swap->wi->vsync_swap) {
-		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
-		android_vsync_swap_destroy(swap->wi->vsync_swap);
-		swap->wi->vsync_swap = NULL;
-	}
-	if (swap->wi->surface != EGL_NO_SURFACE) {
-		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
-		eglDestroySurface(plat->display, swap->wi->surface);
-		swap->wi->surface = EGL_NO_SURFACE;
-		swap->wi->applied_swap_interval = -1;
-	}
+	destroy_swap_surface(plat, swap->wi);
 	if (swap->wi->gpu_timer.generated) {
 		eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context);
 		android_gpu_timer_destroy(&swap->wi->gpu_timer);
@@ -432,21 +447,38 @@ void gl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_
 {
 	struct gl_platform *plat = swap->device->plat;
 	ANativeWindow *window = swap->wi->window;
-	EGLint w = 0, h = 0;
 
-	/* 优先问 EGL：窗口旋转/resize 后 EGL 侧的尺寸才是渲染真正用的那个。
-	 * 没有窗口面时回落到 ANativeWindow 的固有尺寸。 */
-	if (swap->wi->surface != EGL_NO_SURFACE && eglQuerySurface(plat->display, swap->wi->surface, EGL_WIDTH, &w) &&
-	    eglQuerySurface(plat->display, swap->wi->surface, EGL_HEIGHT, &h)) {
-		*width = (uint32_t)w;
-		*height = (uint32_t)h;
-		return;
+	/* In VSync presenter mode, the presenter thread exclusively owns wi->surface
+	 * (eglMakeCurrent / eglQuerySurface / eglSwapBuffers). Calling eglQuerySurface
+	 * concurrently from the OBS graphics thread races inside Mali (SIGSEGV in
+	 * egl_color_buffer_get_width). Furthermore, the graphics thread renders into
+	 * vsync_swap's offscreen FBO, so viewport Y-flipping must use that FBO's size. */
+	if (swap->wi->vsync_swap) {
+		if (android_vsync_swap_current_size(swap->wi->vsync_swap, width, height))
+			return;
+		if (swap->info.cx > 0 && swap->info.cy > 0) {
+			*width = swap->info.cx;
+			*height = swap->info.cy;
+			return;
+		}
+	} else if (swap->wi->surface != EGL_NO_SURFACE) {
+		EGLint w = 0, h = 0;
+		if (eglQuerySurface(plat->display, swap->wi->surface, EGL_WIDTH, &w) &&
+		    eglQuerySurface(plat->display, swap->wi->surface, EGL_HEIGHT, &h) && w > 0 && h > 0) {
+			*width = (uint32_t)w;
+			*height = (uint32_t)h;
+			return;
+		}
 	}
 
 	if (window) {
-		*width = (uint32_t)ANativeWindow_getWidth(window);
-		*height = (uint32_t)ANativeWindow_getHeight(window);
-		return;
+		const int32_t nw = ANativeWindow_getWidth(window);
+		const int32_t nh = ANativeWindow_getHeight(window);
+		if (nw > 0 && nh > 0) {
+			*width = (uint32_t)nw;
+			*height = (uint32_t)nh;
+			return;
+		}
 	}
 
 	*width = swap->info.cx;
@@ -475,15 +507,9 @@ static void invalidate_swap_surface(gs_device_t *device, const char *caller)
 	blog(LOG_ERROR, "%s failed: %s —— 作废该窗口面并回退 pbuffer 限频重试", caller, egl_error_str());
 	if (swap && swap->wi->surface != EGL_NO_SURFACE) {
 		android_egl_retry_invalidate(&swap->wi->retry, os_gettime_ns());
-		if (!eglMakeCurrent(plat->display, plat->pbuffer, plat->pbuffer, plat->context))
-			blog(LOG_ERROR, "fallback eglMakeCurrent(pbuffer) failed: %s", egl_error_str());
-		if (swap->wi->vsync_swap) {
-			android_vsync_swap_destroy(swap->wi->vsync_swap);
-			swap->wi->vsync_swap = NULL;
-		}
-		eglDestroySurface(plat->display, swap->wi->surface);
-		swap->wi->surface = EGL_NO_SURFACE;
-		swap->wi->applied_swap_interval = -1;
+		destroy_swap_surface(plat, swap->wi);
+		if (!device->cur_fbo)
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 	}
 }
 

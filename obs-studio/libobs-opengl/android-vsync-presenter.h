@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <android/native_window.h>
 #include <EGL/egl.h>
 #include <glad/glad.h>
 
@@ -17,12 +18,20 @@ bool android_vsync_presenter_is_active(const struct android_vsync_presenter *pre
 
 struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presenter *presenter, EGLSurface surface,
 						     bool surface_is_srgb, uint32_t width, uint32_t height);
-void android_vsync_swap_destroy(struct android_vsync_swap *swap);
+/* Graphics-thread API: detaches this swapchain from the presenter thread.
+ * Returns true if the presenter has cleanly unbound and stopped referencing the
+ * EGLSurface (caller should call eglDestroySurface). Returns false if detach timed
+ * out and deferred cleanup took ownership of both the EGLSurface and an acquired
+ * ANativeWindow reference (caller must NOT call eglDestroySurface). */
+bool android_vsync_swap_destroy(struct android_vsync_swap *swap, ANativeWindow *window);
 
 /* Graphics-thread API: returns the offscreen FBO bound as the swapchain's
  * default framebuffer for the current frame, resizing/rotating slots as needed. */
 GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *swap, uint32_t width, uint32_t height);
 GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *swap);
+/* Graphics-thread API: returns the dimensions of the currently active offscreen
+ * FBO slot without touching the presenter-owned EGLSurface. */
+bool android_vsync_swap_current_size(const struct android_vsync_swap *swap, uint32_t *width, uint32_t *height);
 
 enum android_vsync_submit_result {
 	ANDROID_VSYNC_SUBMIT_OK = 0,
