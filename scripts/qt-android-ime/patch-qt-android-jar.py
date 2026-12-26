@@ -17,16 +17,16 @@ import zipfile
 PATCH_DIR = Path(__file__).resolve().parent
 JAVA_REL_DIR = Path('src/android/jar/src/org/qtproject/qt/android')
 JAVA_PATCHES = (
-    ('QtInputDelegate.java', PATCH_DIR / 'qt-6.12.0-ime.patch'),
-    ('QtRootLayout.java', PATCH_DIR / 'qt-6.12.0-root-layout.patch'),
-    ('QtWindowInsetsController.java', PATCH_DIR / 'qt-6.12.0-window-insets.patch'),
-    ('QtDragManager.java', PATCH_DIR / 'qt-6.12.0-drag-null-mime.patch'),
+    ('QtInputDelegate.java', PATCH_DIR / 'qt-6.12.1-ime.patch'),
+    ('QtRootLayout.java', PATCH_DIR / 'qt-6.12.1-root-layout.patch'),
+    ('QtWindowInsetsController.java', PATCH_DIR / 'qt-6.12.1-window-insets.patch'),
+    ('QtDragManager.java', PATCH_DIR / 'qt-6.12.1-drag-null-mime.patch'),
 )
-QT_VERSION = '6.12.0'
+QT_VERSION = '6.12.1'
 ORIGINAL_CLASS_HASHES = {
-    'org/qtproject/qt/android/QtInputDelegate.class': 'a8c74ad15a1a2a96a95e3363b09a7196906ca1e4b98335c4d70386de57a49fad',
-    'org/qtproject/qt/android/QtRootLayout.class': '80f444387fed3baa0dbe6dce2720f01eab4f3119f839c9f6d18994daed5ab635',
-    'org/qtproject/qt/android/QtWindowInsetsController.class': '4080f9b3585f52a0700ca1f862df69ca2b271a9453f0d2efe576f7163815ce95',
+    'org/qtproject/qt/android/QtInputDelegate.class': '9927ee326c4065db977ed74e4e23ae38e16f45c9b83fd3fa303768c773f7f067',
+    'org/qtproject/qt/android/QtRootLayout.class': '9d803c6f7c0f3b01d72ccac5061e6c6c06177b55d17ce14be40bcd2f9c737b25',
+    'org/qtproject/qt/android/QtWindowInsetsController.class': 'f46c2fdb6b4049823359240b7676703d6e9a714f196b559deaaf7666ac7d7bfd',
     'org/qtproject/qt/android/QtDragManager.class': '0a0df4d712f832cb9073579a181c894afc56d4ad785def5d0203d4cb894018ad',
 }
 CLASS_PREFIXES = tuple(name.removesuffix('.class') for name in ORIGINAL_CLASS_HASHES)

@@ -953,6 +953,13 @@ std::string formatQtVersion(uint32_t encoded)
 	return std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
 }
 
+bool isQtVersionCompatible(uint32_t pluginQt, uint32_t hostQt)
+{
+	/* Qt 6 patch releases maintain forward and backward binary compatibility
+	 * within the same major.minor series (e.g. 6.12.0 <-> 6.12.1). */
+	return pluginQt != 0 && hostQt != 0 && ((pluginQt & 0xFFFF00u) == (hostQt & 0xFFFF00u));
+}
+
 bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, std::string_view hostQtVersion,
 				std::string *reasonOut)
 {
@@ -964,10 +971,21 @@ bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, s
 	if (rec.tier == "pure-c")
 		return true;
 	if (rec.tier == "qt-ui") {
-		if (hostQtVersion.empty() || rec.qt_version.empty() || rec.qt_version != hostQtVersion) {
+		uint32_t pluginQt = 0;
+		uint32_t hostQt = 0;
+		if (!parseQtVersionString(hostQtVersion, hostQt) || !parseQtVersionString(rec.qt_version, pluginQt) ||
+		    !isQtVersionCompatible(pluginQt, hostQt)) {
 			if (reasonOut) {
-				*reasonOut = rec.qt_version.empty() ? std::string("Qt 版本缺失")
-								    : ("需 Qt " + rec.qt_version);
+				if (rec.qt_version.empty()) {
+					*reasonOut = "Qt 版本缺失";
+				} else if (pluginQt != 0) {
+					const uint32_t maj = (pluginQt >> 16) & 0xFFu;
+					const uint32_t min = (pluginQt >> 8) & 0xFFu;
+					*reasonOut = "需 Qt " + std::to_string(maj) + "." + std::to_string(min) +
+						     ".x（插件 " + rec.qt_version + "）";
+				} else {
+					*reasonOut = "需 Qt " + rec.qt_version;
+				}
 			}
 			return false;
 		}

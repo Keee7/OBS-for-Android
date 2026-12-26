@@ -59,6 +59,13 @@ def format_qt_version(encoded: int) -> str:
     return f"{(encoded >> 16) & 0xFF}.{(encoded >> 8) & 0xFF}.{encoded & 0xFF}"
 
 
+def qt_minor_series(version_str: str) -> tuple[int, int] | None:
+    parts = version_str.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
 def parse_host_symbol_manifest(path: Path) -> dict[str, set[str]]:
     libs: dict[str, set[str]] = {}
     current: set[str] | None = None
@@ -175,9 +182,11 @@ def inspect_elf(so_path: Path, contract: dict, host_symbols: dict[str, set[str]]
     qt_version_str = format_qt_version(qt_ver_enc) if is_qt_ui else ""
     if is_qt_ui:
         expected_qt = contract.get("qt_version", "")
-        if not qt_version_str or qt_version_str != expected_qt:
+        elf_series = qt_minor_series(qt_version_str)
+        exp_series = qt_minor_series(expected_qt)
+        if not elf_series or not exp_series or elf_series != exp_series:
             raise ValueError(
-                f"Qt version mismatch: ELF={qt_version_str or '0'}, contract={expected_qt}"
+                f"Qt major.minor mismatch: ELF={qt_version_str or '0'}, contract={expected_qt} (requires {expected_qt.rsplit('.', 1)[0]}.x)"
             )
     elif qt_ver_enc != 0:
         raise ValueError(f"Pure-C plugin must have qt_version=0 in ELF note (got 0x{qt_ver_enc:x})")

@@ -1,16 +1,16 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java b/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
-index a3d0a0d..ed1aa31 100644
+index 7ea324a..6e17ad2 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
-@@ -4,6 +4,7 @@
- package org.qtproject.qt.android;
+@@ -5,6 +5,7 @@ package org.qtproject.qt.android;
  
  import android.app.Activity;
+ import android.content.Context;
 +import android.content.res.Configuration;
  import android.content.res.Resources;
  import android.content.res.TypedArray;
  import android.os.Build;
-@@ -45,6 +46,42 @@ class QtWindowInsetsController
+@@ -62,6 +63,42 @@ class QtWindowInsetsController
          }
      }
  
@@ -53,7 +53,7 @@ index a3d0a0d..ed1aa31 100644
      @UsedFromNativeCode
      static void showNormal(Activity activity)
      {
-@@ -53,18 +90,8 @@ class QtWindowInsetsController
+@@ -70,18 +107,8 @@ class QtWindowInsetsController
              return;
  
          final View decor = window.getDecorView();
@@ -74,7 +74,7 @@ index a3d0a0d..ed1aa31 100644
  
          setTransparentSystemBars(activity, false);
          useCutoutShortEdges(window, false);
-@@ -116,6 +143,7 @@ class QtWindowInsetsController
+@@ -137,6 +164,7 @@ class QtWindowInsetsController
          }
      }
  
@@ -82,7 +82,7 @@ index a3d0a0d..ed1aa31 100644
      @UsedFromNativeCode
      static void showExpanded(Activity activity)
      {
-@@ -124,20 +152,9 @@ class QtWindowInsetsController
+@@ -145,20 +173,9 @@ class QtWindowInsetsController
              return;
  
          final View decor = window.getDecorView();
@@ -106,9 +106,19 @@ index a3d0a0d..ed1aa31 100644
  
          setTransparentSystemBars(activity, true);
          useCutoutShortEdges(window, true);
-@@ -201,12 +218,14 @@ class QtWindowInsetsController
-         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-             WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
+@@ -237,21 +254,17 @@ class QtWindowInsetsController
+             return false;
+ 
+         final View decor = window.getDecorView();
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-            WindowInsetsController controller = window.getInsetsController();
+-            if (controller != null) {
+-                final int behavior = controller.getSystemBarsBehavior();
+-                return behavior == WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE;
+-            }
+-        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+             WindowInsets insets = decor.getRootWindowInsets();
              if (insets != null)
 -                return !insets.isVisible(WindowInsets.Type.statusBars());
 +                return !insets.isVisible(WindowInsets.Type.statusBars())
@@ -123,18 +133,22 @@ index a3d0a0d..ed1aa31 100644
              return (flags & immersiveMask) == immersiveMask;
          }
  
-@@ -233,8 +252,14 @@ class QtWindowInsetsController
+@@ -288,6 +301,18 @@ class QtWindowInsetsController
+             applySystemUiNative();
+     }
  
-     static void restoreFullScreenVisibility(Activity activity)
-     {
++    static void restoreFullScreenVisibility(Activity activity)
++    {
 +        Window window = activity.getWindow();
 +        if (window == null)
 +            return;
 +
-         if (isFullScreen(activity))
-             showFullScreen(activity);
++        if (isFullScreen(activity))
++            showFullScreen(activity);
 +        else
 +            updateStatusBar(activity, window, null);
-     }
- 
++    }
++
      /*
+     * Convenience method to call deprecated API prior to Android R (30).
+     */

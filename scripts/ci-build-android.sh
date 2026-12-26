@@ -33,7 +33,7 @@ while IFS='=' read -r _k _v || [ -n "$_k" ]; do
 done < "$SCRIPT_DIR/toolchain-versions.env"
 
 NDK_VERSION="${NDK_VERSION:-r30}"
-QT_VERSION="${QT_VERSION:-6.12.0}"
+QT_VERSION="${QT_VERSION:-6.12.1}"
 GRADLE_VERSION="${GRADLE_VERSION:-9.5.1}"
 BUILD_TOOLS="${BUILD_TOOLS:-${BUILD_TOOLS_VERSION:-36.0.0}}"
 PLATFORM="${PLATFORM:-android-${COMPILE_SDK_VERSION:-36}}"

@@ -1,14 +1,14 @@
 # Build the patched QPA plugin against the same Qt used by androiddeployqt.
 include(FetchContent)
-find_package(Qt6 6.12.0 EXACT CONFIG REQUIRED COMPONENTS CorePrivate GuiPrivate)
-set(_obs_qtbase_url "https://codeload.github.com/qt/qtbase/tar.gz/refs/tags/v6.12.0")
+find_package(Qt6 6.12.1 EXACT CONFIG REQUIRED COMPONENTS CorePrivate GuiPrivate)
+set(_obs_qtbase_url "https://codeload.github.com/qt/qtbase/tar.gz/refs/tags/v6.12.1")
 if(DEFINED OBS_QTBASE_ARCHIVE AND EXISTS "${OBS_QTBASE_ARCHIVE}")
   set(_obs_qtbase_url "${OBS_QTBASE_ARCHIVE}")
 endif()
 FetchContent_Declare(
   obs_qtbase_android
   URL "${_obs_qtbase_url}"
-  URL_HASH SHA256=dff6570582c272cbe744d2e460700318262af505460f4215276459970ae31b46
+  URL_HASH SHA256=70407e008298e9c5f2be993bc380ee7753774ed206aab31cf727d0e3c6dbe380
   SOURCE_SUBDIR obs-no-cmake
 )
 
@@ -50,9 +50,9 @@ endfunction()
 FetchContent_MakeAvailable(obs_qtbase_android)
 set(QtBase_SOURCE_DIR "${obs_qtbase_android_SOURCE_DIR}")
 
-set(accessibility_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.0-accessibility.patch")
-set(backingstore_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.0-backingstore.patch")
-set(deadlock_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.0-deadlock-protector.patch")
+set(accessibility_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-accessibility.patch")
+set(backingstore_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-backingstore.patch")
+set(deadlock_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-deadlock-protector.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}")
 file(SHA256 "${accessibility_patch}" accessibility_hash)
 file(SHA256 "${backingstore_patch}" backingstore_hash)
@@ -62,8 +62,14 @@ string(SUBSTRING "${patch_hash}" 0 16 patch_hash)
 set(patched_source "${CMAKE_CURRENT_BINARY_DIR}/qtbase-${patch_hash}")
 if(NOT EXISTS "${patched_source}/applied")
   file(COPY "${QtBase_SOURCE_DIR}/src/plugins/platforms/android" DESTINATION "${patched_source}/src/plugins/platforms")
+  # Isolate from any outer Git repository (e.g. parent workspace .git) so git apply never silently skips patches.
   execute_process(
-    COMMAND git -c core.longpaths=true apply "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}"
+    COMMAND git init -q
+    WORKING_DIRECTORY "${patched_source}"
+    COMMAND_ERROR_IS_FATAL ANY
+  )
+  execute_process(
+    COMMAND git -c core.autocrlf=false -c core.longpaths=true apply "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}"
     WORKING_DIRECTORY "${patched_source}"
     COMMAND_ERROR_IS_FATAL ANY
   )

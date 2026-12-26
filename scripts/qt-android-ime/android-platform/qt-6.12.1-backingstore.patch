@@ -1,6 +1,8 @@
+diff --git a/src/plugins/platforms/android/CMakeLists.txt b/src/plugins/platforms/android/CMakeLists.txt
+index b02e86b..3838668 100644
 --- a/src/plugins/platforms/android/CMakeLists.txt
 +++ b/src/plugins/platforms/android/CMakeLists.txt
-@@ -34,6 +34,7 @@
+@@ -34,6 +34,7 @@ qt_internal_add_plugin(QAndroidIntegrationPlugin
          qandroidplatformservices.cpp qandroidplatformservices.h
          qandroidplatformtheme.cpp qandroidplatformtheme.h
          qandroidplatformwindow.cpp qandroidplatformwindow.h
@@ -8,7 +10,7 @@
          androidwindowembedding.cpp androidwindowembedding.h
          androidbackendregister.cpp androidbackendregister.h
      NO_UNITY_BUILD_SOURCES
-@@ -51,6 +52,7 @@
+@@ -51,6 +52,7 @@ qt_internal_add_plugin(QAndroidIntegrationPlugin
          qandroidplatformscreen.cpp
          qandroidplatformservices.cpp
          qandroidplatformwindow.cpp
@@ -16,9 +18,11 @@
      INCLUDE_DIRECTORIES
          ${CMAKE_CURRENT_SOURCE_DIR}
          ${QtBase_SOURCE_DIR}/src/3rdparty/android
+diff --git a/src/plugins/platforms/android/qandroidplatformintegration.cpp b/src/plugins/platforms/android/qandroidplatformintegration.cpp
+index 71e8219..ccc21dc 100644
 --- a/src/plugins/platforms/android/qandroidplatformintegration.cpp
 +++ b/src/plugins/platforms/android/qandroidplatformintegration.cpp
-@@ -51,6 +51,8 @@
+@@ -52,6 +52,8 @@
  #include "qandroidplatformvulkaninstance.h"
  #endif
  
@@ -27,7 +31,7 @@
  #include <QtGui/qpa/qplatforminputcontextfactory_p.h>
  
  QT_BEGIN_NAMESPACE
-@@ -359,7 +360,7 @@
+@@ -361,7 +363,7 @@ QPlatformBackingStore *QAndroidPlatformIntegration::createPlatformBackingStore(Q
      if (!QtAndroidPrivate::activity().isValid())
          return nullptr;
  
@@ -36,102 +40,9 @@
  }
  
  #if QT_CONFIG(egl)
---- /dev/null
-+++ b/src/plugins/platforms/android/qandroidrhibackingstore.h
-@@ -0,0 +1,93 @@
-+// Copyright (C) 2021 The Qt Company Ltd.
-+// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-+
-+#ifndef QANDROIDRHIBACKINGSTORE_H
-+#define QANDROIDRHIBACKINGSTORE_H
-+
-+#include <QtGui/private/qrhibackingstore_p.h>
-+#include <QtGui/qimage.h>
-+#include <QtGui/qregion.h>
-+#include <QtCore/qhash.h>
-+#include <QtCore/qobject.h>
-+#include <QtCore/qvarlengtharray.h>
-+#include <rhi/qrhi.h>
-+
-+#include <memory>
-+
-+QT_BEGIN_NAMESPACE
-+
-+class QAndroidRhiBackingStore : public QRhiBackingStore
-+{
-+public:
-+    explicit QAndroidRhiBackingStore(QWindow *window);
-+    ~QAndroidRhiBackingStore() override;
-+
-+    FlushResult rhiFlush(QWindow *window,
-+                         qreal sourceDevicePixelRatio,
-+                         const QRegion &region,
-+                         const QPoint &offset,
-+                         QPlatformTextureList *textures,
-+                         bool translucentBackground,
-+                         qreal sourceTransformFactor = 0) override;
-+
-+    void destroySwapchainForWindow(QWindow *window);
-+
-+private:
-+    enum UpdateUniformOption {
-+        NeedsRedBlueSwap = 1 << 0,
-+        NeedsAlphaRotate = 1 << 1
-+    };
-+    Q_DECLARE_FLAGS(UpdateUniformOptions, UpdateUniformOption)
-+
-+    enum UpdateQuadDataOption {
-+        NeedsLinearFiltering = 1 << 0
-+    };
-+    Q_DECLARE_FLAGS(UpdateQuadDataOptions, UpdateQuadDataOption)
-+
-+    struct PerQuadData {
-+        QRhiBuffer *ubuf = nullptr;
-+        QRhiShaderResourceBindings *srb = nullptr;
-+        QRhiShaderResourceBindings *srbExtra = nullptr;
-+        QRhiTexture *lastUsedTexture = nullptr;
-+        QRhiTexture *lastUsedTextureExtra = nullptr;
-+        QRhiSampler::Filter lastUsedFilter = QRhiSampler::None;
-+        bool isValid() const { return ubuf && srb; }
-+        void reset();
-+    };
-+
-+    struct SwapchainData {
-+        QRhiSwapChain *swapchain = nullptr;
-+        QRhiRenderPassDescriptor *renderPassDescriptor = nullptr;
-+        QObject *windowWatcher = nullptr;
-+        void reset();
-+    };
-+
-+    void resetCompositor();
-+    QRhiSwapChain *swapchainForWindow(QRhi *rhi, QWindow *window);
-+    QRhiTexture *updateBackingStoreTexture(QRhi *rhi,
-+                                           QRhiResourceUpdateBatch *resourceUpdates,
-+                                           const QRegion &dirtyRegion,
-+                                           TextureFlags *flags);
-+    void ensureResources(QRhiResourceUpdateBatch *resourceUpdates, QRhiRenderPassDescriptor *rpDesc);
-+    PerQuadData createPerQuadData(QRhiTexture *texture, QRhiTexture *textureExtra = nullptr);
-+    void updatePerQuadData(PerQuadData *d, QRhiTexture *texture, QRhiTexture *textureExtra, UpdateQuadDataOptions options = {});
-+    void updateUniforms(PerQuadData *d, QRhiResourceUpdateBatch *resourceUpdates, const QMatrix4x4 &target, const QMatrix3x3 &source, UpdateUniformOptions options = {});
-+
-+    QRhi *m_rhi = nullptr;
-+    std::unique_ptr<QRhiTexture> m_texture;
-+    std::unique_ptr<QRhiBuffer> m_vbuf;
-+    std::unique_ptr<QRhiSampler> m_samplerNearest;
-+    std::unique_ptr<QRhiSampler> m_samplerLinear;
-+    std::unique_ptr<QRhiGraphicsPipeline> m_psNoBlend;
-+    std::unique_ptr<QRhiGraphicsPipeline> m_psBlend;
-+    std::unique_ptr<QRhiGraphicsPipeline> m_psPremulBlend;
-+    PerQuadData m_widgetQuadData;
-+    QVarLengthArray<PerQuadData, 8> m_textureQuadData;
-+    QHash<QWindow *, SwapchainData> m_swapchains;
-+    QRegion m_pendingDirtyRegion;
-+    QImage::Format m_textureSourceFormat = QImage::Format_Invalid;
-+};
-+
-+QT_END_NAMESPACE
-+
-+#endif // QANDROIDRHIBACKINGSTORE_H
+diff --git a/src/plugins/platforms/android/qandroidrhibackingstore.cpp b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
+new file mode 100644
+index 0000000..e57997e
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
 @@ -0,0 +1,874 @@
@@ -1009,3 +920,102 @@
 +}
 +
 +QT_END_NAMESPACE
+diff --git a/src/plugins/platforms/android/qandroidrhibackingstore.h b/src/plugins/platforms/android/qandroidrhibackingstore.h
+new file mode 100644
+index 0000000..21b864d
+--- /dev/null
++++ b/src/plugins/platforms/android/qandroidrhibackingstore.h
+@@ -0,0 +1,93 @@
++// Copyright (C) 2021 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#ifndef QANDROIDRHIBACKINGSTORE_H
++#define QANDROIDRHIBACKINGSTORE_H
++
++#include <QtGui/private/qrhibackingstore_p.h>
++#include <QtGui/qimage.h>
++#include <QtGui/qregion.h>
++#include <QtCore/qhash.h>
++#include <QtCore/qobject.h>
++#include <QtCore/qvarlengtharray.h>
++#include <rhi/qrhi.h>
++
++#include <memory>
++
++QT_BEGIN_NAMESPACE
++
++class QAndroidRhiBackingStore : public QRhiBackingStore
++{
++public:
++    explicit QAndroidRhiBackingStore(QWindow *window);
++    ~QAndroidRhiBackingStore() override;
++
++    FlushResult rhiFlush(QWindow *window,
++                         qreal sourceDevicePixelRatio,
++                         const QRegion &region,
++                         const QPoint &offset,
++                         QPlatformTextureList *textures,
++                         bool translucentBackground,
++                         qreal sourceTransformFactor = 0) override;
++
++    void destroySwapchainForWindow(QWindow *window);
++
++private:
++    enum UpdateUniformOption {
++        NeedsRedBlueSwap = 1 << 0,
++        NeedsAlphaRotate = 1 << 1
++    };
++    Q_DECLARE_FLAGS(UpdateUniformOptions, UpdateUniformOption)
++
++    enum UpdateQuadDataOption {
++        NeedsLinearFiltering = 1 << 0
++    };
++    Q_DECLARE_FLAGS(UpdateQuadDataOptions, UpdateQuadDataOption)
++
++    struct PerQuadData {
++        QRhiBuffer *ubuf = nullptr;
++        QRhiShaderResourceBindings *srb = nullptr;
++        QRhiShaderResourceBindings *srbExtra = nullptr;
++        QRhiTexture *lastUsedTexture = nullptr;
++        QRhiTexture *lastUsedTextureExtra = nullptr;
++        QRhiSampler::Filter lastUsedFilter = QRhiSampler::None;
++        bool isValid() const { return ubuf && srb; }
++        void reset();
++    };
++
++    struct SwapchainData {
++        QRhiSwapChain *swapchain = nullptr;
++        QRhiRenderPassDescriptor *renderPassDescriptor = nullptr;
++        QObject *windowWatcher = nullptr;
++        void reset();
++    };
++
++    void resetCompositor();
++    QRhiSwapChain *swapchainForWindow(QRhi *rhi, QWindow *window);
++    QRhiTexture *updateBackingStoreTexture(QRhi *rhi,
++                                           QRhiResourceUpdateBatch *resourceUpdates,
++                                           const QRegion &dirtyRegion,
++                                           TextureFlags *flags);
++    void ensureResources(QRhiResourceUpdateBatch *resourceUpdates, QRhiRenderPassDescriptor *rpDesc);
++    PerQuadData createPerQuadData(QRhiTexture *texture, QRhiTexture *textureExtra = nullptr);
++    void updatePerQuadData(PerQuadData *d, QRhiTexture *texture, QRhiTexture *textureExtra, UpdateQuadDataOptions options = {});
++    void updateUniforms(PerQuadData *d, QRhiResourceUpdateBatch *resourceUpdates, const QMatrix4x4 &target, const QMatrix3x3 &source, UpdateUniformOptions options = {});
++
++    QRhi *m_rhi = nullptr;
++    std::unique_ptr<QRhiTexture> m_texture;
++    std::unique_ptr<QRhiBuffer> m_vbuf;
++    std::unique_ptr<QRhiSampler> m_samplerNearest;
++    std::unique_ptr<QRhiSampler> m_samplerLinear;
++    std::unique_ptr<QRhiGraphicsPipeline> m_psNoBlend;
++    std::unique_ptr<QRhiGraphicsPipeline> m_psBlend;
++    std::unique_ptr<QRhiGraphicsPipeline> m_psPremulBlend;
++    PerQuadData m_widgetQuadData;
++    QVarLengthArray<PerQuadData, 8> m_textureQuadData;
++    QHash<QWindow *, SwapchainData> m_swapchains;
++    QRegion m_pendingDirtyRegion;
++    QImage::Format m_textureSourceFormat = QImage::Format_Invalid;
++};
++
++QT_END_NAMESPACE
++
++#endif // QANDROIDRHIBACKINGSTORE_H

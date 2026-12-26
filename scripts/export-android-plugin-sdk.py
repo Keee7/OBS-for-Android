@@ -84,11 +84,14 @@ function(obs_android_configure_qt_plugin target)
   if(NOT DEFINED Qt6_VERSION)
     find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
   endif()
-  if(NOT Qt6_VERSION STREQUAL "${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}")
+  string(REGEX MATCH "^[0-9]+\\.[0-9]+" _obs_sdk_qt_minor "${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}")
+  set(_obs_found_qt_minor "${Qt6_VERSION_MAJOR}.${Qt6_VERSION_MINOR}")
+  if(NOT _obs_found_qt_minor STREQUAL "${_obs_sdk_qt_minor}")
     message(
       FATAL_ERROR
-        "Qt UI plugin must be built against Qt ${OBS_ANDROID_PLUGIN_SDK_QT_VERSION} "
-        "(found Qt ${Qt6_VERSION}). Install matching Android Qt ${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}."
+        "Qt UI plugin must be built against Qt ${_obs_sdk_qt_minor}.x "
+        "(SDK built with ${OBS_ANDROID_PLUGIN_SDK_QT_VERSION}, found Qt ${Qt6_VERSION}). "
+        "Install a matching Android Qt ${_obs_sdk_qt_minor}.x kit."
     )
   endif()
   set_target_properties(
@@ -107,7 +110,7 @@ SDK_README = """# OBS for Android Plugin SDK (v{sdk_version} · ABI v{abi_versio
 ## Version Contract
 - **SDK Version**: `{sdk_version}`
 - **Android Plugin ABI**: `{abi_version}` (Pure-C tier `1` plugins stay compatible across Qt upgrades)
-- **Qt UI Tier**: `2` (strict exact match: Qt `{qt_version}`, public Qt6 APIs only; `Qt_6_PRIVATE_API` forbidden)
+- **Qt UI Tier**: `2` (compatible within the same Qt `{qt_minor}.x` series; SDK built with `{qt_version}`, public Qt6 APIs only; `Qt_6_PRIVATE_API` forbidden)
 - **Architecture**: `arm64-v8a` (16 KB ELF page alignment required: `-Wl,-z,max-page-size=16384`)
 - **NDK**: `r{ndk_major}` (`ANDROID_PLATFORM=android-{min_sdk}`, `ANDROID_STL=c++_shared`)
 - **SONAMEs**: `liblibobs.so` (`OBS::libobs`) and `libobs-frontend-api.so` (`OBS::frontend-api`)
@@ -212,11 +215,13 @@ def main():
     shutil.copy2(libobs_so, out / "lib/arm64-v8a/liblibobs.so")
     shutil.copy2(fe_so, out / "lib/arm64-v8a/libobs-frontend-api.so")
 
+    qt_ver = str(contract.get("qt_version", "6.12.1"))
+    qt_minor = ".".join(qt_ver.split(".")[:2])
     cmake_text = (
         OBS_SDK_CMAKE
         .replace("@SDK_VERSION@", str(contract.get("sdk_version", "2.0.0")))
         .replace("@ABI_VERSION@", str(contract["abi_version"]))
-        .replace("@QT_VERSION@", str(contract.get("qt_version", "6.12.0")))
+        .replace("@QT_VERSION@", qt_ver)
         .replace("@NDK_MAJOR@", str(contract["ndk_major"]))
         .replace("@MIN_SDK@", str(contract["min_sdk"]))
     )
@@ -230,7 +235,8 @@ def main():
         SDK_README.format(
             sdk_version=contract.get("sdk_version", "2.0.0"),
             abi_version=contract["abi_version"],
-            qt_version=contract.get("qt_version", "6.12.0"),
+            qt_version=qt_ver,
+            qt_minor=qt_minor,
             ndk_major=contract["ndk_major"],
             min_sdk=contract["min_sdk"],
         ),
@@ -244,7 +250,7 @@ def main():
         print(f"PASS: exported SDK tarball {args.tarball}")
     print(
         f"PASS: exported OBS for Android Plugin SDK v{contract.get('sdk_version', '2.0.0')} "
-        f"(ABI v{contract['abi_version']}, Qt {contract.get('qt_version', '6.12.0')}) -> {out}"
+        f"(ABI v{contract['abi_version']}, Qt {qt_ver}) -> {out}"
     )
 
 

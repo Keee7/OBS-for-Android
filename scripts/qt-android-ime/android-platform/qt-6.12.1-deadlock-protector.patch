@@ -1,14 +1,5 @@
---- a/src/plugins/platforms/android/androidjniinput.cpp
-+++ b/src/plugins/platforms/android/androidjniinput.cpp
-@@ -944,7 +944,7 @@ namespace QtAndroidInput
-         qCDebug(lcQpaInputMethods) << "@@@ handleLocationChanged" << id << x << y;
-         QAndroidInputContext *inputContext = QAndroidInputContext::androidInputContext();
-         if (inputContext && qGuiApp)
--            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::BlockingQueuedConnection,
-+            QMetaObject::invokeMethod(inputContext, "handleLocationChanged", Qt::QueuedConnection,
-                                       Q_ARG(int, id), Q_ARG(int, x), Q_ARG(int, y));
- 
-     }
+diff --git a/src/plugins/platforms/android/qandroidinputcontext.cpp b/src/plugins/platforms/android/qandroidinputcontext.cpp
+index d4deb00..3ee1202 100644
 --- a/src/plugins/platforms/android/qandroidinputcontext.cpp
 +++ b/src/plugins/platforms/android/qandroidinputcontext.cpp
 @@ -21,6 +21,7 @@
@@ -394,6 +385,8 @@
          focusObjectStartComposing();
          updateCursorPosition();
  #if QT_CONFIG(accessibility)
+diff --git a/src/plugins/platforms/android/qandroidplatformdrag.cpp b/src/plugins/platforms/android/qandroidplatformdrag.cpp
+index 5a5576a..3e047d9 100644
 --- a/src/plugins/platforms/android/qandroidplatformdrag.cpp
 +++ b/src/plugins/platforms/android/qandroidplatformdrag.cpp
 @@ -16,6 +16,7 @@

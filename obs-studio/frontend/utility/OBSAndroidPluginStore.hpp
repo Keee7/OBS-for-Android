@@ -170,6 +170,7 @@ private:
  * validator, boot loader, store rollback, and Plugin Manager UI. */
 bool parseQtVersionString(std::string_view text, uint32_t &encodedOut);
 std::string formatQtVersion(uint32_t encoded);
+bool isQtVersionCompatible(uint32_t pluginQt, uint32_t hostQt);
 bool isRecordCompatibleWithHost(const UserPluginRecord &rec, uint32_t hostAbi, std::string_view hostQtVersion,
 				std::string *reasonOut = nullptr);
 

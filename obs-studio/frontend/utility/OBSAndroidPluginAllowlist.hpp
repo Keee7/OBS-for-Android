@@ -66,9 +66,11 @@ inline constexpr std::array<std::string_view, 8> kForbiddenQtPrivateSymbols = {
 
 /* Audited pure-C non-UI obs-frontend-api symbols permitted in v1.
  * Any undefined symbol starting with "obs_frontend_" not listed here is
- * rejected at install time (blocks Qt/QWidget/QDockWidget/QAction/Tray/Vcam/
- * Projector/UI-translation/open-dialog/deprecated global-config symbols). */
-inline constexpr std::array<std::string_view, 80> kAllowedFrontendApiSymbols = {
+ * rejected at install time (blocks Qt/QWidget/QDockWidget/QAction/Tray/
+ * Projector/UI-translation/open-dialog/deprecated global-config symbols).
+ * VirtualCam start/stop/active/output are safe pure-C no-op/query entry points
+ * on Android and are required by popular upstream plugins (e.g. Move, Source Record). */
+inline constexpr std::array<std::string_view, 84> kAllowedFrontendApiSymbols = {
 	"obs_frontend_add_canvas",
 	"obs_frontend_add_event_callback",
 	"obs_frontend_add_preload_callback",
@@ -109,6 +111,7 @@ inline constexpr std::array<std::string_view, 80> kAllowedFrontendApiSymbols = {
 	"obs_frontend_get_transition_duration",
 	"obs_frontend_get_transitions",
 	"obs_frontend_get_user_config",
+	"obs_frontend_get_virtualcam_output",
 	"obs_frontend_is_safe_mode_enabled",
 	"obs_frontend_is_theme_dark",
 	"obs_frontend_paste_sceneitem",
@@ -144,16 +147,19 @@ inline constexpr std::array<std::string_view, 80> kAllowedFrontendApiSymbols = {
 	"obs_frontend_set_streaming_service",
 	"obs_frontend_set_tbar_position",
 	"obs_frontend_set_transition_duration",
+	"obs_frontend_start_virtualcam",
+	"obs_frontend_stop_virtualcam",
 	"obs_frontend_streaming_active",
 	"obs_frontend_streaming_start",
 	"obs_frontend_streaming_stop",
 	"obs_frontend_take_screenshot",
 	"obs_frontend_take_source_screenshot",
+	"obs_frontend_virtualcam_active",
 };
 
 /* Additional audited UI obs-frontend-api symbols permitted for v2 qt-ui plugins.
  * obs_frontend_add_custom_qdock, system tray, native window handle, projector,
- * virtualcam, and deprecated global-config remain blocked in v2.0. */
+ * and deprecated global-config remain blocked in v2.0. */
 inline constexpr std::array<std::string_view, 10> kAllowedQtUiFrontendApiSymbols = {
 	"obs_frontend_add_dock_by_id",
 	"obs_frontend_add_tools_menu_qaction",

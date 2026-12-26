@@ -578,8 +578,8 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 			out.error = "Qt UI 插件缺少有效的 android.qt_version 字段";
 			return out;
 		}
-		if (manifestQtVersion != options.host_qt_version) {
-			out.error = "Qt 版本不匹配：插件需要 Qt " + manifestQtVersionStr + "，当前宿主为 Qt " +
+		if (!isQtVersionCompatible(manifestQtVersion, options.host_qt_version)) {
+			out.error = "Qt 主次版本不匹配：插件需要 Qt " + manifestQtVersionStr + "，当前宿主为 Qt " +
 				    formatQtVersion(options.host_qt_version);
 			return out;
 		}
@@ -759,7 +759,8 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 		return out;
 	}
 	if (isQtUi) {
-		if (out.elf_qt_version != options.host_qt_version || out.elf_qt_version != manifestQtVersion) {
+		if (out.elf_qt_version != manifestQtVersion ||
+		    !isQtVersionCompatible(out.elf_qt_version, options.host_qt_version)) {
 			out.error = "ELF Qt 版本不匹配：插件编译自 Qt " +
 				    (out.elf_qt_version ? formatQtVersion(out.elf_qt_version) : std::string("未知")) +
 				    "，当前宿主为 Qt " + formatQtVersion(options.host_qt_version);

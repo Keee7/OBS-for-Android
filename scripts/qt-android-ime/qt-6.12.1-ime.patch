@@ -1,5 +1,5 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java b/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
-index 32034f8..9189a08 100644
+index aaa25c2..1001c39 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtInputDelegate.java
 @@ -4,6 +4,7 @@
@@ -47,7 +47,7 @@ index 32034f8..9189a08 100644
      private InputMethodManager m_imm;
  
      // We can't rely on a hardcoded value, because screens have different resolutions.
-@@ -155,13 +184,30 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -156,13 +185,30 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          }
      }
  
@@ -79,7 +79,7 @@ index 32034f8..9189a08 100644
              decorView.setWindowInsetsAnimationCallback(
                  new WindowInsetsAnimation.Callback(
                      WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-@@ -219,6 +265,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -220,6 +266,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          if (m_imm == null)
              return;
  
@@ -87,7 +87,7 @@ index 32034f8..9189a08 100644
          QtNative.runAction(() -> {
              if (m_imm == null || m_currentEditText == null)
                  return;
-@@ -230,7 +277,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -231,7 +278,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
              m_currentEditText.setLayoutParams(new QtLayout.LayoutParams(width, height, x, y));
              m_currentEditText.requestFocus();
              m_currentEditText.postDelayed(() -> {
@@ -96,7 +96,7 @@ index 32034f8..9189a08 100644
                  if (m_currentEditText.m_optionsChanged) {
                      m_imm.restartInput(m_currentEditText);
                      m_currentEditText.m_optionsChanged = false;
-@@ -253,12 +300,37 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -254,12 +301,37 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
      public void updateHandles(int mode, int editX, int editY, int editButtons,
                                int x1, int y1, int x2, int y2, boolean rtl)
      {
@@ -136,7 +136,7 @@ index 32034f8..9189a08 100644
      @Override
      public QtInputConnection.QtInputConnectionListener getInputConnectionListener()
      {
-@@ -416,6 +488,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -417,6 +489,7 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
          setKeyboardTransitionInProgress(visibility);
  
          if (!visibility) {
@@ -144,7 +144,7 @@ index 32034f8..9189a08 100644
              // Hiding the keyboard clears the immersive mode, so we need to set it again.
              m_keyboardVisibilityListener.onKeyboardVisibilityChange();
              if (m_currentEditText != null)
-@@ -426,7 +499,17 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
+@@ -427,7 +500,17 @@ class QtInputDelegate implements QtInputConnection.QtInputConnectionListener, Qt
      void setFocusedView(QtEditText currentEditText)
      {
          setKeyboardTransitionInProgress(false);

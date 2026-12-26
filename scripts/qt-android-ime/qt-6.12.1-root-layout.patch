@@ -1,22 +1,18 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java b/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java
-index 761c5fb..8a7ddfb 100644
+index 28d71e2..3adfa04 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtRootLayout.java
-@@ -7,25 +7,58 @@ package org.qtproject.qt.android;
- import android.app.Activity;
- import android.content.Context;
- import android.content.res.Configuration;
--
- /**
+@@ -16,7 +16,7 @@ import android.view.WindowInsets;
      A layout which corresponds to one Activity, i.e. is the root layout where the top level window
      and handles orientation changes.
  */
 -class QtRootLayout extends QtLayout
 +class QtRootLayout extends QtLayout implements QtNative.AppStateDetailsListener
  {
-     QtRootLayout(Context context)
-     {
-         super(context);
+     private static final int s_viewId = View.generateViewId();
+     private Insets m_safeAreaInsets = Insets.NONE;
+@@ -27,6 +27,41 @@ class QtRootLayout extends QtLayout
+         super(context, s_viewId);
      }
  
 +    @Override
@@ -54,17 +50,10 @@ index 761c5fb..8a7ddfb 100644
 +        });
 +    }
 +
-     @Override
-     protected void onSizeChanged(int w, int h, int oldw, int oldh)
+     static QtRootLayout findIn(Activity activity)
      {
-         Activity activity = (Activity) getContext();
-         if (activity == null || (w == oldw && h == oldh))
-             return;
--
-         QtDisplayManager.handleLayoutSizeChanged(w, h);
-     }
- 
-@@ -40,6 +73,7 @@ class QtRootLayout extends QtLayout
+         View root = activity.findViewById(s_viewId);
+@@ -96,6 +131,7 @@ class QtRootLayout extends QtLayout
          // called a bit late (QTBUG-94459).
          QtNative.runAction(() -> {
              QtDisplayManager.handleOrientationChange(activity);

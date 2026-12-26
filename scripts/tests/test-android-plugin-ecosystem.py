@@ -279,11 +279,11 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 	opts.host_ndk_major = 30u;
 	opts.host_min_sdk = 29u;
 	opts.host_libobs_api_ver = 0x21000000u;
-	opts.host_qt_version = (6u << 16) | (12u << 8) | 0u;
+	opts.host_qt_version = (6u << 16) | (12u << 8) | 1u;
 
 	HostSymbolManifest manifest;
 	const std::string manifestText =
-		"# obs-android-host-symbols v1 qt=6.12.0\n"
+		"# obs-android-host-symbols v1 qt=6.12.1\n"
 		"@liblibobs.so\n"
 		"obs_get_version\n"
 		"@libobs-frontend-api.so\n"
@@ -325,7 +325,7 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 	}
 
 	{
-		// v2 qt-ui C++ fixture: unmangled obs_android_plugin_abi_version + Qt_6 QtPrivate:: + add_dock_by_id
+		// v2 qt-ui C++ fixture: 6.12.0 plugin must stay compatible with 6.12.1 host (same major.minor series)
 		auto resQt = validateStagedPackage(fixturesDir / "good-qt-cpp", "pkgsha-qt", opts);
 		if (!resQt.ok) {
 			std::cerr << "FAIL: expected good-qt-cpp fixture to pass, got: " << resQt.error << "\n";
@@ -335,15 +335,16 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		assert(resQt.record.qt_version == "6.12.0");
 		assert(resQt.elf_tier == 2u);
 		assert(resQt.elf_qt_version == ((6u << 16) | (12u << 8) | 0u));
-		std::cout << "  OK good-qt-cpp passed (C++ extern C export + Qt_6 QtPrivate:: + static manifest)\n";
+		std::cout << "  OK good-qt-cpp (6.12.0) passed on 6.12.1 host (same major.minor + static manifest)\n";
 
-		// Host upgrade compatibility check: 6.12.0 qt-ui paused on 6.13.0 host, Pure-C still compatible
+		// Host upgrade compatibility check: 6.12.0 qt-ui compatible with 6.12.1, paused on 6.13.0 host
 		std::string reason;
 		assert(isRecordCompatibleWithHost(resQt.record, 1u, "6.12.0", &reason));
+		assert(isRecordCompatibleWithHost(resQt.record, 1u, "6.12.1", &reason));
 		assert(!isRecordCompatibleWithHost(resQt.record, 1u, "6.13.0", &reason));
-		assert(reason.find("6.12.0") != std::string::npos);
+		assert(reason.find("6.12") != std::string::npos);
 
-		// Incompatible rollback target must NOT be offered after host Qt upgrade
+		// Incompatible rollback target must NOT be offered after host Qt minor upgrade
 		fs::path qtStoreRoot = fixturesDir.parent_path() / "qt_upgrade_store";
 		fs::remove_all(qtStoreRoot);
 		Store qtStore(qtStoreRoot);
@@ -359,9 +360,10 @@ static void testValidatorMatrix(const fs::path &fixturesDir)
 		rNew.revision = "newrev2222222222";
 		assert(qtStore.registerInstalledRevision(rNew));
 		assert(qtStore.rollbackTargetFor(rNew.module, 1u, "6.12.0").has_value());
+		assert(qtStore.rollbackTargetFor(rNew.module, 1u, "6.12.1").has_value());
 		assert(!qtStore.rollbackTargetFor(rNew.module, 1u, "6.13.0").has_value());
 		assert(!qtStore.rollbackPluginToLkg(rNew.module, 1u, "6.13.0"));
-		std::cout << "  OK host Qt upgrade pauses incompatible qt-ui and blocks incompatible rollback\n";
+		std::cout << "  OK host Qt minor upgrade pauses incompatible qt-ui while patch upgrade stays compatible\n";
 	}
 
 	const char *badCases[] = {
@@ -460,7 +462,7 @@ def main():
     parser.add_argument("--tools-root", type=Path, default=REPO_ROOT.parent / "build-tools")
     parser.add_argument("--ndk-dir", type=Path, help="Optional explicit Android NDK directory")
     parser.add_argument("--deps-include-dir", type=Path, help="Optional android-deps include dir containing simde/")
-    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6120-review")
+    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6121-review")
     parser.add_argument("--skip-abi-check", action="store_true", help="Skip running verify-android-plugin-abi.py (when already run separately)")
     parser.add_argument("--device", help="ADB serial to run arm64-v8a C++ Store+Validator tests on-device")
     args = parser.parse_args()
@@ -675,7 +677,7 @@ bool obs_module_load(void) {
 
         host_sym_file = tmp / "host-symbols.txt"
         host_sym_file.write_text(
-            "# obs-android-host-symbols v1 qt=6.12.0\n"
+            "# obs-android-host-symbols v1 qt=6.12.1\n"
             "@liblibobs.so\nobs_get_version\n"
             "@libobs-frontend-api.so\nobs_frontend_add_dock_by_id\nobs_frontend_get_main_window\nobs_frontend_is_safe_mode_enabled\n"
             "@libQt6Widgets_arm64-v8a.so\n_ZN18QAbstractItemModel14QPrivateSignalC1Ev\n_ZN9QtPrivate15QSlotObjectBaseD1Ev\nfake_qt_public_sym\n",

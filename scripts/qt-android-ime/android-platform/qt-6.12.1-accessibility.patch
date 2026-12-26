@@ -1,29 +1,31 @@
+diff --git a/src/plugins/platforms/android/androidjniaccessibility.cpp b/src/plugins/platforms/android/androidjniaccessibility.cpp
+index 778d52e..6405e18 100644
 --- a/src/plugins/platforms/android/androidjniaccessibility.cpp
 +++ b/src/plugins/platforms/android/androidjniaccessibility.cpp
-@@ -21,7 +21,13 @@
+@@ -21,9 +21,13 @@
  #include <QtCore/QObject>
  #include <QtCore/qpointer.h>
  #include <QtCore/qscopeguard.h>
 +#include <QtCore/qsemaphore.h>
 +#include <QtCore/qthread.h>
  #include <QtCore/qvarlengtharray.h>
-+
-+#include <atomic>
+ 
+ #include <atomic>
 +#include <memory>
 +#include <utility>
  
  static const char m_qtTag[] = "Qt A11Y";
  
-@@ -71,6 +77,8 @@
+@@ -73,6 +77,8 @@ namespace QtAndroidAccessibility
      static int ACTION_EXPAND = 0;
  
-     static bool m_accessibilityActivated = false;
+     static std::atomic<bool> m_accessibilityActivated = false;
 +    static std::atomic_flag m_queryPending = ATOMIC_FLAG_INIT;
 +    static std::atomic_flag m_loggedQueryTimeout = ATOMIC_FLAG_INIT;
  
-     // This object is needed to schedule the execution of the code that
-     // deals with accessibility instances to the Qt main thread.
-@@ -97,21 +105,51 @@
+     static QList<QAccessible::Id> m_modalInterfaces;
+ 
+@@ -101,21 +107,51 @@ namespace QtAndroidAccessibility
              return;
          }
  
@@ -35,18 +37,16 @@
 -                                "main thread could lead to deadlock");
 +        if (QtAndroid::blockEventLoopsWhenSuspended()
 +                && QGuiApplication::applicationState() == Qt::ApplicationSuspended)
-             return;
--        }
--
--        if (!QtAndroid::blockEventLoopsWhenSuspended()
--            || QGuiApplication::applicationState() != Qt::ApplicationSuspended) {
--            QMetaObject::invokeMethod(context, func, Qt::BlockingQueuedConnection, retVal);
++            return;
 +
 +        if (context->thread() == QThread::currentThread()) {
 +            *retVal = func();
-+            return;
-+        }
-+
+             return;
+         }
+ 
+-        if (!QtAndroid::blockEventLoopsWhenSuspended()
+-            || QGuiApplication::applicationState() != Qt::ApplicationSuspended) {
+-            QMetaObject::invokeMethod(context, func, Qt::BlockingQueuedConnection, retVal);
 +        // EGL needs the Android UI thread to create new window surfaces.
 +        // Allow one bounded query at a time. When it times out, subsequent
 +        // notifications return immediately until Qt can service its queue.

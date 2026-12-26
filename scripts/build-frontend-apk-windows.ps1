@@ -386,6 +386,10 @@ if ($needConfigure) {
     if ($opensslDir) {
         $argsConfigure += "-DOpenSSL_DIR=$($opensslDir.Replace('\','/'))"
     }
+    $localQtBaseArchive = Join-Path $tools "Qt/$QtVersion/qtbase-v$QtVersion.tar.gz"
+    if (Test-Path -LiteralPath $localQtBaseArchive -PathType Leaf) {
+        $argsConfigure += "-DOBS_QTBASE_ARCHIVE=$($localQtBaseArchive.Replace('\','/'))"
+    }
     if ($ccache) {
         $ccachePath = $ccache.Replace('\', '/')
         $argsConfigure += "-DCMAKE_C_COMPILER_LAUNCHER=$ccachePath", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccachePath"

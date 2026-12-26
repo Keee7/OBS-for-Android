@@ -1,7 +1,7 @@
 {
   "sdk_version": "2.0.0",
   "abi_version": 1,
-  "qt_version": "6.12.0",
+  "qt_version": "6.12.1",
   "ndk_major": 30,
   "min_sdk": 29,
   "arch": "arm64-v8a",
@@ -88,6 +88,7 @@
     "obs_frontend_get_transition_duration",
     "obs_frontend_get_transitions",
     "obs_frontend_get_user_config",
+    "obs_frontend_get_virtualcam_output",
     "obs_frontend_is_safe_mode_enabled",
     "obs_frontend_is_theme_dark",
     "obs_frontend_paste_sceneitem",
@@ -123,11 +124,14 @@
     "obs_frontend_set_streaming_service",
     "obs_frontend_set_tbar_position",
     "obs_frontend_set_transition_duration",
+    "obs_frontend_start_virtualcam",
+    "obs_frontend_stop_virtualcam",
     "obs_frontend_streaming_active",
     "obs_frontend_streaming_start",
     "obs_frontend_streaming_stop",
     "obs_frontend_take_screenshot",
-    "obs_frontend_take_source_screenshot"
+    "obs_frontend_take_source_screenshot",
+    "obs_frontend_virtualcam_active"
   ],
   "allowed_qt_ui_frontend_api_symbols": [
     "obs_frontend_add_dock_by_id",
