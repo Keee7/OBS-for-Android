@@ -24,10 +24,17 @@ void android_vsync_swap_destroy(struct android_vsync_swap *swap);
 GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *swap, uint32_t width, uint32_t height);
 GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *swap);
 
+enum android_vsync_submit_result {
+	ANDROID_VSYNC_SUBMIT_OK = 0,
+	ANDROID_VSYNC_SUBMIT_SKIPPED = 1,
+	ANDROID_VSYNC_SUBMIT_SURFACE_LOST = 2,
+};
+
 /* Graphics-thread API: publishes the current write slot to the VSync presenter
  * thread with a GPU fence, optional OBS content timestamp/interval for cadence
- * pacing, and wakes the presenter. Returns false only if the underlying
- * EGLSurface was lost on the presenter thread (caller should invalidate and
- * retry the window surface). */
-bool android_vsync_swap_submit(struct android_vsync_swap *swap, uint64_t content_ts_ns, uint64_t content_interval_ns);
+ * pacing, and wakes the presenter. Distinguishes transient slot unavailability
+ * (SKIPPED; underlying EGLSurface remains valid) from surface loss
+ * (SURFACE_LOST; caller should invalidate and retry the window surface). */
+enum android_vsync_submit_result android_vsync_swap_submit(struct android_vsync_swap *swap, uint64_t content_ts_ns,
+							   uint64_t content_interval_ns);
 bool android_vsync_swap_surface_lost(struct android_vsync_swap *swap);

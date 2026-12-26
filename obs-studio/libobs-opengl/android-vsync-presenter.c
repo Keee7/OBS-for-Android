@@ -1462,8 +1462,12 @@ GLuint android_vsync_swap_prepare_fbo(struct android_vsync_swap *s, uint32_t wid
 	s->write_slot = chosen;
 	pthread_mutex_unlock(&p->mutex);
 
-	if (!ensure_slot_gl(&s->slots[chosen], width, height, s->surface_is_srgb))
+	if (!ensure_slot_gl(&s->slots[chosen], width, height, s->surface_is_srgb)) {
+		pthread_mutex_lock(&p->mutex);
+		s->write_slot = -1;
+		pthread_mutex_unlock(&p->mutex);
 		return 0;
+	}
 	return s->slots[chosen].fbo;
 }
 
@@ -1474,14 +1478,17 @@ GLuint android_vsync_swap_current_fbo(const struct android_vsync_swap *s)
 	return s->slots[s->write_slot].fbo;
 }
 
-bool android_vsync_swap_submit(struct android_vsync_swap *s, uint64_t content_ts_ns, uint64_t content_interval_ns)
+enum android_vsync_submit_result android_vsync_swap_submit(struct android_vsync_swap *s, uint64_t content_ts_ns,
+							   uint64_t content_interval_ns)
 {
 	if (!s)
-		return false;
+		return ANDROID_VSYNC_SUBMIT_SKIPPED;
 	struct android_vsync_presenter *p = s->presenter;
+	if (android_vsync_swap_surface_lost(s))
+		return ANDROID_VSYNC_SUBMIT_SURFACE_LOST;
 	const int slot_idx = s->write_slot;
 	if (slot_idx < 0 || slot_idx >= VSYNC_SLOT_COUNT || !s->slots[slot_idx].tex)
-		return false;
+		return ANDROID_VSYNC_SUBMIT_SKIPPED;
 
 	EGLSyncKHR sync = p->create_sync(p->display, EGL_SYNC_FENCE_KHR, NULL);
 	if (sync != EGL_NO_SYNC_KHR)
@@ -1551,7 +1558,7 @@ bool android_vsync_swap_submit(struct android_vsync_swap *s, uint64_t content_ts
 	if (need_wake)
 		wake_presenter(p);
 
-	return !lost;
+	return lost ? ANDROID_VSYNC_SUBMIT_SURFACE_LOST : ANDROID_VSYNC_SUBMIT_OK;
 }
 
 bool android_vsync_swap_surface_lost(struct android_vsync_swap *s)

@@ -600,9 +600,15 @@ void device_present(gs_device_t *device)
 	}
 
 	if (device->cur_swap->wi->vsync_swap) {
-		if (android_vsync_swap_submit(device->cur_swap->wi->vsync_swap, frame_time_ns, frame_interval_ns)) {
+		const enum android_vsync_submit_result submit_res = android_vsync_swap_submit(
+			device->cur_swap->wi->vsync_swap, frame_time_ns, frame_interval_ns);
+		if (submit_res == ANDROID_VSYNC_SUBMIT_OK) {
 			plat->last_present_status = GS_ANDROID_PRESENT_SUCCESS;
 			android_egl_retry_succeeded(&device->cur_swap->wi->retry);
+			return;
+		}
+		if (submit_res == ANDROID_VSYNC_SUBMIT_SKIPPED) {
+			plat->last_present_status = GS_ANDROID_PRESENT_NOT_READY;
 			return;
 		}
 		plat->last_present_status = GS_ANDROID_PRESENT_FAILED;
