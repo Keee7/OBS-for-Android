@@ -33,6 +33,9 @@
 #include <widgets/OBSAndroidDisplay.hpp>
 #include <widgets/OBSAndroidKeepAlive.hpp>
 #include <QCheckBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QSpacerItem>
 #endif
 #include <utility/BaseLexer.hpp>
 #include <utility/FFmpegCodec.hpp>
@@ -388,55 +391,61 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	keepScreenOnDuringCapture =
 		new QCheckBox(QTStr("Basic.Settings.General.KeepScreenOnDuringCapture"), ui->groupBox_16);
 	keepScreenOnDuringCapture->setObjectName(QStringLiteral("keepScreenOnDuringCapture"));
-	notificationQuickActions =
-		new QCheckBox(QTStr("Basic.Settings.General.NotificationQuickActions"), ui->groupBox_16);
-	notificationQuickActions->setObjectName(QStringLiteral("notificationQuickActions"));
-	floatingControlsEnabled =
-		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsEnabled"), ui->groupBox_16);
-	floatingControlsEnabled->setObjectName(QStringLiteral("floatingControlsEnabled"));
-	floatingControlsHideOnScreenCapture =
-		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsHideOnScreenCapture"), ui->groupBox_16);
-	floatingControlsHideOnScreenCapture->setObjectName(QStringLiteral("floatingControlsHideOnScreenCapture"));
-	quickLaunchAutoRecord =
-		new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoRecord"), ui->groupBox_16);
-	quickLaunchAutoRecord->setObjectName(QStringLiteral("quickLaunchAutoRecord"));
-	quickLaunchAutoStream =
-		new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoStream"), ui->groupBox_16);
-	quickLaunchAutoStream->setObjectName(QStringLiteral("quickLaunchAutoStream"));
 	if (ui->formLayout_2) {
 		ui->formLayout_2->addRow(QString(), keepScreenOnDuringCapture);
-		ui->formLayout_2->addRow(QString(), notificationQuickActions);
-		ui->formLayout_2->addRow(QString(), floatingControlsEnabled);
-		ui->formLayout_2->addRow(QString(), floatingControlsHideOnScreenCapture);
-
-		auto *quickTitle = new QLabel(QTStr("Basic.Settings.General.AndroidSystemQuickActions"), ui->groupBox_16);
-		QFont titleFont = quickTitle->font();
-		titleFont.setBold(true);
-		quickTitle->setFont(titleFont);
-		ui->formLayout_2->addRow(quickTitle);
-
-		if (obsAndroidQuickTilesSupportsAddRequest()) {
-			auto addTileRow = [&](const char *labelKey, ObsAndroidQuickTileId tileId) {
-				auto *btn = new QPushButton(QTStr("Basic.Settings.General.AndroidTileAdd"),
-							    ui->groupBox_16);
-				btn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-				connect(btn, &QPushButton::clicked, this,
-					[tileId] { obsAndroidQuickTilesRequestAdd(tileId); });
-				ui->formLayout_2->addRow(QTStr(labelKey), btn);
-			};
-			addTileRow("Basic.Settings.General.AndroidTileRecord", OBS_ANDROID_TILE_RECORD);
-			addTileRow("Basic.Settings.General.AndroidTileStream", OBS_ANDROID_TILE_STREAM);
-			addTileRow("Basic.Settings.General.AndroidTileReplay", OBS_ANDROID_TILE_REPLAY);
-			addTileRow("Basic.Settings.General.AndroidTileFloating", OBS_ANDROID_TILE_FLOATING);
-		}
-		ui->formLayout_2->addRow(QString(), quickLaunchAutoRecord);
-		ui->formLayout_2->addRow(QString(), quickLaunchAutoStream);
 	}
+
+	auto *quickActionsGroup =
+		new QGroupBox(QTStr("Basic.Settings.General.AndroidSystemQuickActions"), ui->widget_2);
+	quickActionsGroup->setObjectName(QStringLiteral("androidSystemQuickActionsGroupBox"));
+	auto *quickForm = new QFormLayout(quickActionsGroup);
+	quickForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+	quickForm->setLabelAlignment(Qt::AlignRight | Qt::AlignTrailing | Qt::AlignVCenter);
+	QMargins quickMargins = quickForm->contentsMargins();
+	quickMargins.setTop(2);
+	quickForm->setContentsMargins(quickMargins);
+
+	notificationQuickActions =
+		new QCheckBox(QTStr("Basic.Settings.General.NotificationQuickActions"), quickActionsGroup);
+	notificationQuickActions->setObjectName(QStringLiteral("notificationQuickActions"));
+	floatingControlsEnabled =
+		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsEnabled"), quickActionsGroup);
+	floatingControlsEnabled->setObjectName(QStringLiteral("floatingControlsEnabled"));
+	floatingControlsHideOnScreenCapture =
+		new QCheckBox(QTStr("Basic.Settings.General.FloatingControlsHideOnScreenCapture"), quickActionsGroup);
+	floatingControlsHideOnScreenCapture->setObjectName(QStringLiteral("floatingControlsHideOnScreenCapture"));
+	quickTilesEnabled =
+		new QCheckBox(QTStr("Basic.Settings.General.AndroidQuickTilesEnabled"), quickActionsGroup);
+	quickTilesEnabled->setObjectName(QStringLiteral("quickTilesEnabled"));
+	quickLaunchAutoRecord = new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoRecord"), quickActionsGroup);
+	quickLaunchAutoRecord->setObjectName(QStringLiteral("quickLaunchAutoRecord"));
+	quickLaunchAutoStream = new QCheckBox(QTStr("Basic.Settings.General.QuickLaunchAutoStream"), quickActionsGroup);
+	quickLaunchAutoStream->setObjectName(QStringLiteral("quickLaunchAutoStream"));
+
+	quickForm->setItem(0, QFormLayout::LabelRole,
+			   new QSpacerItem(170, 5, QSizePolicy::Fixed, QSizePolicy::Minimum));
+	quickForm->setWidget(0, QFormLayout::FieldRole, notificationQuickActions);
+	quickForm->setWidget(1, QFormLayout::FieldRole, floatingControlsEnabled);
+	quickForm->setWidget(2, QFormLayout::FieldRole, floatingControlsHideOnScreenCapture);
+	quickForm->setWidget(3, QFormLayout::FieldRole, quickTilesEnabled);
+	quickForm->setWidget(4, QFormLayout::FieldRole, quickLaunchAutoRecord);
+	quickForm->setWidget(5, QFormLayout::FieldRole, quickLaunchAutoStream);
+
+	if (ui->verticalLayout_20) {
+		const int outputIdx = ui->verticalLayout_20->indexOf(ui->groupBox_16);
+		if (outputIdx >= 0) {
+			ui->verticalLayout_20->insertWidget(outputIdx + 1, quickActionsGroup);
+		} else {
+			ui->verticalLayout_20->addWidget(quickActionsGroup);
+		}
+	}
+
 	connect(floatingControlsEnabled, &QCheckBox::toggled, floatingControlsHideOnScreenCapture, &QWidget::setEnabled);
 	HookWidget(keepScreenOnDuringCapture, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(notificationQuickActions, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(floatingControlsEnabled, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(floatingControlsHideOnScreenCapture, CHECK_CHANGED, GENERAL_CHANGED);
+	HookWidget(quickTilesEnabled, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(quickLaunchAutoRecord, CHECK_CHANGED, GENERAL_CHANGED);
 	HookWidget(quickLaunchAutoStream, CHECK_CHANGED, GENERAL_CHANGED);
 #endif
@@ -1718,6 +1727,10 @@ void OBSBasicSettings::LoadGeneralSettings()
 			floatingControlsHideOnScreenCapture->setChecked(hideOnCapture);
 			floatingControlsHideOnScreenCapture->setEnabled(floatingOn);
 		}
+	}
+	if (quickTilesEnabled) {
+		bool tilesOn = config_get_bool(App()->GetUserConfig(), "BasicWindow", "AndroidQuickTilesEnabled");
+		quickTilesEnabled->setChecked(tilesOn);
 	}
 	if (quickLaunchAutoRecord) {
 		bool autoRec = config_get_bool(App()->GetUserConfig(), "BasicWindow", "QuickLaunchAutoRecord");
@@ -3697,6 +3710,14 @@ void OBSBasicSettings::SaveGeneralSettings()
 	if (floatingControlsHideOnScreenCapture && WidgetChanged(floatingControlsHideOnScreenCapture)) {
 		config_set_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture",
 				floatingControlsHideOnScreenCapture->isChecked());
+		syncAndroidControls = true;
+	}
+	if (quickTilesEnabled && WidgetChanged(quickTilesEnabled)) {
+		const bool wasEnabled =
+			config_get_bool(App()->GetUserConfig(), "BasicWindow", "AndroidQuickTilesEnabled");
+		const bool enabled = quickTilesEnabled->isChecked();
+		config_set_bool(App()->GetUserConfig(), "BasicWindow", "AndroidQuickTilesEnabled", enabled);
+		obsAndroidQuickTilesSetEnabled(enabled, enabled && !wasEnabled);
 		syncAndroidControls = true;
 	}
 	if (quickLaunchAutoRecord && WidgetChanged(quickLaunchAutoRecord)) {

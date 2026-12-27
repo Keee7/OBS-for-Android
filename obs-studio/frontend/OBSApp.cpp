@@ -432,6 +432,7 @@ void OBSApp::InitUserConfigDefaults()
 	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsEnabled", false);
 	/* 录屏时默认保留悬浮窗（以低透明紧贴边缘形态尽量减少遮挡），需要完全避让入画时可手动勾选自动隐藏。 */
 	config_set_default_bool(userConfig, "BasicWindow", "FloatingControlsHideOnScreenCapture", false);
+	config_set_default_bool(userConfig, "BasicWindow", "AndroidQuickTilesEnabled", true);
 	config_set_default_bool(userConfig, "BasicWindow", "QuickLaunchAutoRecord", true);
 	config_set_default_bool(userConfig, "BasicWindow", "QuickLaunchAutoStream", false);
 	config_set_default_bool(userConfig, "BasicWindow", "VerticalVolumeControl", false);

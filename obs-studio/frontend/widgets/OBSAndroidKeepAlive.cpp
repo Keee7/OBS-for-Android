@@ -275,6 +275,15 @@ bool obsAndroidQuickTilesRequestAdd(ObsAndroidQuickTileId tileId)
 						      jint(static_cast<int>(tileId))) != 0;
 }
 
+void obsAndroidQuickTilesSetEnabled(bool enabled, bool requestAdd)
+{
+	const QJniObject context = obsAndroidContext();
+	if (!context.isValid())
+		return;
+	QJniObject::callStaticMethod<void>(kTileClass, "setAllTilesEnabled", "(Landroid/content/Context;ZZ)V",
+					   context.object<jobject>(), jboolean(enabled), jboolean(requestAdd));
+}
+
 bool obsAndroidFloatingControlsSupportsSingleAppCapture()
 {
 	/* Android 14 (API 34)+ 支持单应用录屏采集，该模式下全局悬浮窗不会被录入画面，

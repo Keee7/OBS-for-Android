@@ -84,3 +84,4 @@ void obsAndroidKeepAliveSyncQuickTileState(int actionFlags);
 void obsAndroidKeepAliveBringToFront();
 bool obsAndroidQuickTilesSupportsAddRequest();
 bool obsAndroidQuickTilesRequestAdd(ObsAndroidQuickTileId tileId);
+void obsAndroidQuickTilesSetEnabled(bool enabled, bool requestAdd = false);

@@ -222,6 +222,7 @@ private:
 	QCheckBox *notificationQuickActions = nullptr;
 	QCheckBox *floatingControlsEnabled = nullptr;
 	QCheckBox *floatingControlsHideOnScreenCapture = nullptr;
+	QCheckBox *quickTilesEnabled = nullptr;
 	QCheckBox *quickLaunchAutoRecord = nullptr;
 	QCheckBox *quickLaunchAutoStream = nullptr;
 	void UpdateAndroidHevcMain10Options();

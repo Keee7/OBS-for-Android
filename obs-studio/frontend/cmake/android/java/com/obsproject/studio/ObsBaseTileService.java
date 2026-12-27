@@ -19,6 +19,7 @@ import android.app.StatusBarManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
 import android.os.Build;
@@ -30,11 +31,14 @@ import android.util.Log;
 
 import com.obsproject.studio.R;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 
 @TargetApi(Build.VERSION_CODES.N)
 public abstract class ObsBaseTileService extends TileService {
@@ -61,6 +65,11 @@ public abstract class ObsBaseTileService extends TileService {
     private static volatile boolean lastRefreshedFloating = false;
     private static volatile String lastRefreshedLocale = "";
     private static volatile boolean hasRefreshedOnce = false;
+    private static volatile boolean allTilesEnabled = true;
+    private static volatile boolean hasAppliedTileEnabled = false;
+    private static final Object TILE_STATE_LOCK = new Object();
+    private static final AtomicLong ADD_REQUEST_GENERATION = new AtomicLong(0);
+    private static Runnable pendingAddRunnable = null;
 
     @Override
     public void onStartListening() {
@@ -203,7 +212,7 @@ public abstract class ObsBaseTileService extends TileService {
 
     /** Request SystemUI to refresh all OBS tiles only when observable state actually changed. */
     public static void requestAllTilesRefresh(Context ctx, boolean force) {
-        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !allTilesEnabled)
             return;
         final int lifecycle = ObsForegroundService.getLifecycleState();
         final int flags = ObsForegroundService.getLastActionFlags();
@@ -247,6 +256,136 @@ public abstract class ObsBaseTileService extends TileService {
         }
     }
 
+    /**
+     * Enable or disable all OBS Quick Settings TileService components together.
+     * Uses atomic PackageManager.setComponentEnabledSettings() on API 33+ and falls back
+     * to per-component updates on older APIs, only caching completion when every component
+     * succeeds so transient failures self-heal on the next sync.
+     * When enabled and requestAdd is true on API 33+, sequentially prompts SystemUI
+     * to add any tiles not already present (stopping immediately if the user cancels or
+     * if a newer toggle invalidates the request generation).
+     */
+    public static void setAllTilesEnabled(Context ctx, boolean enabled, boolean requestAdd) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
+            return;
+        final Context app = ctx.getApplicationContext();
+        final boolean changed;
+        final boolean allSucceeded;
+        final long generation;
+        synchronized (TILE_STATE_LOCK) {
+            if (hasAppliedTileEnabled && allTilesEnabled == enabled && !requestAdd)
+                return;
+            allTilesEnabled = enabled;
+            generation = ADD_REQUEST_GENERATION.incrementAndGet();
+            if (pendingAddRunnable != null) {
+                MAIN_HANDLER.removeCallbacks(pendingAddRunnable);
+                pendingAddRunnable = null;
+            }
+
+            final PackageManager pm = app.getPackageManager();
+            if (pm == null) {
+                hasAppliedTileEnabled = false;
+                if (!enabled)
+                    hasRefreshedOnce = false;
+                return;
+            }
+
+            boolean batchSucceeded = true;
+            boolean anyChanged = false;
+            final List<PackageManager.ComponentEnabledSetting> pendingBatch =
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                            ? new ArrayList<PackageManager.ComponentEnabledSetting>(ALL_TILE_CLASSES.length)
+                            : null;
+            for (Class<?> cls : ALL_TILE_CLASSES) {
+                try {
+                    final ComponentName cn = new ComponentName(app, cls);
+                    final int current = pm.getComponentEnabledSetting(cn);
+                    final int targetState = enabled
+                            ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+                    final boolean needsChange = enabled
+                            ? (current == PackageManager.COMPONENT_ENABLED_STATE_DISABLED)
+                            : (current != PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
+                    if (!needsChange)
+                        continue;
+                    if (pendingBatch != null) {
+                        pendingBatch.add(new PackageManager.ComponentEnabledSetting(
+                                cn, targetState, PackageManager.DONT_KILL_APP));
+                    } else {
+                        pm.setComponentEnabledSetting(cn, targetState, PackageManager.DONT_KILL_APP);
+                        anyChanged = true;
+                    }
+                } catch (Throwable t) {
+                    batchSucceeded = false;
+                    Log.w(TAG, "setComponentEnabledSetting(" + cls.getSimpleName() + ", " + enabled + ") 失败: " + t);
+                }
+            }
+            if (pendingBatch != null && !pendingBatch.isEmpty() && batchSucceeded) {
+                try {
+                    pm.setComponentEnabledSettings(pendingBatch);
+                    anyChanged = true;
+                } catch (Throwable t) {
+                    batchSucceeded = false;
+                    Log.w(TAG, "setComponentEnabledSettings(count=" + pendingBatch.size() + ", " + enabled
+                            + ") 失败: " + t);
+                }
+            }
+
+            hasAppliedTileEnabled = batchSucceeded;
+            allSucceeded = batchSucceeded;
+            changed = anyChanged;
+
+            if (enabled && allSucceeded && requestAdd && supportsAddTileRequest()) {
+                final long delayMs = changed ? 250L : 0L;
+                final Runnable runnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (TILE_STATE_LOCK) {
+                            if (pendingAddRunnable == this) {
+                                pendingAddRunnable = null;
+                            }
+                        }
+                        if (allTilesEnabled && ADD_REQUEST_GENERATION.get() == generation) {
+                            requestAddTileChain(app, 0, generation);
+                        }
+                    }
+                };
+                pendingAddRunnable = runnable;
+                MAIN_HANDLER.postDelayed(runnable, delayMs);
+            } else if (!enabled) {
+                hasRefreshedOnce = false;
+            }
+        }
+        if (enabled && allSucceeded) {
+            requestAllTilesRefresh(app, true);
+        }
+    }
+
+    private static final int[] ALL_TILE_IDS = new int[] {
+        TILE_RECORD,
+        TILE_STREAM,
+        TILE_REPLAY,
+        TILE_FLOATING,
+    };
+
+    private static void requestAddTileChain(final Context app, final int index, final long generation) {
+        if (app == null || !allTilesEnabled || ADD_REQUEST_GENERATION.get() != generation
+                || index < 0 || index >= ALL_TILE_IDS.length)
+            return;
+        requestAddTileWithCallback(app, ALL_TILE_IDS[index], new java.util.function.Consumer<Integer>() {
+            @Override
+            public void accept(Integer resultCode) {
+                if (!allTilesEnabled || ADD_REQUEST_GENERATION.get() != generation)
+                    return;
+                if (resultCode != null
+                        && (resultCode == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                            || resultCode == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED)) {
+                    requestAddTileChain(app, index + 1, generation);
+                }
+            }
+        });
+    }
+
     /** Android 13+ (API 33): whether StatusBarManager.requestAddTileService is supported. */
     public static boolean supportsAddTileRequest() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
@@ -254,6 +393,11 @@ public abstract class ObsBaseTileService extends TileService {
 
     /** Android 13+ (API 33): request SystemUI to add one specific OBS tile. */
     public static boolean requestAddTile(Context ctx, int tileId) {
+        return requestAddTileWithCallback(ctx, tileId, null);
+    }
+
+    private static boolean requestAddTileWithCallback(Context ctx, int tileId,
+            final java.util.function.Consumer<Integer> onResult) {
         if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
             return false;
         final Context app = ctx.getApplicationContext();
@@ -298,6 +442,9 @@ public abstract class ObsBaseTileService extends TileService {
                 @Override
                 public void accept(Integer resultCode) {
                     Log.i(TAG, "requestAddTileService(" + cls.getSimpleName() + ") result=" + resultCode);
+                    if (onResult != null) {
+                        onResult.accept(resultCode);
+                    }
                 }
             });
             return true;

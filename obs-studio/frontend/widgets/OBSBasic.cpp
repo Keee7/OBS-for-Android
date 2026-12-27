@@ -2779,6 +2779,8 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 	const bool floatingEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsEnabled");
 	const bool floatingHideOnCapture =
 		config_get_bool(App()->GetUserConfig(), "BasicWindow", "FloatingControlsHideOnScreenCapture");
+	const bool quickTilesEnabled =
+		config_get_bool(App()->GetUserConfig(), "BasicWindow", "AndroidQuickTilesEnabled");
 	const char *state = streaming && recording ? (recPaused ? "streaming+recording-paused" : "streaming+recording")
 			    : streaming            ? "streaming"
 			    : recording            ? (recPaused ? "recording-paused" : "recording")
@@ -2800,6 +2802,7 @@ void OBSBasic::SyncAndroidKeepAlive(bool reapplyScreenFlag)
 	if (config_get_bool(App()->GetUserConfig(), "BasicWindow", "WarnBeforeStoppingStream"))
 		actionFlags |= OBS_ANDROID_NOTIF_FLAG_WARN_STOP_STREAM;
 	obsAndroidKeepAliveSetQuickActionsEnabled(notifQuickActions);
+	obsAndroidQuickTilesSetEnabled(quickTilesEnabled, false);
 	obsAndroidKeepAliveSyncQuickTileState(actionFlags);
 	bool captureActive;
 	const bool synced = obsAndroidKeepAliveSetRunning(streaming || recording || replay, state, captureActive,
