@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "android-vsync-presenter.h"
+#include "android-vsync-period.h"
 #include "gl-subsystem.h"
 
 #include <android/looper.h>
@@ -24,10 +25,7 @@
 #define VSYNC_STATS_WINDOW_NS UINT64_C(5000000000)
 #define VSYNC_DETACH_TIMEOUT_NS UINT64_C(500000000)
 #define VSYNC_SHUTDOWN_TIMEOUT_NS UINT64_C(1000000000)
-#define VSYNC_MIN_PERIOD_NS UINT64_C(3000000)      /* ~333 Hz upper bound */
-#define VSYNC_MAX_PERIOD_NS UINT64_C(50000000)     /* 20 Hz lower bound */
-#define VSYNC_DEFAULT_PERIOD_NS UINT64_C(16666667) /* 60 Hz fallback */
-#define VSYNC_REANCHOR_GAP_NS UINT64_C(500000000)  /* 500 ms idle gap */
+#define VSYNC_REANCHOR_GAP_NS UINT64_C(500000000) /* 500 ms idle gap */
 #define VSYNC_MIN_DEADLINE_MARGIN_NS UINT64_C(5000000)
 #define VSYNC_MAX_DEADLINE_MARGIN_NS UINT64_C(12000000)
 #define VSYNC_SWAP_MARGIN_EXTRA_NS UINT64_C(2000000)
@@ -164,14 +162,11 @@ struct android_vsync_presenter {
 	bool stopping;
 	bool thread_exited;
 	bool vsync_armed;
+	enum android_vsync_cb_kind vsync_armed_kind;
 	uint64_t vsync_gen;
 
 	/* Display VSync timing & swap duration tracking (protected by mutex). */
-	uint64_t reported_vsync_period_ns;
-	uint64_t live_vsync_period_ns;
-	uint64_t probed_vsync_period_ns;
-	uint64_t probe_prev_frame_time_ns;
-	bool probe_pending;
+	struct android_vsync_period_tracker period;
 	uint64_t swap_ema_ns;
 
 	pthread_mutex_t mutex;
@@ -237,20 +232,9 @@ static bool display_stats_enabled(void)
 	return __system_property_get("debug.obs.display_stats", val) > 0 && strcmp(val, "1") == 0;
 }
 
-static bool valid_vsync_period(uint64_t ns)
-{
-	return ns >= VSYNC_MIN_PERIOD_NS && ns <= VSYNC_MAX_PERIOD_NS;
-}
-
 static uint64_t presenter_effective_vsync_period_locked(const struct android_vsync_presenter *p)
 {
-	if (valid_vsync_period(p->live_vsync_period_ns))
-		return p->live_vsync_period_ns;
-	if (valid_vsync_period(p->reported_vsync_period_ns))
-		return p->reported_vsync_period_ns;
-	if (valid_vsync_period(p->probed_vsync_period_ns))
-		return p->probed_vsync_period_ns;
-	return VSYNC_DEFAULT_PERIOD_NS;
+	return android_vsync_period_effective(&p->period);
 }
 
 static bool swap_slot_in_pending_locked(const struct android_vsync_swap *s, int slot_idx)
@@ -275,7 +259,8 @@ static bool pacer_decide(struct android_present_pacer *pacer, uint64_t content_t
 	if (!pacing_enabled)
 		return true;
 
-	const uint64_t td = valid_vsync_period(cb->vsync_period_ns) ? cb->vsync_period_ns : VSYNC_DEFAULT_PERIOD_NS;
+	const uint64_t td = android_vsync_valid_period(cb->vsync_period_ns) ? cb->vsync_period_ns
+									    : ANDROID_VSYNC_DEFAULT_PERIOD_NS;
 	const uint64_t safe_present = cb->safe_present_ns;
 
 	/* Fast path: unpaced caller or content rate >= display refresh rate (e.g. 60fps@60Hz,
@@ -604,7 +589,7 @@ static void presenter_ack_detaching_locked(struct android_vsync_presenter *p)
 	}
 }
 
-static void presenter_arm_vsync_locked(struct android_vsync_presenter *p);
+static void presenter_arm_vsync_locked(struct android_vsync_presenter *p, enum android_vsync_cb_kind kind);
 
 static void presenter_handle_vsync(struct android_vsync_presenter *p, const struct vsync_callback_info *cb)
 {
@@ -620,11 +605,13 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p, const stru
 	p->stats.last_td_us = (uint32_t)(cb->vsync_period_ns / 1000ULL);
 	p->stats.last_tl_idx = (uint32_t)cb->timeline_idx;
 	p->stats.last_tl_len = (uint32_t)cb->timeline_len;
+	const bool hold_present = android_vsync_period_consume_quiet_hold(&p->period);
 
 	/* Present at most one snapshot per swapchain per VSync callback; newly arriving
 	 * frames or deferred swapchains wait for the next VSync so no single window can
-	 * starve others. */
-	for (;;) {
+	 * starve others. Skip swapping briefly during a bounded quiet probe so sustained
+	 * slow swaps cannot indefinitely mask a real refresh-rate change. */
+	for (; !hold_present;) {
 		struct android_vsync_swap *target = NULL;
 		int slot_idx = -1;
 		EGLSurface surf = EGL_NO_SURFACE;
@@ -791,21 +778,35 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p, const stru
 		}
 	}
 
-	presenter_stats_maybe_flush(p, os_gettime_ns());
+	const uint64_t end_ns = os_gettime_ns();
+	presenter_stats_maybe_flush(p, end_ns);
 
-	/* If any swapchain still has pending or deferred frames (or API 29 period probe
-	 * is in progress), arm the next VSync immediately. */
-	bool need_next = p->probe_pending;
-	if (!need_next) {
-		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
-			if (!s->detaching && !s->surface_lost && s->pending_count > 0) {
+	/* If any swapchain still has pending or deferred frames (or a legacy period probe
+	 * burst is active while at least one live swapchain exists), arm the next VSync
+	 * back-to-back. Mark callbacks armed past 75% of the current VSync period as
+	 * OVERRUN so slow swaps / GPU stalls cannot masquerade as a lower refresh rate. */
+	bool has_live_swap = false;
+	bool need_next = false;
+	for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
+		if (!s->detaching && !s->surface_lost && s->surface != EGL_NO_SURFACE) {
+			has_live_swap = true;
+			if (s->pending_count > 0) {
 				need_next = true;
 				break;
 			}
 		}
 	}
-	if (need_next)
-		presenter_arm_vsync_locked(p);
+	if (!need_next) {
+		if (has_live_swap && android_vsync_period_needs_next_vsync(&p->period))
+			need_next = true;
+		else if (!has_live_swap)
+			android_vsync_period_suspend_probe(&p->period);
+	}
+	if (need_next) {
+		const uint64_t overrun_thresh = android_vsync_period_overrun_threshold(&p->period);
+		const bool overrun = end_ns > cb->frame_time_ns && (end_ns - cb->frame_time_ns) >= overrun_thresh;
+		presenter_arm_vsync_locked(p, overrun ? ANDROID_VSYNC_CB_OVERRUN : ANDROID_VSYNC_CB_CONSECUTIVE);
+	}
 	pthread_mutex_unlock(&p->mutex);
 }
 
@@ -828,20 +829,20 @@ static void on_vsync_data_cb(const AChoreographerFrameCallbackData *cb_data, voi
 	const size_t len = p->choreo_data_timelines_len(cb_data);
 	const size_t pref = p->choreo_data_pref_timeline(cb_data);
 
-	pthread_mutex_lock(&p->mutex);
-	const uint64_t margin = presenter_deadline_margin_locked(p);
-	uint64_t td = presenter_effective_vsync_period_locked(p);
+	uint64_t timeline_period_ns = 0;
 	if (len >= 2) {
 		const int64_t e0 = p->choreo_data_exp_present(cb_data, 0);
 		const int64_t e1 = p->choreo_data_exp_present(cb_data, 1);
-		if (e0 > 0 && e1 > e0) {
-			const uint64_t d = (uint64_t)(e1 - e0);
-			if (valid_vsync_period(d)) {
-				p->live_vsync_period_ns = d;
-				td = d;
-			}
-		}
+		if (e0 > 0 && e1 > e0)
+			timeline_period_ns = (uint64_t)(e1 - e0);
 	}
+
+	pthread_mutex_lock(&p->mutex);
+	const enum android_vsync_cb_kind cb_kind = p->vsync_armed_kind;
+	p->vsync_armed_kind = ANDROID_VSYNC_CB_IDLE;
+	const uint64_t margin = presenter_deadline_margin_locked(p);
+	const uint64_t td =
+		android_vsync_period_on_timeline(&p->period, frame_time_ns, timeline_period_ns, cb_kind, NULL);
 	pthread_mutex_unlock(&p->mutex);
 
 	size_t chosen = (len > 0 && pref < len) ? pref : 0;
@@ -882,22 +883,20 @@ static void on_vsync_data_cb(const AChoreographerFrameCallbackData *cb_data, voi
 
 static void handle_legacy_vsync(struct android_vsync_presenter *p, uint64_t frame_time_ns)
 {
+	bool period_changed = false;
+	bool overrides_reported = false;
 	pthread_mutex_lock(&p->mutex);
-	if (!valid_vsync_period(p->reported_vsync_period_ns) && !valid_vsync_period(p->probed_vsync_period_ns)) {
-		if (p->probe_pending && frame_time_ns > p->probe_prev_frame_time_ns) {
-			const uint64_t dt = frame_time_ns - p->probe_prev_frame_time_ns;
-			if (valid_vsync_period(dt))
-				p->probed_vsync_period_ns = dt;
-			p->probe_pending = false;
-		} else if (!p->probe_pending) {
-			p->probe_prev_frame_time_ns = frame_time_ns;
-			p->probe_pending = true;
-		}
-	} else {
-		p->probe_pending = false;
-	}
-	const uint64_t td = presenter_effective_vsync_period_locked(p);
+	const enum android_vsync_cb_kind cb_kind = p->vsync_armed_kind;
+	p->vsync_armed_kind = ANDROID_VSYNC_CB_IDLE;
+	const uint64_t td = android_vsync_period_on_legacy_cb(&p->period, frame_time_ns, cb_kind, &period_changed);
+	overrides_reported = p->period.probed_overrides_reported;
 	pthread_mutex_unlock(&p->mutex);
+
+	if (period_changed) {
+		blog(LOG_INFO, "Android VSync presenter: probed display refresh period updated to %lluus (%.2f Hz)%s",
+		     (unsigned long long)(td / 1000ULL), 1000000000.0 / (double)td,
+		     overrides_reported ? " [overriding stale refresh_cb]" : "");
+	}
 
 	const uint64_t lead_vsyncs = (td >= UINT64_C(14000000)) ? 1ULL : ((UINT64_C(20000000) + td - 1ULL) / td);
 	const struct vsync_callback_info info = {
@@ -928,24 +927,23 @@ static void on_refresh_rate_cb(int64_t vsync_period_ns, void *data)
 	if (!p || vsync_period_ns <= 0)
 		return;
 	const uint64_t td = (uint64_t)vsync_period_ns;
-	if (!valid_vsync_period(td))
+	if (!android_vsync_valid_period(td))
 		return;
 	pthread_mutex_lock(&p->mutex);
-	const uint64_t prev = p->reported_vsync_period_ns;
-	p->reported_vsync_period_ns = td;
-	p->probe_pending = false;
+	const bool changed = android_vsync_period_on_refresh_rate(&p->period, td);
 	pthread_mutex_unlock(&p->mutex);
-	if (prev != td) {
+	if (changed) {
 		blog(LOG_INFO, "Android VSync presenter: display refresh period updated to %lluus (%.2f Hz)",
 		     (unsigned long long)(td / 1000ULL), 1000000000.0 / (double)td);
 	}
 }
 
-static void presenter_arm_vsync_locked(struct android_vsync_presenter *p)
+static void presenter_arm_vsync_locked(struct android_vsync_presenter *p, enum android_vsync_cb_kind kind)
 {
 	if (p->vsync_armed || p->stopping || !p->choreo)
 		return;
 	p->vsync_armed = true;
+	p->vsync_armed_kind = kind;
 	if (p->choreo_post_vsync_cb)
 		p->choreo_post_vsync_cb(p->choreo, on_vsync_data_cb, p);
 	else if (p->choreo_post_cb64)
@@ -967,7 +965,7 @@ static int on_wake_fd(int fd, int events, void *data)
 	if (!p->stopping) {
 		for (struct android_vsync_swap *s = p->swaps; s; s = s->next) {
 			if (!s->detaching && !s->surface_lost && s->pending_count > 0) {
-				presenter_arm_vsync_locked(p);
+				presenter_arm_vsync_locked(p, ANDROID_VSYNC_CB_IDLE);
 				break;
 			}
 		}
@@ -1275,6 +1273,15 @@ bool android_vsync_presenter_is_active(const struct android_vsync_presenter *p)
 	return p && p->active;
 }
 
+void android_vsync_presenter_request_reprobe(struct android_vsync_presenter *p)
+{
+	if (!p || !p->active)
+		return;
+	pthread_mutex_lock(&p->mutex);
+	android_vsync_period_request_reprobe(&p->period);
+	pthread_mutex_unlock(&p->mutex);
+}
+
 static void destroy_slot_gl(struct vsync_slot *slot)
 {
 	if (slot->fbo) {
@@ -1366,6 +1373,7 @@ struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presen
 	pthread_mutex_lock(&p->mutex);
 	s->next = p->swaps;
 	p->swaps = s;
+	android_vsync_period_request_reprobe(&p->period);
 	pthread_mutex_unlock(&p->mutex);
 	return s;
 }
@@ -1572,7 +1580,8 @@ enum android_vsync_submit_result android_vsync_swap_submit(struct android_vsync_
 	if (!lost) {
 		const uint64_t td = presenter_effective_vsync_period_locked(p);
 		const bool content_faster_than_display =
-			content_interval_ns > 0 && valid_vsync_period(td) && content_interval_ns < (td * 19ULL) / 20ULL;
+			content_interval_ns > 0 && android_vsync_valid_period(td) &&
+			content_interval_ns < (td * 19ULL) / 20ULL;
 		const int max_q = (p->pacing_enabled && !content_faster_than_display) ? VSYNC_PENDING_CAP : 1;
 
 		int existing_pos = -1;

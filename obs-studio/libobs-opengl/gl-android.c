@@ -701,6 +701,13 @@ void device_android_set_present_pacing(gs_device_t *device, uint64_t frame_time_
 	device->plat->next_present_interval_ns = frame_interval_ns;
 }
 
+void device_android_request_vsync_reprobe(gs_device_t *device)
+{
+	if (!device || !device->plat || !device->plat->vsync_presenter)
+		return;
+	android_vsync_presenter_request_reprobe(device->plat->vsync_presenter);
+}
+
 void device_android_gpu_timer_begin(gs_device_t *device)
 {
 	struct gs_swap_chain *swap = device ? device->cur_swap : NULL;

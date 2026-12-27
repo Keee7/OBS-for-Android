@@ -65,6 +65,7 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	GRAPHICS_IMPORT_OPTIONAL(device_android_texture_last_upload_failed);
 	GRAPHICS_IMPORT(device_android_last_present_status);
 	GRAPHICS_IMPORT_OPTIONAL(device_android_set_present_pacing);
+	GRAPHICS_IMPORT_OPTIONAL(device_android_request_vsync_reprobe);
 	GRAPHICS_IMPORT(device_android_gpu_timer_begin);
 	GRAPHICS_IMPORT(device_android_gpu_timer_end);
 	GRAPHICS_IMPORT(device_android_gpu_stage_begin);

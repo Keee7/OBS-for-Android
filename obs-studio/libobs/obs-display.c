@@ -268,20 +268,27 @@ void render_display(struct obs_display *display)
 			android_display_stats_note_bg_skip(display, os_gettime_ns());
 		return;
 	}
+	const bool android_vsync_reprobe = display->android_vsync_reprobe;
 	const uint64_t interval = obs->video.video_frame_interval_ns;
 	const bool preview = display->android_main_preview && obs->video.android_surface_active;
 	if (display->android_main_preview &&
 	    android_preview_skip(&display->android_pacing, preview, interval, obs->video.video_time,
 				 obs->video.lagged_frames) &&
-	    !update_color_space && cx == display->cx && cy == display->cy) {
+	    !update_color_space && !android_vsync_reprobe && cx == display->cx && cy == display->cy) {
 		pthread_mutex_unlock(&display->draw_info_mutex);
 		return;
 	}
+	display->android_vsync_reprobe = false;
 #endif
 
 	display->update_color_space = false;
 
 	pthread_mutex_unlock(&display->draw_info_mutex);
+
+#ifdef __ANDROID__
+	if (android_vsync_reprobe)
+		gs_android_request_vsync_reprobe();
+#endif
 
 	/* -------------------------------------------- */
 
@@ -369,8 +376,30 @@ void obs_display_set_android_background_paused(obs_display_t *display, bool paus
 	if (!display)
 		return;
 	pthread_mutex_lock(&display->draw_info_mutex);
+	const bool resumed = display->android_bg_paused && !paused;
 	display->android_bg_paused = paused;
+	if (resumed)
+		display->android_vsync_reprobe = true;
 	pthread_mutex_unlock(&display->draw_info_mutex);
+}
+
+void obs_display_request_android_vsync_reprobe(obs_display_t *display)
+{
+	if (display) {
+		pthread_mutex_lock(&display->draw_info_mutex);
+		display->android_vsync_reprobe = true;
+		pthread_mutex_unlock(&display->draw_info_mutex);
+		return;
+	}
+	if (!obs)
+		return;
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	for (struct obs_display *d = obs->data.first_display; d; d = d->next) {
+		pthread_mutex_lock(&d->draw_info_mutex);
+		d->android_vsync_reprobe = true;
+		pthread_mutex_unlock(&d->draw_info_mutex);
+	}
+	pthread_mutex_unlock(&obs->data.displays_mutex);
 }
 #endif
 

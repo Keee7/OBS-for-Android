@@ -310,6 +310,7 @@ struct obs_display {
 	/* Protected by draw_info_mutex: */
 	bool android_bg_paused;
 	bool android_main_preview;
+	bool android_vsync_reprobe;
 	/* Owned exclusively by the graphics render thread: */
 	struct android_display_stats android_stats;
 	struct android_preview_pacing android_pacing;

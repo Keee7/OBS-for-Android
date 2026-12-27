@@ -1061,6 +1061,7 @@ EXPORT bool obs_display_enabled(obs_display_t *display);
 #ifdef __ANDROID__
 EXPORT void obs_display_set_android_background_paused(obs_display_t *display, bool paused);
 EXPORT void obs_display_set_android_main_preview(obs_display_t *display);
+EXPORT void obs_display_request_android_vsync_reprobe(obs_display_t *display);
 #endif
 
 EXPORT void obs_display_set_background_color(obs_display_t *display, uint32_t color);

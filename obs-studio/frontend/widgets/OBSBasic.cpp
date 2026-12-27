@@ -255,13 +255,16 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::ReplayBufStopping, this, syncKeepAlive, Qt::DirectConnection);
 	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
 	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
+	obsAndroidAttachRefreshRateReprobe(this);
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
 		[this, syncPreviewVisibility](Qt::ApplicationState state) {
 			const bool active = (state == Qt::ApplicationActive);
 			obsAndroidKeepAliveSetAppForeground(active);
 			syncPreviewVisibility();
-			if (active)
+			if (active) {
+				obs_display_request_android_vsync_reprobe(nullptr);
 				SyncAndroidKeepAlive(true);
+			}
 		});
 
 	if (!obsAndroidKeepAliveRegisterActions([](int action) {

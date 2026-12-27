@@ -63,5 +63,6 @@ void obsAndroidEnsureFloatingAboveMain(QWidget *mainWindow, QWidget *floatingWin
 std::function<void()> obsAndroidCreateFloatingZOrderSync(QObject *owner, std::function<void()> reconcile);
 QList<int> obsAndroidSupportedRefreshRates();
 void obsAndroidSetPreferredRefreshRate(int targetHz);
+void obsAndroidAttachRefreshRateReprobe(QObject *owner);
 void obsAndroidDisplayLog(const char *fmt, ...);
 #endif

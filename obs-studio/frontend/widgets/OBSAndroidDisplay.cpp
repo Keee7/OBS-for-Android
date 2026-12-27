@@ -6,11 +6,13 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QGuiApplication>
 #include <QJniEnvironment>
 #include <QMouseEvent>
 #include <QObject>
 #include <QPoint>
 #include <QPointer>
+#include <QScreen>
 #include <QStringList>
 #include <QTimer>
 #include <QWidget>
@@ -26,6 +28,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -493,6 +496,41 @@ void obsAndroidSetPreferredRefreshRate(int targetHz)
 					   activity.object(), static_cast<jint>(targetHz));
 	QJniEnvironment env;
 	env.checkAndClearExceptions();
+
+	obs_display_request_android_vsync_reprobe(nullptr);
+	QTimer::singleShot(300, qApp, [] { obs_display_request_android_vsync_reprobe(nullptr); });
+}
+
+void obsAndroidAttachRefreshRateReprobe(QObject *owner)
+{
+	if (!owner || !qGuiApp)
+		return;
+
+	auto bound = std::make_shared<QList<QPointer<QScreen>>>();
+	auto bindScreen = [owner, bound](QScreen *screen) {
+		if (!screen)
+			return;
+		bound->removeIf([](const QPointer<QScreen> &p) { return p.isNull(); });
+		for (const QPointer<QScreen> &existing : *bound) {
+			if (existing == screen)
+				return;
+		}
+		bound->append(screen);
+		QObject::connect(screen, &QScreen::refreshRateChanged, owner,
+				 [](qreal) { obs_display_request_android_vsync_reprobe(nullptr); });
+	};
+
+	for (QScreen *screen : QGuiApplication::screens())
+		bindScreen(screen);
+
+	QObject::connect(qGuiApp, &QGuiApplication::screenAdded, owner, [bindScreen](QScreen *screen) {
+		bindScreen(screen);
+		obs_display_request_android_vsync_reprobe(nullptr);
+	});
+	QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, owner, [bindScreen](QScreen *screen) {
+		bindScreen(screen);
+		obs_display_request_android_vsync_reprobe(nullptr);
+	});
 }
 
 void obsAndroidDisplayLog(const char *fmt, ...)

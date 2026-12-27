@@ -15,6 +15,9 @@ struct android_vsync_presenter *android_vsync_presenter_create(EGLDisplay displa
 /* Returns true if the presenter thread exited cleanly; false if shutdown timed out and detached. */
 bool android_vsync_presenter_destroy(struct android_vsync_presenter *presenter);
 bool android_vsync_presenter_is_active(const struct android_vsync_presenter *presenter);
+/* Requests a fresh display VSync period re-probe on the next callback (e.g. after
+ * foreground resume or a dynamic preferred refresh-rate change on Android 10-12 / LTPO). */
+void android_vsync_presenter_request_reprobe(struct android_vsync_presenter *presenter);
 
 struct android_vsync_swap *android_vsync_swap_create(struct android_vsync_presenter *presenter, EGLSurface surface,
 						     bool surface_is_srgb, uint32_t width, uint32_t height);

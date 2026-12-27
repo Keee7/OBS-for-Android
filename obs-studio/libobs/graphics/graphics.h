@@ -398,6 +398,7 @@ enum gs_android_present_status {
 };
 EXPORT enum gs_android_present_status gs_android_last_present_status(void);
 EXPORT void gs_android_set_present_pacing(uint64_t frame_time_ns, uint64_t frame_interval_ns);
+EXPORT void gs_android_request_vsync_reprobe(void);
 EXPORT void gs_android_gpu_timer_frame_begin(void);
 EXPORT void gs_android_gpu_timer_frame_end(void);
 enum gs_android_gpu_stage {

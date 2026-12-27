@@ -60,6 +60,7 @@ struct gs_exports {
 	int (*device_android_last_present_status)(gs_device_t *device);
 	void (*device_android_set_present_pacing)(gs_device_t *device, uint64_t frame_time_ns,
 						  uint64_t frame_interval_ns);
+	void (*device_android_request_vsync_reprobe)(gs_device_t *device);
 	void (*device_android_gpu_timer_begin)(gs_device_t *device);
 	void (*device_android_gpu_timer_end)(gs_device_t *device);
 	void (*device_android_gpu_stage_begin)(gs_device_t *device, enum gs_android_gpu_stage stage);
