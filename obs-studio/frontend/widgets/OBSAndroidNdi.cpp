@@ -66,14 +66,14 @@ static bool applyNdiMainOutput(bool enable, const QString &name, const QString &
 	obs_data_release(settings);
 	if (!out) {
 		if (errOut)
-			*errOut = QStringLiteral("未找到 android_ndi_output 输出插件，请确认 android-ndi.so 已加载。");
+			*errOut = QTStr("Android.Ndi.Error.OutputPluginMissing");
 		return false;
 	}
 
 	if (!obs_output_start(out)) {
 		obs_output_release(out);
 		if (errOut)
-			*errOut = QStringLiteral("无法启动 NDI® 主程序输出，请确认官方 libndi.so 已正确部署。");
+			*errOut = QTStr("Android.Ndi.Error.OutputStartFailed");
 		return false;
 	}
 
@@ -114,14 +114,15 @@ static QString probeNdiRuntimeVersion(const QString &soPath, QString *errOut = n
 {
 	if (!QFileInfo::exists(soPath)) {
 		if (errOut)
-			*errOut = QStringLiteral("文件不存在");
+			*errOut = QTStr("Android.Ndi.Error.FileNotFound");
 		return QString();
 	}
 	void *h = dlopen(soPath.toUtf8().constData(), RTLD_NOW | RTLD_LOCAL);
 	if (!h) {
 		const char *de = dlerror();
 		if (errOut)
-			*errOut = QStringLiteral("dlopen 加载失败：%1").arg(de ? QString::fromUtf8(de) : QStringLiteral("unknown"));
+			*errOut = QTStr("Android.Ndi.Error.DlopenFailed")
+					  .arg(de ? QString::fromUtf8(de) : QStringLiteral("unknown"));
 		return QString();
 	}
 	static const char *const kRequiredSyms[] = {
@@ -143,8 +144,7 @@ static QString probeNdiRuntimeVersion(const QString &soPath, QString *errOut = n
 	for (const char *sym : kRequiredSyms) {
 		if (!dlsym(h, sym)) {
 			if (errOut)
-				*errOut = QStringLiteral("缺少必需的 NDI 符号：%1（不是有效的官方 libndi.so）")
-						  .arg(QString::fromUtf8(sym));
+				*errOut = QTStr("Android.Ndi.Error.MissingSymbol").arg(QString::fromUtf8(sym));
 			dlclose(h);
 			return QString();
 		}
@@ -154,7 +154,7 @@ static QString probeNdiRuntimeVersion(const QString &soPath, QString *errOut = n
 	const char *rawVer = fn ? fn() : nullptr;
 	if (!ndiIsSupportedVersion(rawVer)) {
 		if (errOut)
-			*errOut = QStringLiteral("不支持的 NDI 运行库版本：%1（仅支持 NDI 5 / 6）")
+			*errOut = QTStr("Android.Ndi.Error.UnsupportedVersion")
 					  .arg(rawVer ? QString::fromUtf8(rawVer) : QStringLiteral("unknown"));
 		dlclose(h);
 		return QString();
@@ -188,22 +188,22 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 	const char *savedGroups = cfg ? config_get_string(cfg, "AndroidNdiOutput", "MainOutputGroups") : nullptr;
 
 	QDialog dlg(parent);
-	dlg.setWindowTitle(QStringLiteral("NDI® 设置"));
+	dlg.setWindowTitle(QTStr("Android.Ndi.SettingsTitle"));
 	dlg.setMinimumWidth(480);
 
 	auto *layout = new QVBoxLayout(&dlg);
 
 	/* --- Section 1: BYOR Official NDI Runtime Management --- */
-	auto *rtGroup = new QGroupBox(QStringLiteral("官方 NDI® 运行库（BYOR 用户自备）"), &dlg);
+	auto *rtGroup = new QGroupBox(QTStr("Android.Ndi.Runtime.GroupTitle"), &dlg);
 	auto *rtLayout = new QVBoxLayout(rtGroup);
 	auto *rtStatus = new QLabel(&dlg);
 	rtStatus->setWordWrap(true);
 	rtLayout->addWidget(rtStatus);
 
 	auto *rtBtns = new QHBoxLayout();
-	auto *importBtn = new QPushButton(QStringLiteral("导入官方 NDI SDK / libndi.so…"), rtGroup);
-	auto *downloadBtn = new QPushButton(QStringLiteral("下载官方 SDK"), rtGroup);
-	auto *removeBtn = new QPushButton(QStringLiteral("移除运行库"), rtGroup);
+	auto *importBtn = new QPushButton(QTStr("Android.Ndi.Runtime.ImportButton"), rtGroup);
+	auto *downloadBtn = new QPushButton(QTStr("Android.Ndi.Runtime.DownloadButton"), rtGroup);
+	auto *removeBtn = new QPushButton(QTStr("Android.Ndi.Runtime.RemoveButton"), rtGroup);
 	rtBtns->addWidget(importBtn);
 	rtBtns->addWidget(downloadBtn);
 	rtBtns->addWidget(removeBtn);
@@ -219,9 +219,9 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 		if (hasUser) {
 			const QString ver = probeNdiRuntimeVersion(userSo);
 			if (!ver.isEmpty()) {
-				rtStatus->setText(QStringLiteral("状态：已就绪（用户导入 · %1 · 已启用 MediaCodec NDI|HX 硬件解码）").arg(ver));
+				rtStatus->setText(QTStr("Android.Ndi.Runtime.StatusUserReady").arg(ver));
 			} else {
-				rtStatus->setText(QStringLiteral("状态：已发现用户导入的 libndi.so，但加载校验失败，请重新导入官方 arm64-v8a 版本。"));
+				rtStatus->setText(QTStr("Android.Ndi.Runtime.StatusUserInvalid"));
 			}
 			return;
 		}
@@ -236,13 +236,11 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 			const QString bundledSo = nativeDir + QStringLiteral("/libndi.so");
 			const QString ver = probeNdiRuntimeVersion(bundledSo);
 			if (!ver.isEmpty()) {
-				rtStatus->setText(QStringLiteral("状态：已就绪（本地验证内置 · %1 · 已启用 MediaCodec NDI|HX 硬件解码）").arg(ver));
+				rtStatus->setText(QTStr("Android.Ndi.Runtime.StatusBundledReady").arg(ver));
 				return;
 			}
 		}
-		rtStatus->setText(QStringLiteral(
-			"状态：未安装官方 NDI® 运行库。为遵循 GPLv2 与 NDI SDK 许可协议，公开版 APK 不内置闭源 libndi.so；"
-			"请点击下方「下载官方 SDK」通过浏览器下载官方 .tar.gz（无需手动解压），再点击「导入」选择该文件。"));
+		rtStatus->setText(QTStr("Android.Ndi.Runtime.StatusMissing"));
 	};
 	refreshRuntimeStatus();
 
@@ -250,7 +248,7 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 
 	QObject::connect(importBtn, &QPushButton::clicked, &dlg, [&dlg, userDir, refreshRuntimeStatus]() {
 		const QUrl pickedUrl = QFileDialog::getOpenFileUrl(
-			&dlg, QStringLiteral("选择官方 NDI SDK（.tar.gz / .sh）或 arm64-v8a libndi.so"), QUrl(),
+			&dlg, QTStr("Android.Ndi.Runtime.FileDialogTitle"), QUrl(),
 			QStringLiteral("NDI SDK / Runtime (*.*)"));
 		if (pickedUrl.isEmpty())
 			return;
@@ -267,8 +265,8 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 			obsAndroidAppContext().object<jobject>(), srcObj.object<jstring>(), dstObj.object<jstring>());
 		const QString res = resObj.isValid() ? resObj.toString() : QStringLiteral("ERR:JNI call failed");
 		if (!res.startsWith(QLatin1String("OK:"))) {
-			QMessageBox::warning(&dlg, QStringLiteral("导入失败"),
-					     QStringLiteral("无法导入 NDI® 运行库（已有运行库未被改动）：\n%1").arg(res.mid(4)));
+			QMessageBox::warning(&dlg, QTStr("Android.Ndi.Runtime.ImportFailedTitle"),
+					     QTStr("Android.Ndi.Runtime.ImportFailedBody").arg(res.mid(4)));
 			return;
 		}
 		const QStringList parts = res.mid(3).split(QLatin1Char('|'));
@@ -278,22 +276,20 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 		if (ver.isEmpty()) {
 			QJniObject::callStaticMethod<void>(kNdiInstallerClass, "discardRuntimeStaging",
 							   "(Ljava/lang/String;)V", dstObj.object<jstring>());
-			QMessageBox::warning(&dlg, QStringLiteral("校验失败"),
-					     QStringLiteral("所选文件未通过 NDI 运行库校验，已保留原有运行库：\n%1").arg(probeErr));
+			QMessageBox::warning(&dlg, QTStr("Android.Ndi.Runtime.VerifyFailedTitle"),
+					     QTStr("Android.Ndi.Runtime.VerifyFailedBody").arg(probeErr));
 			return;
 		}
 		const jboolean committed = QJniObject::callStaticMethod<jboolean>(
 			kNdiInstallerClass, "commitRuntimeStaging", "(Ljava/lang/String;)Z", dstObj.object<jstring>());
 		refreshRuntimeStatus();
 		if (committed == JNI_FALSE) {
-			QMessageBox::warning(&dlg, QStringLiteral("导入失败"),
-					     QStringLiteral("校验通过但替换运行库文件失败。"));
+			QMessageBox::warning(&dlg, QTStr("Android.Ndi.Runtime.ImportFailedTitle"),
+					     QTStr("Android.Ndi.Runtime.ReplaceFailedBody"));
 			return;
 		}
-		QMessageBox::information(
-			&dlg, QStringLiteral("导入成功"),
-			QStringLiteral("已成功校验（ARM64 · 16 KB 页对齐 · 全部必需符号）并导入官方 NDI® 运行库：\n%1")
-				.arg(ver));
+		QMessageBox::information(&dlg, QTStr("Android.Ndi.Runtime.ImportSuccessTitle"),
+					 QTStr("Android.Ndi.Runtime.ImportSuccessBody").arg(ver));
 	});
 
 	QObject::connect(removeBtn, &QPushButton::clicked, &dlg, [&dlg, userDir, refreshRuntimeStatus]() {
@@ -305,10 +301,10 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 	});
 
 	/* --- Section 2: NDI Program Output --- */
-	auto *outGroup = new QGroupBox(QStringLiteral("NDI® 主程序输出（Program Output）"), &dlg);
+	auto *outGroup = new QGroupBox(QTStr("Android.Ndi.Output.GroupTitle"), &dlg);
 	auto *outLayout = new QVBoxLayout(outGroup);
 
-	auto *enableBox = new QCheckBox(QStringLiteral("启用主程序 NDI® 输出（Program Output）"), outGroup);
+	auto *enableBox = new QCheckBox(QTStr("Android.Ndi.Output.Enable"), outGroup);
 	enableBox->setChecked(curEnabled);
 	outLayout->addWidget(enableBox);
 
@@ -317,15 +313,15 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 		(savedName && savedName[0]) ? QString::fromUtf8(savedName) : QStringLiteral("OBS for Android"),
 		outGroup);
 	auto *groupsEdit = new QLineEdit(savedGroups ? QString::fromUtf8(savedGroups) : QString(), outGroup);
-	groupsEdit->setPlaceholderText(QStringLiteral("留空使用默认分组"));
-	form->addRow(QStringLiteral("NDI 输出名称"), nameEdit);
-	form->addRow(QStringLiteral("NDI 分组（可选）"), groupsEdit);
+	groupsEdit->setPlaceholderText(QTStr("Android.Ndi.Output.GroupsPlaceholder"));
+	form->addRow(QTStr("Android.Ndi.Output.NameLabel"), nameEdit);
+	form->addRow(QTStr("Android.Ndi.Output.GroupsLabel"), groupsEdit);
 	outLayout->addLayout(form);
 
-	QString statusText = QStringLiteral("当前输出状态：未启动");
+	QString statusText = QTStr("Android.Ndi.Output.StatusStopped");
 	if (g_ndiMainOutput && obs_output_active(g_ndiMainOutput)) {
 		const uint64_t bytes = obs_output_get_total_bytes(g_ndiMainOutput);
-		statusText = QStringLiteral("当前输出状态：运行中（已发送 %1 MB）")
+		statusText = QTStr("Android.Ndi.Output.StatusRunning")
 				     .arg(double(bytes) / (1024.0 * 1024.0), 0, 'f', 1);
 	}
 	auto *statusLabel = new QLabel(statusText, outGroup);
@@ -334,10 +330,7 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 	layout->addWidget(outGroup);
 
 	/* --- Section 3: Trademark & License Attribution --- */
-	auto *tmLabel = new QLabel(
-		QStringLiteral("NDI® is a registered trademark of Vizrt NDI AB. 本应用与 Vizrt 无隶属或赞助关系；"
-			       "官方 NDI 运行库由用户自行获取并受 NDI SDK 许可协议约束。"),
-		&dlg);
+	auto *tmLabel = new QLabel(QTStr("Android.Ndi.TrademarkNotice"), &dlg);
 	tmLabel->setWordWrap(true);
 	layout->addWidget(tmLabel);
 
@@ -356,7 +349,7 @@ static void showNdiOutputSettingsDialog(QWidget *parent)
 
 	QString err;
 	if (!applyNdiMainOutput(wantEnable, wantName, wantGroups, &err)) {
-		QMessageBox::warning(parent, QStringLiteral("NDI® 设置"), err);
+		QMessageBox::warning(parent, QTStr("Android.Ndi.SettingsTitle"), err);
 		if (cfg) {
 			config_set_bool(cfg, "AndroidNdiOutput", "EnableMainOutput", false);
 			config_save_safe(cfg, "tmp", nullptr);
@@ -376,7 +369,7 @@ void obsAndroidNdiInitOutputMenu(QWidget *parent, QMenu *toolsMenu)
 {
 	if (!toolsMenu)
 		return;
-	QAction *act = toolsMenu->addAction(QStringLiteral("NDI® 设置…"));
+	QAction *act = toolsMenu->addAction(QTStr("Android.Ndi.MenuAction"));
 	QObject::connect(act, &QAction::triggered, parent, [parent] { showNdiOutputSettingsDialog(parent); });
 
 	/* Restore NDI Program Output after plugins finish loading if previously enabled. */
