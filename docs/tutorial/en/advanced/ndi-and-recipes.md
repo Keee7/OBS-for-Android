@@ -31,7 +31,7 @@ Beyond NDI®, OBS for Android brings three desktop-grade production and automati
 
 * **External HDMI/DP Fullscreen Projector (`Presentation`)**: Connect an external HDMI/DP monitor or TV over USB-C, long-press the canvas or any source, and choose **Fullscreen Projector** to drive a clean full-screen output directly on the external display (remembers display identity; draggable **Windowed Projectors** are also supported on-screen).
 * **obs-websocket Remote Control**: Open `☰` → **Tools (T) → WebSocket Server Settings** to enable the server and inspect connection details (LAN IP, port, password), letting you switch scenes, mute sources, and control streams remotely from a PC, second phone, or Stream Deck / Touch Portal client.
-* **Lua Scripting (LuaJIT / `obslua`) & Automatic Scene Switcher**: Load standard OBS `.lua` scripts under `☰` → **Tools (T) → Scripts** (timers, clocks, custom automation) or configure rule-based transitions via **Tools (T) → Automatic Scene Switcher**.
+* **Lua Scripting (LuaJIT / `obslua`) & Automatic Scene Switcher**: Load standard OBS `.lua` scripts under `☰` → **Tools (T) → Scripts** (timers, clocks, custom automation) or configure rule-based transitions via **Tools (T) → Automatic Scene Switcher**. To install native third-party extensions (`.obsplugin`), see [Plugins & Safe Mode](./plugins.md).
 
 ---
 

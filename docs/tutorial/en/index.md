@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "OBS for Android"
   text: "A Pro Live Production Switcher on Phone & Tablet"
-  tagline: "Built on OBS Studio 33.0.3 · Zero-Copy MediaCodec · SRT / RIST / WHIP / HLS · obs-websocket & Lua"
+  tagline: "Based on OBS Studio 33 · Hardware Encoding · Multi-Source Capture · Third-Party Plugins · Phone & Tablet UI"
   image:
     src: /obs-logo.png
     alt: OBS for Android Logo
@@ -13,29 +13,44 @@ hero:
       text: Quick Start
       link: /en/quick-start/download-and-install
     - theme: alt
-      text: Your First Stream
+      text: First Stream
       link: /en/quick-start/first-stream
+    - theme: alt
+      text: Plugin Directory
+      link: https://keee7.github.io/OBS-for-Android-Plugins/?lang=en
     - theme: alt
       text: Changelog
       link: /en/project/changelog
 
 features:
   - icon: ⚡
-    title: Zero-Copy MediaCodec & 10-bit HDR
-    details: Hardware H.264 / HEVC / AV1 / VP9 via direct GPU Surface input, supporting Rec. 2100 PQ/HLG, CBR / VBR / CQ, and software fallback.
-  - icon: 🎛️
-    title: Adaptive Layout & Quick Controls
-    details: Full multi-dock workspace on tablets and compact phone layout, plus notification quick actions, floating control pill, and edge-to-edge safe insets.
-  - icon: 🎮
-    title: Screen Capture & Single-App Mode
-    details: Native AImageReader MediaProjection GPU capture with continuous internal audio; Android 14+ supports single-app sharing with auto-resize.
-  - icon: 💬
-    title: Android Browser & Page Permissions
-    details: Built-in WebView RGBA capture with default transparent CSS, local HTML, custom FPS, scene lifecycle hooks, and 6-tier window.obsstudio permissions.
+    title: Hardware Encoding & 10-bit HDR
+    details: Zero-copy H.264 / HEVC (Main10) / AV1 / VP9 encoding with Multitrack Video, dynamic bitrate (DBR), Rec. 2100 PQ/HLG compositing, and 10-bit/HDR Surface decoding.
+    link: /en/advanced/hardware-encoding
+    linkText: Hardware Encoding
+  - icon: 📡
+    title: Multi-Protocol Streaming & Recording
+    details: Stream over RTMP(S), SRT, RIST, WHIP, and HLS; record to Hybrid MP4/MOV, MKV, and more directly into shared folders with Replay Buffer and Remux.
+    link: /en/streaming-and-recording/rtmp-and-srt
+    linkText: Streaming & Recording
   - icon: 🎥
-    title: UVC Capture & Camera2 Passthrough
-    details: Dual-backend USB UVC (H.264/HEVC HW decode, frame smoothing & auto UAC audio), plus Camera2 GPU passthrough, high-speed sessions, and live zoom.
+    title: Multi-Source Capture & Media
+    details: Screen & single-app capture (internal audio & touch cursor), Camera2 (lens switching, live zoom & 10-bit HDR), USB UVC cards, Nikon Z, Browser Source, and playlists.
+    link: /en/scenes-and-sources/camera-and-screen
+    linkText: Capture Guides
+  - icon: 🎛️
+    title: Adaptive UI & Quick Controls
+    details: Full multi-dock tablet workspace and compact phone layout with split-screen support, plus notification actions, floating bubble, Quick Settings tiles, and launcher shortcuts.
+    link: /en/quick-start/interface-overview
+    linkText: Interface Overview
+  - icon: 🧩
+    title: Third-Party Plugins & Safe Mode
+    details: Install .obsplugin native and Qt UI plugins from the ABI-verified Plugin Directory, with pre-install validation, version rollback, and automatic startup recovery.
+    link: /en/advanced/plugins
+    linkText: Plugins Guide
   - icon: 🌈
-    title: Multi-Protocol, Projectors & Automation
-    details: In-process mux for SRT / RIST / WHIP / HLS and full recording/remux formats, plus external HDMI/DP projectors, NDI®, obs-websocket & Lua.
+    title: Projectors, NDI® & Automation
+    details: Drive clean full-screen HDMI/DP external displays alongside NDI® LAN I/O, obs-websocket remote control, Lua scripting, and Auto Scene Switcher.
+    link: /en/advanced/ndi-and-recipes
+    linkText: Advanced Guides
 ---

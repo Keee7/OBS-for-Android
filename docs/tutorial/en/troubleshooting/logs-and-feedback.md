@@ -19,13 +19,13 @@ With USB debugging connected to a computer:
 # Inspect MediaCodec hardware encoder events
 adb logcat -v threadtime -d -s 'OBS-MediaCodec:*'
 
-# Inspect screen capture, USB UVC, browser, camera, NDI, keep-alive, and display RHI
-adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
+# Inspect screen capture, USB UVC, browser, camera, NDI, plugin installer, keep-alive, and display RHI
+adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-PluginInstaller:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
 ```
 
-## 3. Isolate Optional Plugins via Plugin Manager
+## 3. Isolate Modules via Plugin Manager & Safe Mode
 
-Open `☰` → **Tools (T) → Plugin Manager** to toggle Android's 5 optional native capture modules independently:
+Open `☰` → **Tools (T) → Plugin Manager** to manage imported third-party `.obsplugin` packages (toggle, roll back, or uninstall) as well as Android's 5 optional native capture modules:
 
 ![Android Optional Modules in Plugin Manager](../../images/fig17-plugin-manager.webp)
 
@@ -35,7 +35,8 @@ Open `☰` → **Tools (T) → Plugin Manager** to toggle Android's 5 optional n
 * `android-screen` (Screen Capture MediaProjection)
 * `nikon-source` (Nikon Z Series Direct USB)
 
-If you suspect a specific module causes device-specific instability, disable it here, tap **Save**, and restart OBS to verify.
+* **Isolate a specific module**: Disable the suspected module, tap **Save**, and restart OBS to verify.
+* **Recover from startup crashes**: Long-press the OBS Studio app icon on your home screen and choose **Safe Mode** (or open `☰` → **Help (H) → Restart in Safe Mode**) to launch with third-party plugins, scripts, and WebSocket paused (see [Plugins & Safe Mode](../advanced/plugins.md)).
 
 ## 4. What to Include When Reporting an Issue
 

@@ -14,7 +14,7 @@
 
   <p>
     <b>Android 平台直播推流与本地录制工具</b><br />
-    <sub>基于 OBS Studio 33 · 硬件编码 · 多源采集 · 手机与平板自适应界面</sub>
+    <sub>基于 OBS Studio 33 · 硬件编码 · 多源采集 · 第三方插件 · 手机与平板自适应界面</sub>
   </p>
 
   <p>
@@ -30,7 +30,8 @@
     <a href="README.md"><b>English</b></a> &nbsp;•&nbsp;
     <a href="README_CN.md"><b>简体中文</b></a> &nbsp;•&nbsp;
     <a href="https://github.com/Keee7/OBS-for-Android/releases"><b>下载安装包</b></a> &nbsp;•&nbsp;
-    <a href="https://keee7.github.io/OBS-for-Android/"><b>使用教程</b></a>
+    <a href="https://keee7.github.io/OBS-for-Android/"><b>使用教程</b></a> &nbsp;•&nbsp;
+    <a href="https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh"><b>插件目录</b></a>
   </p>
 
 </div>
@@ -55,7 +56,7 @@
 | 功能 | 亮点 |
 | --- | --- |
 | **屏幕与单应用采集** | 支持全屏或单应用录制（Android 14+）、系统内录音频、自定义帧率与触摸光标显示。 |
-| **相机与 USB 采集卡** | 支持内置摄像头（焦段切换与实时变焦）、USB UVC 摄像头/采集卡（含伴音）以及尼康 Z 系列实时取景。 |
+| **相机与 USB 采集卡** | 支持内置摄像头（焦段切换、实时变焦与 Android 13+ 10-bit HDR）、USB UVC 摄像头/采集卡（含伴音）以及尼康 Z 系列实时取景。 |
 | **浏览器源** | 支持网页挂件与本地 HTML，默认透明背景，支持触控交互与 OBS 混音器音频控制。 |
 | **媒体与网络拉流** | 支持本地音视频、文件夹播放列表以及 `HTTP`、`HLS`、`DASH`、`RTSP`、`RTMP`、`SRT`、`RIST` 等网络流。 |
 | **NDI® 局域网收发** | 支持通过局域网收发 NDI® 视频流（应用内导入官方 Android `libndi.so` 即可启用）。 |
@@ -66,7 +67,8 @@
 | 功能 | 亮点 |
 | --- | --- |
 | **手机 / 平板自适应界面** | 平板自动展开完整多栏工作区，手机自动切换横屏紧凑布局，支持分屏与自由小窗。 |
-| **快捷悬浮控制** | 支持通过通知栏或全局悬浮球快速启停推流、录制与保存回放。 |
+| **快捷与系统级控制** | 支持通知栏快捷操作、全局悬浮球、Android 下拉快捷设置磁贴与桌面图标快捷方式（快捷录制、快捷直播与安全模式）。 |
+| **第三方插件扩展** | 支持导入 `.obsplugin` 原生及 Qt 界面插件，内置静态安全校验、版本回滚、启动崩溃自动恢复与安全模式，配套 [插件目录站](https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh)。 |
 | **外接显示器投影** | 支持通过 HDMI / DP 向外接显示器或电视输出全屏纯净投影画面。 |
 | **远程控制与脚本** | 内置 **obs-websocket** 远程控制、**Lua** 脚本（`工具 → 脚本`）与**自动场景切换器**。 |
 
@@ -102,6 +104,7 @@
 ## 文档与开源许可
 
 * **使用教程**：[中文教程](https://keee7.github.io/OBS-for-Android/)（[English Guide](https://keee7.github.io/OBS-for-Android/en/)）— 安装配置、来源添加、推流录制与常见问题排查
+* **插件目录**：[在线插件目录站](https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh)（[索引仓库](https://github.com/Keee7/OBS-for-Android-Plugins)）— 浏览与下载通过 ABI 校验的 `.obsplugin` 插件、查看移植进度与提交新插件
 * **构建指南**：[BUILDING_CN.md](BUILDING_CN.md)（[English](BUILDING.md)）— 从源码编译 APK 说明
 * **架构实现**：[IMPLEMENTATION_ANDROID.md](IMPLEMENTATION_ANDROID.md) — 底层技术设计与 Android 适配细节
 * **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) — 问题反馈与 PR 规范

@@ -105,7 +105,68 @@ html {
 }
 
 .VPHero .actions {
-  padding-top: 24px;
+  padding-top: 22px;
+}
+
+/* Main-repo aligned metadata badges under hero tagline */
+.obs-hero-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 14px;
+}
+
+@media (min-width: 960px) {
+  .obs-hero-badges {
+    justify-content: flex-start;
+  }
+}
+
+.obs-hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: 0.01em;
+  color: var(--vp-c-text-2);
+  background-color: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-divider);
+  text-decoration: none;
+  transition: border-color 0.2s ease, color 0.2s ease;
+}
+
+a.obs-hero-badge:hover {
+  color: var(--vp-c-brand-1);
+  border-color: var(--vp-c-brand-1);
+}
+
+.obs-hero-badge::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--vp-c-text-3);
+}
+
+.obs-hero-badge--green::before {
+  background-color: #22c55e;
+}
+
+.obs-hero-badge--indigo::before {
+  background-color: #6366f1;
+}
+
+.obs-hero-badge--neutral::before {
+  background-color: #64748b;
+}
+
+.obs-hero-badge--emerald::before {
+  background-color: #10b981;
 }
 
 /* Feature cards */

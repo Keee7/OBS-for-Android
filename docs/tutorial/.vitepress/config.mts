@@ -34,9 +34,13 @@ export default withMermaid(
               items: [
                 { text: '场景与来源', link: '/scenes-and-sources/scene-management' },
                 { text: '直播与录制', link: '/streaming-and-recording/rtmp-and-srt' },
-                { text: '高级功能', link: '/advanced/hdr-and-colorspace' },
+                { text: '高级功能', link: '/advanced/plugins' },
                 { text: '设备兼容性', link: '/compatibility/soc-and-encoders' },
               ],
+            },
+            {
+              text: '插件目录',
+              link: 'https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh',
             },
             {
               text: '故障排查',
@@ -92,6 +96,8 @@ export default withMermaid(
               text: '高级功能',
               collapsed: false,
               items: [
+                { text: '插件安装与管理', link: '/advanced/plugins' },
+                { text: '插件目录站', link: 'https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh' },
                 { text: 'HDR 与色彩空间', link: '/advanced/hdr-and-colorspace' },
                 { text: '硬件编码', link: '/advanced/hardware-encoding' },
                 { text: '性能与功耗优化', link: '/advanced/performance-and-power' },
@@ -171,9 +177,13 @@ export default withMermaid(
               items: [
                 { text: 'Scenes & Sources', link: '/en/scenes-and-sources/scene-management' },
                 { text: 'Streaming & Recording', link: '/en/streaming-and-recording/rtmp-and-srt' },
-                { text: 'Advanced', link: '/en/advanced/hdr-and-colorspace' },
+                { text: 'Advanced', link: '/en/advanced/plugins' },
                 { text: 'Compatibility', link: '/en/compatibility/soc-and-encoders' },
               ],
+            },
+            {
+              text: 'Plugin Directory',
+              link: 'https://keee7.github.io/OBS-for-Android-Plugins/?lang=en',
             },
             {
               text: 'Troubleshooting',
@@ -229,6 +239,8 @@ export default withMermaid(
               text: 'Advanced',
               collapsed: false,
               items: [
+                { text: 'Plugins & Safe Mode', link: '/en/advanced/plugins' },
+                { text: 'Plugin Directory', link: 'https://keee7.github.io/OBS-for-Android-Plugins/?lang=en' },
                 { text: 'HDR & Color Spaces', link: '/en/advanced/hdr-and-colorspace' },
                 { text: 'Hardware Encoding', link: '/en/advanced/hardware-encoding' },
                 { text: 'Performance & Power', link: '/en/advanced/performance-and-power' },

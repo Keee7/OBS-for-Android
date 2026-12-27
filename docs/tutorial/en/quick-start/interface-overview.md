@@ -34,14 +34,14 @@ All top-level desktop menus live inside the `☰` button in Controls:
 * **File (F)**: Open recordings folder, **Remux Recordings**, exit app, etc.
 * **Docks (D)**: Show or hide panels (**Scenes**, **Sources**, **Audio Mixer**, **Scene Transitions**, **Controls**, **Stats** with standalone **Floating Stats** window, etc.), toggle **Lock Docks (L)**, or tap **Reset Docks (R)** to restore the default layout.
 * **Profile (P) / Scene Collection (S)**: Create, switch, or export/import backups through the Android system file picker.
-* **Tools (T)**: Open **Auto-Configuration Wizard**, **WebSocket Server Settings**, **Scripts (Lua)**, **Automatic Scene Switcher**, **Plugin Manager**, and **NDI® Settings…**.
-* **Help (H)**: View or export **Log Files**, **Check for Updates**, and view **About** info.
+* **Tools (T)**: Open **Auto-Configuration Wizard**, **WebSocket Server Settings**, **Scripts (Lua)**, **Automatic Scene Switcher**, [**Plugin Manager**](../advanced/plugins.md), and **NDI® Settings…**.
+* **Help (H)**: View or export **Log Files**, **Restart in Safe Mode**, **Check for Updates**, and view **About** info.
 
 ## 4. Projectors, Quick Controls & Mobile Capabilities
 
 * **External HDMI/DP Fullscreen Projector & Windowed Projectors**: Long-press the preview canvas or any source to open the context menu—select **Fullscreen Projector** to output a clean feed directly to an external HDMI/DP monitor via Android `Presentation` (with saved display identity), or open a **Windowed Projector** you can drag freely on screen.
-* **Notification & Floating Quick Controls**: Enable **Notification quick actions** or **Enable floating quick controls** under **Settings → General** to start/stop streams, control recordings, and save replays over other apps (see [Background Keep-Alive Guide](../streaming-and-recording/background-keepalive.md)).
-* **Edge-to-Edge Cutout & Gesture Safe Insets**: Automatically pads around display cutouts, rounded corners, and system bars while excluding system gesture zones to avoid edge touch conflicts.
+* **Notification, Floating & System Quick Controls**: Enable **Notification quick actions**, **Enable floating quick controls**, and one-tap Android **Quick Settings tiles** (Record, Stream, Save Replay, Floating Controls) under **Settings → General**; long-press the OBS Studio app icon on your home screen for **Record**, **Stream**, and **Safe Mode** shortcuts (see [Background Keep-Alive Guide](../streaming-and-recording/background-keepalive.md)).
+* **Edge-to-Edge Safe Insets & Mobile Navigation**: Automatically pads around display cutouts, rounded corners, and system gesture zones; supports closing non-modal dialogs with the **Android Back key** and automatically groups third-party plugin docks as tabs in the right panel on phones.
 * **Touch-Scrollable Lists & Faster Settings**: Playlists, script lists, and other editable lists natively support single-finger touch scrolling, selection-preserving drag-and-drop, and long-press menus; the Settings dialog uses lazy page loading and instance reuse for faster opens.
 
 ## 5. Usage Tips

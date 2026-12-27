@@ -19,15 +19,15 @@
 # 查 MediaCodec 硬件编码状态
 adb logcat -v threadtime -d -s 'OBS-MediaCodec:*'
 
-# 查屏幕采集、USB UVC、浏览器、相机、NDI、保活与界面状态
-adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
+# 查屏幕采集、USB UVC、浏览器、相机、NDI、插件安装、保活与界面状态
+adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCamera:*' 'OBS-ndi:*' 'OBS-PluginInstaller:*' 'OBS-keepalive:*' 'OBS-floating:*' 'OBS-storage:*' 'OBS-display:*'
 ```
 
-## 3. 通过插件管理器排查可选模块
+## 3. 通过插件管理器与安全模式排查模块冲突
 
-打开 `☰` → **工具(T) → 插件管理器**，可以看到 5 个可独立启停的 Android 原生采集模块：
+打开 `☰` → **工具(T) → 插件管理器**，既可以管理已导入的第三方 `.obsplugin` 插件（支持开关、回滚至上一版本与卸载），也可以独立启停 5 个 Android 原生可选采集模块：
 
-![插件管理器中的 Android 可选模块](../images/fig17-plugin-manager.webp)
+![插件管理器中的 Android 原生可选模块](../images/fig17-plugin-manager.webp)
 
 * `android-audio`（AAudio 音频输入）
 * `android-camera`（内置摄像头 Camera2）
@@ -35,7 +35,8 @@ adb logcat -v threadtime -d -s 'OBS-screen:*' 'OBS-usb:*' 'OBS-browser:*' 'ObsCa
 * `android-screen`（屏幕采集 MediaProjection）
 * `nikon-source`（Nikon Z 系列相机直连）
 
-如果怀疑某个特定硬件采集模块引起冲突，可在这里先关闭对应开关、点 **保存** 并重启 OBS 验证。
+* **定位单个模块冲突**：关闭疑似冲突的模块开关、点 **保存** 并重启 OBS 验证。
+* **启动即闪退时的快速恢复**：长按桌面 OBS Studio 图标选择 **安全模式**（或在应用内点击 `☰` → **帮助(H) → 以安全模式重启**），即可在暂停第三方插件、脚本与 WebSocket 的状态下打开 OBS 排查（详见 [插件安装与管理](../advanced/plugins.md)）。
 
 ## 4. 提交问题时建议附带的信息
 

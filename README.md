@@ -14,7 +14,7 @@
 
   <p>
     <b>Live Streaming &amp; Recording Studio for Android</b><br />
-    <sub>Based on OBS Studio 33 · Hardware Encoding · Multi-Source Capture · Phone &amp; Tablet UI</sub>
+    <sub>Based on OBS Studio 33 · Hardware Encoding · Multi-Source Capture · Third-Party Plugins · Phone &amp; Tablet UI</sub>
   </p>
 
   <p>
@@ -30,7 +30,8 @@
     <a href="README.md"><b>English</b></a> &nbsp;•&nbsp;
     <a href="README_CN.md"><b>简体中文</b></a> &nbsp;•&nbsp;
     <a href="https://github.com/Keee7/OBS-for-Android/releases"><b>Download APK</b></a> &nbsp;•&nbsp;
-    <a href="https://keee7.github.io/OBS-for-Android/en/"><b>User Guide</b></a>
+    <a href="https://keee7.github.io/OBS-for-Android/en/"><b>User Guide</b></a> &nbsp;•&nbsp;
+    <a href="https://keee7.github.io/OBS-for-Android-Plugins/?lang=en"><b>Plugin Directory</b></a>
   </p>
 
 </div>
@@ -55,7 +56,7 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 | Feature | Highlights |
 | --- | --- |
 | **Screen &amp; App Capture** | Capture the full screen or a single app (Android 14+) along with internal system audio, custom FPS, and optional touch cursor display. |
-| **Cameras &amp; USB Capture** | Built-in cameras (with lens switching and live zoom), USB UVC webcams &amp; capture cards (with matched USB audio), and Nikon Z-series live view. |
+| **Cameras &amp; USB Capture** | Built-in cameras (lens switching, live zoom, and Android 13+ 10-bit HDR), USB UVC webcams &amp; capture cards (with matched USB audio), and Nikon Z-series live view. |
 | **Browser Source** | Add live web pages, overlays, or local HTML with transparent backgrounds, touch interaction, and OBS mixer audio control. |
 | **Media &amp; Network Feeds** | Play local video/audio files, folder playlists, or live network streams (`HTTP`, `HLS`, `DASH`, `RTSP`, `RTMP`, `SRT`, `RIST`). |
 | **NDI® LAN I/O** | Send and receive NDI® streams over local Wi-Fi/Ethernet (import official Android `libndi.so` in-app). |
@@ -66,7 +67,8 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 | Feature | Highlights |
 | --- | --- |
 | **Adaptive Phone &amp; Tablet UI** | Automatically switches between a full multi-dock workspace on tablets and a compact landscape layout on phones, with split-screen and floating window support. |
-| **Quick Controls** | Start/stop streaming, recording, or save replays from the notification bar or an optional floating control bubble. |
+| **Quick &amp; System Controls** | Control streaming, recording, and replay saves via notification actions, a floating bubble, Android Quick Settings tiles, or launcher shortcuts (including Safe Mode). |
+| **Third-Party Plugins** | Install `.obsplugin` native and Qt UI plugins with pre-install static validation, version rollback, automatic crash recovery, Safe Mode, and the [Plugin Directory](https://keee7.github.io/OBS-for-Android-Plugins/?lang=en). |
 | **External Display Output** | Send a clean full-screen projector view to external HDMI/DP monitors or TVs. |
 | **Remote &amp; Scripting** | Built-in **obs-websocket** for remote control, **Lua** scripting (`Tools → Scripts`), and **Auto Scene Switcher**. |
 
@@ -102,6 +104,7 @@ An independent community Android port of [OBS Studio](https://github.com/obsproj
 ## Documentation & License
 
 * **User Guide**: [English Guide](https://keee7.github.io/OBS-for-Android/en/) ([中文教程](https://keee7.github.io/OBS-for-Android/)) — Setup, sources, streaming, recording, and troubleshooting
+* **Plugin Directory**: [Online Plugin Directory](https://keee7.github.io/OBS-for-Android-Plugins/?lang=en) ([Registry Repo](https://github.com/Keee7/OBS-for-Android-Plugins)) — Browse ABI-verified `.obsplugin` packages, track porting status, and submit plugins
 * **Build Guide**: [BUILDING.md](BUILDING.md) — Building the APK from source
 * **Architecture**: [IMPLEMENTATION_ANDROID.md](IMPLEMENTATION_ANDROID.md) — Technical design and Android implementation details
 * **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md) — Bug reports and pull requests

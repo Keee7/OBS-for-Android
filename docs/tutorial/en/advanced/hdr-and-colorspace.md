@@ -22,7 +22,7 @@ Open **Settings → Advanced → Video**:
 
 * **Blending SDR Sources**: Standard images, Browser overlays, FreeType text, and Android Screen Capture (MediaProjection) produce SDR frames; OBS tone-maps them into the HDR canvas using **SDR White Level** (`300 nits` by default).
 * **On-Screen Preview**: The app's preview canvas continues tone-mapped to SDR for screen viewing without affecting the true 10-bit HDR output written to disk.
-* **True 10-bit HDR Ingest**: Supported via `P010`-capable USB UVC capture cards or 10-bit HDR Media Sources / Media Playlists (Limited Range streams prefer zero-copy MediaCodec Surface decoding).
+* **True 10-bit HDR Ingest**: Supported via **Android 13+ Built-in Camera (Camera2 HLG10 / HDR10)**, `P010`-capable USB UVC capture cards, or 10-bit HDR Media Sources / Media Playlists (Limited Range streams prefer zero-copy MediaCodec Surface decoding).
 
 ## 3. HDR RTMP `colorInfo` Compatibility Option
 

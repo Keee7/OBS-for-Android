@@ -26,13 +26,15 @@ Before going live for a long session, verify these four settings:
 4. **Keep Screen Awake (When OBS Is Visible)**
    * Under **Settings → General → Output**, keep **Keep screen awake during streaming or recording** enabled when using your device on a stand as a switcher or monitor.
 
-## 3. Notification & Floating Quick Controls
+## 3. Notification, Floating & System Quick Controls
 
-You can configure background quick controls under **Settings → General**:
+You can configure background and OS-level quick controls under **Settings → General**:
 
 * **Notification Quick Actions**: Control streaming, recording, pause/resume, and replay saves directly from the persistent foreground notification (enabled by default).
 * **Floating Quick Controls**: After granting overlay permission (`SYSTEM_ALERT_WINDOW`), displays a floating bubble/control pill over other apps.
-* **Auto-hide floating controls while capturing screen**: **Off by default** (on Android 13 and below, the bubble automatically dims to `0.38` opacity in edge-tucked mode during screen capture; on Android 14+, it keeps the standard `0.66` edge-tucked opacity for quick access). Enable this option if you capture the full screen and want the bubble completely hidden from the recording.
+* **Auto-hide floating controls while capturing screen**: **Off by default** (on Android 13 and below, the bubble dims in edge-tucked mode during screen capture; on Android 14+, it keeps standard edge-tucked visibility for quick access). Enable this option if you capture the full screen and want the bubble hidden from the recording.
+* **Quick Settings Tiles**: Under **Settings → General → System Quick Actions**, add **Record tile**, **Stream tile**, **Save Replay tile**, and **Floating controls tile** directly to the Android Quick Settings shade (or add them manually from the shade editor) for one-tap control from any app.
+* **Launcher App Shortcuts**: Long-press the OBS Studio icon on your home screen for **Record**, **Stream**, or **Safe Mode** (see [Plugins & Safe Mode](../advanced/plugins.md#_4-automatic-crash-recovery-safe-mode)). You can also enable **Automatically start recording / streaming on quick launch** under **System Quick Actions**.
 
 > [!WARNING]
 > Due to Android privacy enforcement, **Built-in Camera (Camera2)** must yield camera hardware and pause frames when OBS moves to the background, resuming automatically once you bring OBS back to the front. Only **Screen Capture**, **USB/UVC capture cards**, and **Media Sources** continue delivering video while backgrounded.

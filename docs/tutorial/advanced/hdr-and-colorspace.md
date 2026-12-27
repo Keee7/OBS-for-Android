@@ -22,7 +22,7 @@
 
 * **SDR 内容混入**：常规图片、浏览器弹幕、FreeType 文字以及 Android 屏幕采集（MediaProjection）本身输出的是 SDR 画面，合进 HDR 画布时会根据高级视频设置里的 **SDR 白电平**（默认 `300 nits`）自动做亮度映射。
 * **界面预览**：主界面的预览窗仍按 SDR 显示输出色调，不影响最终写入 Hybrid MP4 录像文件的真实 10-bit HDR 亮度信息。
-* **真 10-bit HDR 采集输入**：支持通过 `P010` 兼容的 USB 采集卡（需采集卡硬件支持 P010 输出）或 10-bit HDR 媒体源/播放列表源输入（Limited Range 优先走 MediaCodec Surface 零拷贝硬解）。
+* **真 10-bit HDR 采集输入**：支持通过 **Android 13+ 内置摄像头（Camera2 HLG10 / HDR10）**、`P010` 兼容的 USB 采集卡（需采集卡硬件支持 P010 输出）或 10-bit HDR 媒体源/播放列表源输入（Limited Range 优先走 MediaCodec Surface 零拷贝硬解）。
 
 ## 3. HDR RTMP `colorInfo` 兼容选项
 

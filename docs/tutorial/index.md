@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "OBS for Android"
   text: "手机与平板上的专业导播台"
-  tagline: "基于 OBS Studio 33.0.3 · MediaCodec 零拷贝 · SRT / RIST / WHIP / HLS 全协议推流 · obs-websocket 与 Lua 脚本"
+  tagline: "基于 OBS Studio 33 · 硬件编码 · 多源采集 · 第三方插件 · 手机与平板自适应界面"
   image:
     src: /obs-logo.png
     alt: OBS for Android Logo
@@ -16,26 +16,41 @@ hero:
       text: 第一次直播
       link: /quick-start/first-stream
     - theme: alt
+      text: 插件目录
+      link: https://keee7.github.io/OBS-for-Android-Plugins/?lang=zh
+    - theme: alt
       text: 更新日志
       link: /project/changelog
 
 features:
   - icon: ⚡
-    title: MediaCodec 零拷贝硬编与 10-bit HDR
-    details: 支持 H.264 / HEVC / AV1 / VP9 硬件编码与 GPU Surface 直连输入，支持 Rec. 2100 PQ/HLG、CBR / VBR / CQ 与软编回退。
-  - icon: 🎛️
-    title: 自适应布局与悬浮窗快捷控制
-    details: 平板展开完整多停靠栏、手机切换紧凑模式，支持通知栏快捷操作、SYSTEM_ALERT_WINDOW 全局悬浮控制球与全面屏安全区。
-  - icon: 🎮
-    title: 屏幕采集与单应用录制
-    details: 基于 MediaProjection 原生 AImageReader GPU 采集与不断流系统内录，Android 14+ 支持共享单个应用并自适应尺寸。
-  - icon: 💬
-    title: 安卓浏览器与页面权限
-    details: 内置 WebView RGBA 透明采集，支持本地 HTML、自定义 CSS、自定义帧率、场景生命周期控制与六档 window.obsstudio 页面权限。
+    title: 硬件编码与 10-bit HDR
+    details: 零拷贝 H.264 / HEVC（含 Main10）/ AV1 / VP9 硬编，支持多轨视频、动态码率（DBR）、Rec. 2100 PQ/HLG 合成与 10-bit/HDR 硬解。
+    link: /advanced/hardware-encoding
+    linkText: 了解硬件编码
+  - icon: 📡
+    title: 多协议推流与本地录制
+    details: 支持 RTMP(S) / SRT / RIST / WHIP / HLS 推流，以及 Hybrid MP4/MOV、MKV 等全容器 SAF 直写、回放缓存与无损重封装。
+    link: /streaming-and-recording/rtmp-and-srt
+    linkText: 查看推流与录制
   - icon: 🎥
-    title: UVC 采集卡与 Camera2 直通
-    details: 支持双后端 USB UVC（H.264/HEVC 硬解、帧平滑与 UAC 自动伴音）、内置 Camera2 GPU 直通、高速会话与实时变焦。
+    title: 多源采集与媒体输入
+    details: 支持屏幕与单应用采集（含系统内录与触摸光标）、内置相机（焦段/变焦/10-bit HDR）、USB UVC 采集卡、尼康 Z、浏览器源与播放列表。
+    link: /scenes-and-sources/camera-and-screen
+    linkText: 查看采集指南
+  - icon: 🎛️
+    title: 自适应布局与系统快捷控制
+    details: 平板展开完整多停靠栏、手机切换横屏紧凑布局，支持分屏/小窗、通知栏操作、悬浮球、快捷设置磁贴与桌面快捷方式。
+    link: /quick-start/interface-overview
+    linkText: 查看界面导览
+  - icon: 🧩
+    title: 第三方插件与安全模式
+    details: 支持导入 .obsplugin 原生与 Qt 界面插件，配套官方插件目录站与自动 ABI 验包，内置静态校验、版本回滚与启动崩溃自动恢复。
+    link: /advanced/plugins
+    linkText: 查看插件指南
   - icon: 🌈
-    title: 多协议推流、外接投影与自动化
-    details: 进程内封装支持 SRT / RIST / WHIP / HLS 推流与全容器录制重封装，内置外接 HDMI/DP 投影、NDI®、obs-websocket 与 Lua 脚本。
+    title: 外接投影、NDI® 与自动化
+    details: 支持通过 HDMI / DP 输出全屏纯净投影画面，内置 NDI® 局域网收发、obs-websocket 远程控制、Lua 脚本与自动场景切换器。
+    link: /advanced/ndi-and-recipes
+    linkText: 查看高级用法
 ---
