@@ -28,4 +28,8 @@ void obsAndroidPluginAttachManagerUi(QDialog *dialog, QWidget *modulesList, std:
 /* Synchronize enable/disable toggles from PluginManager into user-plugins/index.json. */
 void obsAndroidPluginSyncEnabledStates(const std::vector<std::pair<std::string, bool>> &states);
 
+/* Returns true if third-party plugin index on disk differs from the frozen boot snapshot
+ * (install/upgrade/rollback/uninstall/toggle pending restart). */
+bool obsAndroidPluginHasPendingStoreChanges();
+
 #endif

@@ -145,8 +145,8 @@ void PluginManagerWindow::setupInstalledPage(std::vector<std::string> failedModu
 	ui->modulesList->layout()->addWidget(missingPluginList);
 #ifdef __ANDROID__
 	obsAndroidPluginAttachManagerUi(this, ui->modulesList, [this]() {
-		androidPluginStoreChanged_ = true;
-		ui->manageRestartLabel->setVisible(true);
+		androidPluginStoreChanged_ = obsAndroidPluginHasPendingStoreChanges();
+		ui->manageRestartLabel->setVisible(isEnabledPluginsChanged());
 	});
 #endif
 
@@ -315,7 +315,7 @@ void PluginManagerWindow::setSection(int sidebarRow)
 bool PluginManagerWindow::isEnabledPluginsChanged()
 {
 #ifdef __ANDROID__
-	if (androidPluginStoreChanged_)
+	if (androidPluginStoreChanged_ || obsAndroidPluginHasPendingStoreChanges())
 		return true;
 #endif
 	if (obs_frontend_is_safe_mode_enabled()) {

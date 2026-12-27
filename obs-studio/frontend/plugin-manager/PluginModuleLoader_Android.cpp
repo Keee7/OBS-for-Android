@@ -41,11 +41,26 @@ namespace OBS {
 void PluginManager::reconcileAndroidUserPlugins_()
 {
 	const OBSAndroidPlugin::PluginIndex index = OBSAndroidPlugin::getAndroidFrozenBootIndex();
+	modules_.erase(std::remove_if(modules_.begin(), modules_.end(),
+				      [&index](const ModuleInfo &m) {
+					      /* Prune uninstalled third-party plugins so they do not linger
+					       * as phantom "Missing" rows after restart. */
+					      return !OBSAndroidPlugin::isReservedBundledModule(m.module_name) &&
+						     index.plugins.count(m.module_name) == 0;
+				      }),
+		       modules_.end());
+
 	for (auto &m : modules_) {
 		auto it = index.plugins.find(m.module_name);
 		if (it != index.plugins.end()) {
 			m.enabled = it->second.enabled;
 			m.enabledAtLaunch = it->second.enabled;
+			if (!it->second.version.empty())
+				m.version = it->second.version;
+			if (!it->second.display_name.empty())
+				m.display_name = it->second.display_name;
+			if (!it->second.id.empty())
+				m.id = it->second.id;
 		}
 	}
 }

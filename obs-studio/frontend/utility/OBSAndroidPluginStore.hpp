@@ -23,6 +23,7 @@ struct UserPluginRecord {
 	std::string display_name;
 	std::string version;
 	std::string author;
+	std::string porter;
 	std::string description;
 	std::string repository_url;
 	std::string tier = "pure-c";
@@ -41,13 +42,13 @@ struct UserPluginRecord {
 	bool operator==(const UserPluginRecord &other) const
 	{
 		return module == other.module && id == other.id && display_name == other.display_name &&
-		       version == other.version && author == other.author && description == other.description &&
-		       repository_url == other.repository_url && tier == other.tier && qt_version == other.qt_version &&
-		       abi_version == other.abi_version && ndk_major == other.ndk_major && min_sdk == other.min_sdk &&
-		       revision == other.revision && package_sha256 == other.package_sha256 &&
-		       binary_sha256 == other.binary_sha256 && content_sha256 == other.content_sha256 &&
-		       installed_at == other.installed_at && enabled == other.enabled &&
-		       source_label == other.source_label;
+		       version == other.version && author == other.author && porter == other.porter &&
+		       description == other.description && repository_url == other.repository_url &&
+		       tier == other.tier && qt_version == other.qt_version && abi_version == other.abi_version &&
+		       ndk_major == other.ndk_major && min_sdk == other.min_sdk && revision == other.revision &&
+		       package_sha256 == other.package_sha256 && binary_sha256 == other.binary_sha256 &&
+		       content_sha256 == other.content_sha256 && installed_at == other.installed_at &&
+		       enabled == other.enabled && source_label == other.source_label;
 	}
 	bool operator!=(const UserPluginRecord &other) const { return !(*this == other); }
 };

@@ -145,6 +145,7 @@ void parseRecordMap(const json &mapObj, std::map<std::string, UserPluginRecord> 
 		rec.display_name = jsonStringOr(item, "display_name", rec.module);
 		rec.version = jsonStringOr(item, "version");
 		rec.author = jsonStringOr(item, "author");
+		rec.porter = jsonStringOr(item, "porter");
 		rec.description = jsonStringOr(item, "description");
 		rec.repository_url = jsonStringOr(item, "repository_url");
 		rec.tier = jsonStringOr(item, "tier", "pure-c");
@@ -175,6 +176,8 @@ json serializeRecordMap(const std::map<std::string, UserPluginRecord> &src)
 		item["display_name"] = rec.display_name;
 		item["version"] = rec.version;
 		item["author"] = rec.author;
+		if (!rec.porter.empty())
+			item["porter"] = rec.porter;
 		item["description"] = rec.description;
 		item["repository_url"] = rec.repository_url;
 		item["tier"] = rec.tier;
@@ -783,7 +786,12 @@ bool Store::registerInstalledRevision(const UserPluginRecord &record) const
 	if (!isValidModuleName(record.module) || record.revision.empty())
 		return false;
 	PluginIndex active = loadActiveIndex();
-	active.plugins[record.module] = record;
+	UserPluginRecord next = record;
+	if (auto it = active.plugins.find(record.module); it != active.plugins.end()) {
+		/* Preserve the user's explicit enable/disable authorization across upgrades/reinstalls. */
+		next.enabled = it->second.enabled;
+	}
+	active.plugins[record.module] = std::move(next);
 	return saveActiveIndexAtomic(active);
 }
 
@@ -829,8 +837,10 @@ bool Store::rollbackPluginToLkg(const std::string &moduleName, uint32_t hostAbi,
 	if (!target.has_value())
 		return false;
 	PluginIndex active = loadActiveIndex();
+	const auto itPrev = active.plugins.find(moduleName);
+	const bool prevEnabled = (itPrev != active.plugins.end()) ? itPrev->second.enabled : true;
 	active.plugins[moduleName] = *target;
-	active.plugins[moduleName].enabled = true;
+	active.plugins[moduleName].enabled = prevEnabled;
 	return saveActiveIndexAtomic(active);
 }
 

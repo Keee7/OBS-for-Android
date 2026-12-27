@@ -311,6 +311,7 @@ def main():
     parser.add_argument("--plugin-id", help="Fallback reverse-DNS id if manifest.json is generated")
     parser.add_argument("--version", default="1.0.0", help="Fallback version if manifest.json is generated")
     parser.add_argument("--author", default="", help="Fallback author")
+    parser.add_argument("--porter", default="", help="Android porter / packager name")
     parser.add_argument("--repository", default="", help="Fallback repository URL")
     args = parser.parse_args()
 
@@ -348,6 +349,10 @@ def main():
     manifest.setdefault("id", args.plugin_id or f"org.obsandroid.plugin.{module}")
     manifest.setdefault("display_name", args.display_name or manifest.get("name") or module)
     manifest.setdefault("version", args.version)
+    existing_porter = ""
+    if isinstance(manifest.get("android"), dict):
+        existing_porter = str(manifest["android"].get("porter") or "").strip()
+    porter = args.porter.strip() or existing_porter or str(manifest.get("porter") or "").strip()
     android_meta = {
         "arch": "arm64-v8a",
         "tier": elf_info["tier"],
@@ -358,6 +363,8 @@ def main():
     }
     if elf_info["qt_version"]:
         android_meta["qt_version"] = elf_info["qt_version"]
+    if porter:
+        android_meta["porter"] = porter
     manifest["android"] = android_meta
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

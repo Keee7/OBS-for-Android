@@ -18,11 +18,15 @@ import android.provider.OpenableColumns;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.util.Locale;
@@ -33,7 +37,10 @@ public final class ObsPluginInstaller {
     private static final String TAG = "OBS-PluginInstaller";
     private static final long MAX_ARCHIVE_BYTES = 64L * 1024L * 1024L;
     private static final long MAX_UNCOMPRESSED_BYTES = 128L * 1024L * 1024L;
+    private static final int MAX_REGISTRY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_ENTRY_COUNT = 1024;
+    private static final int MAX_HTTP_REDIRECTS = 5;
+    private static final String HTTP_USER_AGENT = "OBS-for-Android-PluginDirectory/1.0";
 
     private ObsPluginInstaller() {}
 
@@ -245,6 +252,150 @@ public final class ObsPluginInstaller {
         return slash >= 0 && slash + 1 < sourceUriOrPath.length()
                 ? sourceUriOrPath.substring(slash + 1)
                 : sourceUriOrPath;
+    }
+
+    /**
+     * Fetches a UTF-8 HTTPS JSON registry payload. Returns "OK:<json>" or "ERR:<reason>".
+     */
+    public static String fetchRegistryJson(String rawUrl) {
+        HttpURLConnection conn = null;
+        try {
+            conn = openHttpsWithRedirects(rawUrl, 6000, 12000);
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), 16384)) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    total += n;
+                    if (total > MAX_REGISTRY_BYTES) {
+                        return "ERR:Registry response exceeds 2 MB limit";
+                    }
+                    out.write(buf, 0, n);
+                }
+                return "OK:" + new String(out.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable t) {
+            String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            Log.w(TAG, "fetchRegistryJson failed: " + msg);
+            return "ERR:" + msg;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
+     * Downloads a .obsplugin package over HTTPS into destDirPath, enforcing size limit
+     * and mandatory 64-hex-character SHA-256 verification. Returns "OK:<filePath>" or "ERR:<reason>".
+     */
+    public static String downloadPackageToTemp(String rawUrl, String destDirPath, String expectedSha256) {
+        if (destDirPath == null || destDirPath.isEmpty()) {
+            return "ERR:Invalid destination directory";
+        }
+        String normalizedExpected = expectedSha256 != null ? expectedSha256.trim() : "";
+        if (!isValidSha256Hex(normalizedExpected)) {
+            return "ERR:Missing or invalid expected SHA-256 digest";
+        }
+        File dir = new File(destDirPath);
+        if (!dir.exists() && !dir.mkdirs()) {
+            return "ERR:Failed to create download directory";
+        }
+        File outFile = new File(dir, "dl-" + System.currentTimeMillis() + "-" + System.nanoTime() + ".obsplugin");
+        HttpURLConnection conn = null;
+        try {
+            conn = openHttpsWithRedirects(rawUrl, 8000, 30000);
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            long total = 0;
+            try (InputStream raw = conn.getInputStream();
+                 DigestInputStream dis = new DigestInputStream(new BufferedInputStream(raw, 65536), sha256);
+                 FileOutputStream fos = new FileOutputStream(outFile)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = dis.read(buf)) >= 0) {
+                    total += n;
+                    if (total > MAX_ARCHIVE_BYTES) {
+                        throw new IOException("Plugin archive exceeds maximum size (64 MB)");
+                    }
+                    fos.write(buf, 0, n);
+                }
+            }
+            if (total < 22) {
+                throw new IOException("Downloaded file is too small to be a valid .obsplugin archive");
+            }
+            String actualSha = toHex(sha256.digest());
+            if (!actualSha.equalsIgnoreCase(normalizedExpected)) {
+                throw new IOException("Package SHA-256 mismatch (expected " + normalizedExpected
+                        + ", got " + actualSha + ")");
+            }
+            Log.i(TAG, "Downloaded plugin package (" + total + " B, sha256=" + actualSha + ")");
+            return "OK:" + outFile.getAbsolutePath();
+        } catch (Throwable t) {
+            outFile.delete();
+            String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            Log.w(TAG, "downloadPackageToTemp failed: " + msg);
+            return "ERR:" + msg;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static boolean isValidSha256Hex(String value) {
+        if (value == null || value.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < 64; ++i) {
+            char c = value.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!isHex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static HttpURLConnection openHttpsWithRedirects(String rawUrl, int connectTimeoutMs, int readTimeoutMs)
+            throws IOException {
+        if (rawUrl == null || !rawUrl.trim().startsWith("https://")) {
+            throw new IOException("Only https:// URLs are allowed");
+        }
+        String current = rawUrl.trim();
+        for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; ++hop) {
+            if (!current.startsWith("https://")) {
+                throw new IOException("Redirect to non-HTTPS URL blocked");
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", HTTP_USER_AGENT);
+            conn.setRequestProperty("Accept", "application/json, application/octet-stream, */*");
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IOException("HTTP " + code + " redirect missing Location header");
+                }
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new IOException("HTTP " + code);
+            }
+            return conn;
+        }
+        throw new IOException("Too many HTTP redirects");
     }
 
     private static void deleteRecursively(File target) {

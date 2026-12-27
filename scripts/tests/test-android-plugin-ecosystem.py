@@ -175,6 +175,23 @@ static void testStoreLifecycle(const fs::path &baseDir)
 	assert(fs::exists(store.revisionDir("alpha-filter", "rev15000")));
 	assert(fs::exists(store.revisionDir("alpha-filter", "rev11111")));
 
+	// 3b. P1 regression: upgrading or manually rolling back a disabled plugin MUST preserve enabled=false!
+	assert(store.setPluginEnabled("alpha-filter", false));
+	assert(!store.loadActiveIndex().plugins.at("alpha-filter").enabled);
+	UserPluginRecord r16 = r1;
+	r16.version = "1.6.0";
+	r16.revision = "rev16161";
+	r16.enabled = true; // validator default; store must preserve existing disabled state
+	writeText(store.binaryFile(r16.module, r16.revision), "elf-v16");
+	assert(store.registerInstalledRevision(r16));
+	assert(store.loadActiveIndex().plugins.at("alpha-filter").revision == "rev16161");
+	assert(!store.loadActiveIndex().plugins.at("alpha-filter").enabled);
+	// Manual rollback from disabled rev16161 back to LKG rev15000 must ALSO stay disabled!
+	assert(store.rollbackPluginToLkg("alpha-filter"));
+	assert(store.loadActiveIndex().plugins.at("alpha-filter").revision == "rev15000");
+	assert(!store.loadActiveIndex().plugins.at("alpha-filter").enabled);
+	assert(store.setPluginEnabled("alpha-filter", true));
+
 	// 4. Install brand-new plugin beta-filter, crash during loading -> auto-disabled (alpha stays enabled)
 	UserPluginRecord b1;
 	b1.module = "beta-filter";

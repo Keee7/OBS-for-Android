@@ -542,6 +542,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	std::string manifestDisplayName;
 	std::string manifestVersion = "0.0.0";
 	std::string manifestAuthor;
+	std::string manifestPorter;
 	std::string manifestDesc;
 	std::string manifestRepo;
 	if (!readOptionalString(manifest, "id", 128, manifestId, out.error) ||
@@ -549,8 +550,28 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 	    !readOptionalString(manifest, "display_name", 128, manifestDisplayName, out.error) ||
 	    !readOptionalString(manifest, "version", 64, manifestVersion, out.error) ||
 	    !readOptionalString(manifest, "author", 128, manifestAuthor, out.error) ||
+	    !readOptionalString(manifest, "porter", 128, manifestPorter, out.error) ||
+	    !readOptionalString(androidMeta, "porter", 128, manifestPorter, out.error) ||
 	    !readOptionalString(manifest, "description", 1024, manifestDesc, out.error)) {
 		return out;
+	}
+	if (manifestAuthor.empty()) {
+		if (auto itAuthors = manifest.find("authors"); itAuthors != manifest.end() && itAuthors->is_array()) {
+			for (const auto &entry : *itAuthors) {
+				if (!entry.is_string())
+					continue;
+				const std::string a = entry.get<std::string>();
+				if (a.empty())
+					continue;
+				if (!manifestAuthor.empty())
+					manifestAuthor += ", ";
+				manifestAuthor += a;
+				if (manifestAuthor.size() >= 128) {
+					manifestAuthor.resize(128);
+					break;
+				}
+			}
+		}
 	}
 	if (auto itUrls = manifest.find("urls"); itUrls != manifest.end() && !itUrls->is_null()) {
 		if (!itUrls->is_object()) {
@@ -966,6 +987,7 @@ StagedPluginValidation validateStagedPackage(const fs::path &stagingDir, const s
 							: moduleName;
 	rec.version = manifestVersion.empty() ? std::string("0.0.0") : manifestVersion;
 	rec.author = manifestAuthor;
+	rec.porter = manifestPorter;
 	rec.description = manifestDesc;
 	rec.repository_url = manifestRepo;
 	rec.tier = tier;
