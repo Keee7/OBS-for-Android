@@ -16,6 +16,8 @@ target_sources(
   PRIVATE
     android-display-stats.c
     android-display-stats.h
+    android-uvc-trace.c
+    android-uvc-trace.h
     obs-android.c
     obs-nix-platform.c
     audio-monitoring/aaudio/aaudio-enum-devices.c

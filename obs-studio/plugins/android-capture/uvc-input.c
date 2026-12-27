@@ -273,6 +273,12 @@ struct uvc_source {
 	struct uvc_ts_smoother ts_smoother;
 	uint64_t ts_last_frames_dropped;
 	struct uvc_cadence_stats cadence;
+	uint64_t trace_prev_raw_ns;
+	uint64_t trace_prev_sm_ts;
+	uint32_t trace_prev_pts;
+	bool trace_have_prev_raw;
+	bool trace_have_prev_sm;
+	bool trace_have_prev_pts;
 	struct uvc_reset_limit reset_limit; /* persists across sessions for this source */
 	struct uvc_retire_gate *retire_gate;
 	bool bulk_raw_fallback;
@@ -2245,13 +2251,18 @@ static bool mjpeg_frame_is_black(const struct android_mjpeg_frame *f)
 
 static bool frame_timestamp(struct uvc_source *s, uint64_t received_ns, bool has_pts, uint32_t pts,
 			    uint32_t clock_freq, bool same_batch_hint, uint64_t *out_ts);
+static bool frame_timestamp_traced(struct uvc_source *s, const char *fmt_name, uint64_t received_ns, bool has_pts,
+				   uint32_t pts, uint32_t clock_freq, bool same_batch_hint, bool ahb,
+				   uint64_t luma_hash, uint64_t *out_ts, uint64_t *out_seq);
 
 static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_frame *f,
 			     struct obs_source_frame *ahb_frame, uint64_t received_ns, bool has_pts, uint32_t pts,
 			     uint32_t clock_freq, bool same_batch_hint)
 {
 	uint64_t ts = 0;
-	if (!frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, &ts)) {
+	uint64_t seq = 0;
+	if (!frame_timestamp_traced(s, "MJPEG", received_ns, has_pts, pts, clock_freq, same_batch_hint,
+				    ahb_frame && ahb_frame->android_ahb != NULL, 0, &ts, &seq)) {
 		if (ahb_frame) {
 			if (ahb_frame->android_ahb) {
 				AHardwareBuffer_unlock((AHardwareBuffer *)ahb_frame->android_ahb, NULL);
@@ -2276,13 +2287,19 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 	out.full_range = true;
 	out.trc = VIDEO_TRC_SRGB;
 	out.timestamp = ts;
+	out.android_ahb_fence_fd = -1;
 	/* JPEG YCbCr 按 JFIF 规范固定为 Rec. 601 完整范围；BGRA 回退路径照仓内先例填默认矩阵。 */
 	video_format_get_parameters_for_format(f->used_yuv ? VIDEO_CS_601 : VIDEO_CS_DEFAULT, VIDEO_RANGE_FULL,
 					       f->format, out.color_matrix, out.color_range_min, out.color_range_max);
 	atomic_store_explicit(&s->cur_w, (uint32_t)w, memory_order_relaxed);
 	atomic_store_explicit(&s->cur_h, (uint32_t)h, memory_order_relaxed);
-	if (!ahb_frame)
+	if (!ahb_frame) {
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(seq);
 		obs_source_output_video(s->source, &out);
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(0);
+	}
 
 	/* 像素探针：前 3 帧及每 300 帧统计中心与全帧均值/峰值，便于区分采集卡黑场与渲染问题。 */
 	if (s->frames_out < 3 || (s->frames_out + 1) % 300 == 0) {
@@ -2383,7 +2400,11 @@ static bool push_frame_mjpeg(struct uvc_source *s, const struct android_mjpeg_fr
 		memcpy(ahb_frame->color_matrix, out.color_matrix, sizeof(ahb_frame->color_matrix));
 		memcpy(ahb_frame->color_range_min, out.color_range_min, sizeof(ahb_frame->color_range_min));
 		memcpy(ahb_frame->color_range_max, out.color_range_max, sizeof(ahb_frame->color_range_max));
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(seq);
 		obs_source_submit_async_frame(s->source, ahb_frame);
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(0);
 	}
 	return true;
 }
@@ -2415,6 +2436,90 @@ static bool frame_timestamp(struct uvc_source *s, uint64_t received_ns, bool has
 	}
 	*out_ts = ts;
 	return true;
+}
+
+static bool frame_timestamp_traced(struct uvc_source *s, const char *fmt_name, uint64_t received_ns, bool has_pts,
+				   uint32_t pts, uint32_t clock_freq, bool same_batch_hint, bool ahb,
+				   uint64_t luma_hash, uint64_t *out_ts, uint64_t *out_seq)
+{
+	if (!obs_android_uvc_trace_enabled()) {
+		if (out_seq)
+			*out_seq = 0;
+		return frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, out_ts);
+	}
+
+	const struct uvc_ts_smoother *sm = &s->ts_smoother;
+	const uint64_t prev_discont = sm->realign_discontinuity;
+	const uint64_t prev_gap = sm->realign_gap;
+	const uint64_t prev_drift = sm->realign_drift;
+	const uint64_t prev_clamp = sm->monotonic_clamps;
+	const uint64_t prev_pts_disamb = sm->pts_disambiguated;
+	const uint64_t prev_lead_drop = sm->lead_budget_drops;
+	const uint64_t prev_future_rej = sm->future_rejected;
+
+	uint64_t ts = 0;
+	const bool ok = frame_timestamp(s, received_ns, has_pts, pts, clock_freq, same_batch_hint, &ts);
+	const uint64_t seq = obs_android_uvc_trace_next_seq();
+
+	uint32_t realign = 0;
+	if (sm->realign_discontinuity != prev_discont)
+		realign |= OBS_ANDROID_UVC_REALIGN_DISCONT;
+	if (sm->realign_gap != prev_gap)
+		realign |= OBS_ANDROID_UVC_REALIGN_GAP;
+	if (sm->realign_drift != prev_drift)
+		realign |= OBS_ANDROID_UVC_REALIGN_DRIFT;
+	if (sm->monotonic_clamps != prev_clamp)
+		realign |= OBS_ANDROID_UVC_REALIGN_CLAMP;
+	if (sm->pts_disambiguated != prev_pts_disamb)
+		realign |= OBS_ANDROID_UVC_REALIGN_PTS_DISAMB;
+	if (sm->lead_budget_drops != prev_lead_drop)
+		realign |= OBS_ANDROID_UVC_REALIGN_LEAD_DROP;
+	if (sm->future_rejected != prev_future_rej)
+		realign |= OBS_ANDROID_UVC_REALIGN_FUTURE_REJ;
+
+	const uint64_t raw_ns = received_ns ? received_ns : os_gettime_ns();
+	const int64_t raw_dt_us = s->trace_have_prev_raw ? ((int64_t)(raw_ns - s->trace_prev_raw_ns) / 1000LL) : 0LL;
+	s->trace_prev_raw_ns = raw_ns;
+	s->trace_have_prev_raw = true;
+
+	const uint32_t dpts = (has_pts && s->trace_have_prev_pts) ? (pts - s->trace_prev_pts) : 0U;
+	if (has_pts) {
+		s->trace_prev_pts = pts;
+		s->trace_have_prev_pts = true;
+	} else {
+		s->trace_have_prev_pts = false;
+	}
+
+	int64_t sm_dt_us = 0;
+	if (ok) {
+		sm_dt_us = s->trace_have_prev_sm ? ((int64_t)(ts - s->trace_prev_sm_ts) / 1000LL) : 0LL;
+		s->trace_prev_sm_ts = ts;
+		s->trace_have_prev_sm = true;
+	}
+
+	const struct obs_android_uvc_capture_trace ct = {
+		.seq = seq,
+		.fmt = fmt_name,
+		.raw_ns = raw_ns,
+		.raw_dt_us = raw_dt_us,
+		.has_pts = has_pts,
+		.dev_pts = has_pts ? pts : 0U,
+		.dpts = dpts,
+		.same_batch = same_batch_hint,
+		.sm_ts = ok ? ts : 0ULL,
+		.sm_dt_us = sm_dt_us,
+		.ahb = ahb,
+		.luma_hash = luma_hash,
+		.realign_bits = realign,
+		.dropped = !ok,
+	};
+	obs_android_uvc_trace_log_capture(&ct);
+
+	if (ok && out_ts)
+		*out_ts = ts;
+	if (out_seq)
+		*out_seq = ok ? seq : 0ULL;
+	return ok;
 }
 
 static void expand_rgb24(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height, uint32_t stride)
@@ -2938,14 +3043,21 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		if (m->kind == MODE_YUYV || m->kind == MODE_NV12)
 			uvc_cadence_observe(&s->cadence, st->frame_buf, m->w, m->h, m->kind == MODE_YUYV, received_ns);
 	}
+	const bool use_pooled = st->pooled_frame && st->pooled_frame->data[0] == st->frame_buf &&
+				st->pooled_frame->format == format && st->pooled_frame->width == m->w &&
+				st->pooled_frame->height == m->h;
+	const bool pooled_ahb = use_pooled && st->pooled_frame->android_ahb != NULL;
+	const uint64_t luma_hash =
+		(m->kind == MODE_YUYV || m->kind == MODE_NV12) ? s->cadence.previous_hash : 0ULL;
 	uint64_t ts = 0;
-	if (!frame_timestamp(s, received_ns, st->has_pts, st->frame_pts, clock_freq, same_batch_hint, &ts))
+	uint64_t seq = 0;
+	if (!frame_timestamp_traced(s, mode_kind_name(m->kind), received_ns, st->has_pts, st->frame_pts, clock_freq,
+				    same_batch_hint, pooled_ahb, luma_hash, &ts, &seq))
 		return false;
 	out->timestamp = ts;
 	atomic_store_explicit(&s->cur_w, (uint32_t)m->w, memory_order_relaxed);
 	atomic_store_explicit(&s->cur_h, (uint32_t)m->h, memory_order_relaxed);
-	if (st->pooled_frame && st->pooled_frame->data[0] == st->frame_buf && st->pooled_frame->format == format &&
-	    st->pooled_frame->width == m->w && st->pooled_frame->height == m->h) {
+	if (use_pooled) {
 		struct obs_source_frame *f = st->pooled_frame;
 		st->pooled_frame = NULL;
 		if (f->android_ahb && st->pooled_ahb_locked) {
@@ -2964,7 +3076,11 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		memcpy(f->color_matrix, out->color_matrix, sizeof(f->color_matrix));
 		memcpy(f->color_range_min, out->color_range_min, sizeof(f->color_range_min));
 		memcpy(f->color_range_max, out->color_range_max, sizeof(f->color_range_max));
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(seq);
 		obs_source_submit_async_frame(s->source, f);
+		if (seq)
+			obs_android_uvc_trace_set_next_frame_seq(0);
 		if (submitted_pooled)
 			*submitted_pooled = true;
 		return true;
@@ -2999,7 +3115,11 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 				memcpy(f->color_matrix, out->color_matrix, sizeof(f->color_matrix));
 				memcpy(f->color_range_min, out->color_range_min, sizeof(f->color_range_min));
 				memcpy(f->color_range_max, out->color_range_max, sizeof(f->color_range_max));
+				if (seq)
+					obs_android_uvc_trace_set_next_frame_seq(seq);
 				obs_source_submit_async_frame(s->source, f);
+				if (seq)
+					obs_android_uvc_trace_set_next_frame_seq(0);
 				return true;
 			}
 			obs_source_discard_async_frame(s->source, f);
@@ -3011,7 +3131,11 @@ static bool push_frame_raw(struct uvc_source *s, const struct uvc_mode *m, struc
 		out->data[0] = st->rgba_buf;
 		out->linesize[0] = (uint32_t)m->w * 4;
 	}
+	if (seq)
+		obs_android_uvc_trace_set_next_frame_seq(seq);
 	obs_source_output_video2(s->source, out);
+	if (seq)
+		obs_android_uvc_trace_set_next_frame_seq(0);
 	return true;
 }
 
@@ -4415,7 +4539,9 @@ static void on_h26x_decoded_frame(const struct uvc_codec_dec_frame *frame, void 
 	}
 
 	uint64_t ts = 0;
-	if (!frame_timestamp(cb->s, rx_ns, has_pts, uvc_pts, cb->clock_freq, same_batch, &ts))
+	uint64_t seq = 0;
+	if (!frame_timestamp_traced(cb->s, "H26X", rx_ns, has_pts, uvc_pts, cb->clock_freq, same_batch, false, 0, &ts,
+				    &seq))
 		return;
 	out->timestamp = ts;
 	atomic_store_explicit(&cb->s->cur_w, frame->width, memory_order_relaxed);
@@ -4423,7 +4549,11 @@ static void on_h26x_decoded_frame(const struct uvc_codec_dec_frame *frame, void 
 	cb->out_w = frame->width;
 	cb->out_h = frame->height;
 	cb->pushed = true;
+	if (seq)
+		obs_android_uvc_trace_set_next_frame_seq(seq);
 	obs_source_output_video2(cb->s->source, out);
+	if (seq)
+		obs_android_uvc_trace_set_next_frame_seq(0);
 }
 
 /* Validates an assembled MJPEG, H.264/HEVC, or uncompressed frame, pushes it to OBS,

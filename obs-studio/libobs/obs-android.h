@@ -248,6 +248,70 @@ EXPORT void *obs_android_get_java_vm(void);
 EXPORT void obs_android_set_app_context(void *app_context);
 EXPORT void *obs_android_get_app_context(void);
 
+/* ------------------------------------------------------------------------- */
+/* Default-off end-to-end UVC per-frame diagnostics (debug.obs.uvc.frame_trace=1) */
+/* ------------------------------------------------------------------------- */
+
+enum obs_android_uvc_realign_bits {
+	OBS_ANDROID_UVC_REALIGN_DISCONT = 1U << 0,
+	OBS_ANDROID_UVC_REALIGN_GAP = 1U << 1,
+	OBS_ANDROID_UVC_REALIGN_DRIFT = 1U << 2,
+	OBS_ANDROID_UVC_REALIGN_CLAMP = 1U << 3,
+	OBS_ANDROID_UVC_REALIGN_PTS_DISAMB = 1U << 4,
+	OBS_ANDROID_UVC_REALIGN_LEAD_DROP = 1U << 5,
+	OBS_ANDROID_UVC_REALIGN_FUTURE_REJ = 1U << 6,
+};
+
+struct obs_android_uvc_capture_trace {
+	uint64_t seq;
+	const char *fmt;
+	uint64_t raw_ns;
+	int64_t raw_dt_us;
+	bool has_pts;
+	uint32_t dev_pts;
+	uint32_t dpts;
+	bool same_batch;
+	uint64_t sm_ts;
+	int64_t sm_dt_us;
+	bool ahb;
+	uint64_t luma_hash;
+	uint32_t realign_bits;
+	bool dropped;
+};
+
+struct obs_android_uvc_encode_trace {
+	uint64_t session_id;
+	const char *codec;
+	const char *input;
+	int64_t enc_pts;
+	int64_t pts_ns;
+	uint64_t canvas_ts;
+	uint64_t uvc_seq;
+	uint64_t uvc_frame_ts;
+	bool uvc_updated;
+	bool uvc_ahb;
+	bool q_dup;
+	const char *result;
+	uint64_t submit_us;
+	uint64_t pending;
+};
+
+struct obs_android_uvc_encode_ctx {
+	uint64_t canvas_ts;
+	uint64_t uvc_seq;
+	uint64_t uvc_frame_ts;
+	bool uvc_updated;
+	bool uvc_ahb;
+	bool q_dup;
+};
+
+EXPORT bool obs_android_uvc_trace_enabled(void);
+EXPORT uint64_t obs_android_uvc_trace_next_seq(void);
+EXPORT void obs_android_uvc_trace_set_next_frame_seq(uint64_t seq);
+EXPORT const struct obs_android_uvc_encode_ctx *obs_android_uvc_trace_get_encode_ctx(void);
+EXPORT void obs_android_uvc_trace_log_capture(const struct obs_android_uvc_capture_trace *t);
+EXPORT void obs_android_uvc_trace_log_encode(const struct obs_android_uvc_encode_trace *t);
+
 #ifdef __cplusplus
 }
 #endif

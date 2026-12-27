@@ -347,6 +347,11 @@ struct obs_tex_frame {
 	gs_texture_t *android_canvas_tex;
 	int android_canvas_slot;
 	uint32_t android_canvas_gen;
+	uint64_t android_uvc_seq;
+	uint64_t android_uvc_frame_ts;
+	bool android_uvc_updated;
+	bool android_uvc_ahb;
+	bool android_uvc_q_dup;
 #endif
 };
 
@@ -497,6 +502,10 @@ struct obs_core_video {
 	uint32_t lagged_frames;
 #ifdef __ANDROID__
 	bool android_surface_active;
+	uint64_t android_uvc_render_seq;
+	uint64_t android_uvc_render_frame_ts;
+	bool android_uvc_render_updated;
+	bool android_uvc_render_ahb;
 #endif
 	bool thread_initialized;
 
@@ -845,6 +854,9 @@ struct async_frame {
 	struct obs_source_frame *frame;
 	long unused_count;
 	bool used;
+#ifdef __ANDROID__
+	uint64_t android_uvc_seq;
+#endif
 };
 
 enum audio_action_type {
@@ -949,6 +961,7 @@ struct obs_source {
 	uint64_t async_max_latency_ns;
 #ifdef __ANDROID__
 	struct android_uvc_cadence *android_uvc_cadence;
+	uint64_t android_cur_uvc_seq;
 #endif
 	bool async_rendered;
 

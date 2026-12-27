@@ -570,6 +570,11 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 #ifdef __ANDROID__
 	tf.android_frame_seq = video->android_cur_frame_seq;
 	tf.android_pre_divided_count = video->android_cur_pre_divided ? 1 : 0;
+	tf.android_uvc_seq = obs->video.android_uvc_render_seq;
+	tf.android_uvc_frame_ts = obs->video.android_uvc_render_frame_ts;
+	tf.android_uvc_updated = obs->video.android_uvc_render_updated;
+	tf.android_uvc_ahb = obs->video.android_uvc_render_ahb;
+	tf.android_uvc_q_dup = false;
 	video->android_rgb_stats.gpu_enqueues++;
 	video->android_rgb_stats.win_gpu_enqueues++;
 #endif
@@ -1049,6 +1054,7 @@ static inline bool output_frames(void)
 	const bool batch_display = android_can_batch_display_context(any_display_active);
 	const bool batch_canvas = !batch_display && !any_callbacks_active && android_can_batch_canvas_output();
 	obs->video.android_surface_active = false;
+	obs->video.android_uvc_render_updated = false;
 	if (batch_display || batch_canvas)
 		gs_enter_context(obs->video.graphics);
 #endif

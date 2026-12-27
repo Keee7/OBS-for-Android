@@ -21,6 +21,8 @@
 #include <android/hardware_buffer.h>
 #include <unistd.h>
 #include "android-async-ahb.h"
+#include "android-uvc-trace.h"
+#include "obs-android.h"
 #endif
 
 #include "media-io/format-conversion.h"
@@ -1460,6 +1462,20 @@ static void android_uvc_cadence_record(obs_source_t *source, uint64_t sys_time, 
 }
 #endif
 
+#ifdef __ANDROID__
+static uint64_t find_async_frame_uvc_seq(const struct obs_source *source, const struct obs_source_frame *frame)
+{
+	if (!frame)
+		return 0;
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+		const struct async_frame *af = &source->async_cache.array[i];
+		if (af->frame == frame)
+			return af->android_uvc_seq;
+	}
+	return 0;
+}
+#endif
+
 static void async_tick(obs_source_t *source)
 {
 	uint64_t sys_time = obs->video.video_time;
@@ -1478,6 +1494,13 @@ static void async_tick(obs_source_t *source)
 #ifdef __ANDROID__
 		const bool uvc_cadence = strcmp(source->info.id, "android_video_input") == 0;
 		const size_t queued_before = uvc_cadence ? source->async_frames.num : 0;
+		const bool uvc_trace = uvc_cadence && obs_android_uvc_trace_enabled();
+		const uint64_t head_seq_before =
+			(uvc_trace && queued_before > 0)
+				? find_async_frame_uvc_seq(source, source->async_frames.array[0])
+				: 0;
+		const uint64_t head_ts_before =
+			(uvc_trace && queued_before > 0) ? source->async_frames.array[0]->timestamp : 0;
 #endif
 		if (source->async_max_latency_ns > 0 && !source->async_unbuffered)
 			source->cur_async_frame = get_closest_frame_bounded(source, sys_time, &catchup_dropped);
@@ -1486,6 +1509,36 @@ static void async_tick(obs_source_t *source)
 #ifdef __ANDROID__
 		if (uvc_cadence)
 			android_uvc_cadence_record(source, sys_time, queued_before, catchup_dropped);
+		if (uvc_trace) {
+			const struct obs_source_frame *sel = source->cur_async_frame;
+			const uint64_t sel_seq = sel ? find_async_frame_uvc_seq(source, sel) : 0;
+			source->android_cur_uvc_seq = sel_seq;
+			const size_t q_after = source->async_frames.num;
+			const size_t sel_cnt = sel ? 1 : 0;
+			const size_t total_removed =
+				queued_before >= q_after + sel_cnt ? queued_before - q_after - sel_cnt : 0;
+			const size_t cadence_skipped =
+				total_removed >= catchup_dropped ? total_removed - catchup_dropped : 0;
+			const uint64_t ref_ts = sel ? sel->timestamp : head_ts_before;
+			const int64_t delay_us = ref_ts ? ((int64_t)(sys_time - ref_ts) / 1000LL) : 0LL;
+			const struct obs_android_uvc_select_trace st = {
+				.tick_ts = sys_time,
+				.status = sel ? "selected" : (queued_before ? "waiting" : "empty"),
+				.seq = sel_seq,
+				.head_seq = head_seq_before,
+				.frame_ts = sel ? sel->timestamp : 0,
+				.head_ts = head_ts_before,
+				.delay_us = delay_us,
+				.q_before = queued_before,
+				.q_after = q_after,
+				.skipped = cadence_skipped,
+				.catchup = catchup_dropped,
+				.ahb = sel && sel->android_ahb != NULL,
+			};
+			obs_android_uvc_trace_log_select(&st);
+		} else {
+			source->android_cur_uvc_seq = 0;
+		}
 #endif
 	}
 
@@ -2626,6 +2679,9 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 	bool used_ahb_bind = false;
 
 #ifdef __ANDROID__
+	const bool trace_uvc = obs_android_uvc_trace_enabled() && strcmp(source->info.id, "android_video_input") == 0;
+	const uint64_t trace_seq = trace_uvc ? source->android_cur_uvc_seq : 0;
+	const uint64_t trace_t0 = trace_uvc ? os_gettime_ns() : 0;
 	if (source->android_ahb_tex && gs_android_ahb_tex2d_is_disabled()) {
 		gs_texture_destroy(source->android_ahb_tex);
 		source->android_ahb_tex = NULL;
@@ -2650,6 +2706,20 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			}
 			if (!android_async_ahb_upload_cpu_fallback(tex, frame)) {
 				gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+				if (trace_uvc) {
+					const struct obs_android_uvc_tex_trace tt = {
+						.tick_ts = obs->video.video_time,
+						.seq = trace_seq,
+						.frame_ts = frame->timestamp,
+						.path = "ahb_cpu_fallback",
+						.tech = tech_name,
+						.ahb_in = true,
+						.ok = false,
+						.fence_fd = -1,
+						.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+					};
+					obs_android_uvc_trace_log_tex_update(&tt);
+				}
 				GS_DEBUG_MARKER_END();
 				return false;
 			}
@@ -2658,6 +2728,20 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 	} else {
 		const int upload_rc = upload_raw_frame(tex, frame);
 		if (upload_rc < 0) {
+			if (trace_uvc) {
+				const struct obs_android_uvc_tex_trace tt = {
+					.tick_ts = obs->video.video_time,
+					.seq = trace_seq,
+					.frame_ts = frame->timestamp,
+					.path = frame->android_ahb ? "ahb_cpu_fallback" : "cpu_upload",
+					.tech = tech_name,
+					.ahb_in = frame->android_ahb != NULL,
+					.ok = false,
+					.fence_fd = -1,
+					.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+				};
+				obs_android_uvc_trace_log_tex_update(&tt);
+			}
 			GS_DEBUG_MARKER_END();
 			return false;
 		}
@@ -2747,6 +2831,7 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 
 		gs_texrender_end(texrender);
 #ifdef __ANDROID__
+		int trace_fence_fd = -1;
 		if (used_ahb_bind && frame->android_ahb) {
 			struct obs_source_frame *mut = (struct obs_source_frame *)frame;
 			if (mut->android_ahb_fence_fd >= 0) {
@@ -2754,13 +2839,51 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 				mut->android_ahb_fence_fd = -1;
 			}
 			const int fd = gs_android_create_native_fence_fd();
-			if (fd >= 0)
+			if (fd >= 0) {
 				mut->android_ahb_fence_fd = fd;
-			else if (ahb_bound_tex)
+				trace_fence_fd = fd;
+			} else if (ahb_bound_tex) {
 				gs_android_texture_disable_ahb(ahb_bound_tex);
+			}
+		}
+		if (trace_uvc) {
+			obs->video.android_uvc_render_seq = trace_seq;
+			obs->video.android_uvc_render_frame_ts = frame->timestamp;
+			obs->video.android_uvc_render_ahb = used_ahb_bind;
+			obs->video.android_uvc_render_updated = true;
+			const struct obs_android_uvc_tex_trace tt = {
+				.tick_ts = obs->video.video_time,
+				.seq = trace_seq,
+				.frame_ts = frame->timestamp,
+				.path = used_ahb_bind ? "ahb_bind"
+						      : (frame->android_ahb ? "ahb_cpu_fallback" : "cpu_upload"),
+				.tech = tech_name,
+				.ahb_in = frame->android_ahb != NULL,
+				.ok = true,
+				.fence_fd = trace_fence_fd,
+				.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+			};
+			obs_android_uvc_trace_log_tex_update(&tt);
 		}
 #endif
 	}
+#ifdef __ANDROID__
+	else if (trace_uvc) {
+		const struct obs_android_uvc_tex_trace tt = {
+			.tick_ts = obs->video.video_time,
+			.seq = trace_seq,
+			.frame_ts = frame->timestamp,
+			.path = used_ahb_bind ? "ahb_bind"
+					      : (frame->android_ahb ? "ahb_cpu_fallback" : "cpu_upload"),
+			.tech = tech_name,
+			.ahb_in = frame->android_ahb != NULL,
+			.ok = false,
+			.fence_fd = -1,
+			.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+		};
+		obs_android_uvc_trace_log_tex_update(&tt);
+	}
+#endif
 
 	GS_DEBUG_MARKER_END();
 	return success;
@@ -2787,6 +2910,10 @@ bool update_async_textures(struct obs_source *source, const struct obs_source_fr
 	type = get_convert_type(frame->format, frame->full_range, frame->trc);
 	if (type == CONVERT_NONE) {
 #ifdef __ANDROID__
+		const bool trace_uvc = obs_android_uvc_trace_enabled() &&
+				       strcmp(source->info.id, "android_video_input") == 0;
+		const uint64_t trace_seq = trace_uvc ? source->android_cur_uvc_seq : 0;
+		const uint64_t trace_t0 = trace_uvc ? os_gettime_ns() : 0;
 		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_UPLOAD);
 		/* CONVERT_NONE samples tex[0] later during obs_source_draw_async_frame(),
 		 * not immediately into texrender, so direct AHB binding would lack a
@@ -2802,12 +2929,50 @@ bool update_async_textures(struct obs_source *source, const struct obs_source_fr
 				ok = !gs_android_texture_last_upload_failed(tex[0]);
 			}
 			gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+			if (trace_uvc) {
+				if (ok) {
+					obs->video.android_uvc_render_seq = trace_seq;
+					obs->video.android_uvc_render_frame_ts = frame->timestamp;
+					obs->video.android_uvc_render_ahb = false;
+					obs->video.android_uvc_render_updated = true;
+				}
+				const struct obs_android_uvc_tex_trace tt = {
+					.tick_ts = obs->video.video_time,
+					.seq = trace_seq,
+					.frame_ts = frame->timestamp,
+					.path = "ahb_cpu_fallback",
+					.tech = "convert_none",
+					.ahb_in = true,
+					.ok = ok,
+					.fence_fd = -1,
+					.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+				};
+				obs_android_uvc_trace_log_tex_update(&tt);
+			}
 			return ok;
 		}
 #endif
 		gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);
 #ifdef __ANDROID__
 		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_UPLOAD);
+		if (trace_uvc) {
+			obs->video.android_uvc_render_seq = trace_seq;
+			obs->video.android_uvc_render_frame_ts = frame->timestamp;
+			obs->video.android_uvc_render_ahb = false;
+			obs->video.android_uvc_render_updated = true;
+			const struct obs_android_uvc_tex_trace tt = {
+				.tick_ts = obs->video.video_time,
+				.seq = trace_seq,
+				.frame_ts = frame->timestamp,
+				.path = "cpu_upload",
+				.tech = "convert_none",
+				.ahb_in = false,
+				.ok = true,
+				.fence_fd = -1,
+				.dur_us = (os_gettime_ns() - trace_t0) / 1000ULL,
+			};
+			obs_android_uvc_trace_log_tex_update(&tt);
+		}
 #endif
 		return true;
 	}
@@ -3957,9 +4122,13 @@ static void clean_cache(obs_source_t *source)
 
 #define MAX_ASYNC_FRAMES 30
 //if return value is not null then do (os_atomic_dec_long(&output->refs) == 0) && obs_source_frame_destroy(output)
-static inline struct obs_source_frame *cache_video(struct obs_source *source, const struct obs_source_frame *frame)
+static inline struct obs_source_frame *cache_video(struct obs_source *source, const struct obs_source_frame *frame,
+						   uint64_t pending_uvc_seq)
 {
 	struct obs_source_frame *new_frame = NULL;
+#ifndef __ANDROID__
+	UNUSED_PARAMETER(pending_uvc_seq);
+#endif
 
 	pthread_mutex_lock(&source->async_mutex);
 
@@ -4002,6 +4171,9 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 			new_frame->format = format;
 			af->used = true;
 			af->unused_count = 0;
+#ifdef __ANDROID__
+			af->android_uvc_seq = pending_uvc_seq;
+#endif
 			break;
 		}
 	}
@@ -4015,6 +4187,9 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 		new_af.frame = new_frame;
 		new_af.used = true;
 		new_af.unused_count = 0;
+#ifdef __ANDROID__
+		new_af.android_uvc_seq = pending_uvc_seq;
+#endif
 		new_frame->refs = 1;
 
 		da_push_back(source->async_cache, &new_af);
@@ -4031,6 +4206,11 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 
 static void obs_source_output_video_internal(obs_source_t *source, const struct obs_source_frame *frame)
 {
+#ifdef __ANDROID__
+	const uint64_t pending_uvc_seq = obs_android_uvc_trace_take_next_frame_seq();
+#else
+	const uint64_t pending_uvc_seq = 0;
+#endif
 	if (!obs_source_valid(source, "obs_source_output_video"))
 		return;
 
@@ -4048,7 +4228,7 @@ static void obs_source_output_video_internal(obs_source_t *source, const struct 
 
 	source_profiler_async_frame_received(source);
 
-	struct obs_source_frame *output = cache_video(source, frame);
+	struct obs_source_frame *output = cache_video(source, frame, pending_uvc_seq);
 
 	/* ------------------------------------------- */
 	pthread_mutex_lock(&source->async_mutex);
@@ -4151,6 +4331,9 @@ struct obs_source_frame *obs_source_acquire_async_frame(obs_source_t *source, en
 				frame->format = format;
 				af->used = true;
 				af->unused_count = 0;
+#ifdef __ANDROID__
+				af->android_uvc_seq = 0;
+#endif
 				os_atomic_inc_long(&frame->refs);
 				break;
 			}
@@ -4182,6 +4365,9 @@ void obs_source_discard_async_frame(obs_source_t *source, struct obs_source_fram
 		if (af->frame == frame) {
 			af->used = false;
 			af->unused_count = 0;
+#ifdef __ANDROID__
+			af->android_uvc_seq = 0;
+#endif
 			break;
 		}
 	}
@@ -4192,6 +4378,9 @@ void obs_source_discard_async_frame(obs_source_t *source, struct obs_source_fram
 
 void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame *frame)
 {
+#ifdef __ANDROID__
+	const uint64_t pending_uvc_seq = obs_android_uvc_trace_take_next_frame_seq();
+#endif
 	if (!frame)
 		return;
 	if (!obs_source_valid(source, "obs_source_submit_async_frame") || destroying(source)) {
@@ -4211,6 +4400,9 @@ void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame
 				if (af->frame == frame) {
 					af->used = false;
 					af->unused_count = 0;
+#ifdef __ANDROID__
+					af->android_uvc_seq = 0;
+#endif
 					break;
 				}
 			}
@@ -4246,6 +4438,9 @@ void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame
 		if (af->frame == frame) {
 			af->used = true;
 			af->unused_count = 0;
+#ifdef __ANDROID__
+			af->android_uvc_seq = pending_uvc_seq;
+#endif
 			in_cache = true;
 			break;
 		}
@@ -4264,6 +4459,9 @@ void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame
 			.frame = frame,
 			.used = true,
 			.unused_count = 0,
+#ifdef __ANDROID__
+			.android_uvc_seq = pending_uvc_seq,
+#endif
 		};
 		da_push_back(source->async_cache, &new_af);
 	}

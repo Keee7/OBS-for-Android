@@ -17,7 +17,9 @@
 
 #include "obs-internal.h"
 #ifdef __ANDROID__
+#include "android-uvc-trace.h"
 #include "android-video.h"
+#include "obs-android.h"
 #else
 #define android_release_frame_fences(f) ((void)(f))
 #endif
@@ -222,6 +224,17 @@ static void *gpu_encode_thread(void *data)
 				tex.android_backlogged_repeat = backlogged_repeat && use_fenced &&
 								encoder->frame_rate_divisor == 1 &&
 								!encoder->encoder_group && encoder->first_received;
+				struct obs_android_uvc_encode_ctx uvc_enc_ctx;
+				const bool uvc_trace = obs_android_uvc_trace_enabled();
+				if (uvc_trace) {
+					uvc_enc_ctx.canvas_ts = timestamp;
+					uvc_enc_ctx.uvc_seq = tf.android_uvc_seq;
+					uvc_enc_ctx.uvc_frame_ts = tf.android_uvc_frame_ts;
+					uvc_enc_ctx.uvc_updated = tf.android_uvc_updated;
+					uvc_enc_ctx.uvc_ahb = tf.android_uvc_ahb;
+					uvc_enc_ctx.q_dup = tf.android_uvc_q_dup;
+					obs_android_uvc_trace_set_encode_ctx(&uvc_enc_ctx);
+				}
 				if (use_fenced)
 					gs_android_encoder_surface_set_submit_fences(&tf.android_produced_sync,
 										     &tf.android_consumed_sync);
@@ -229,6 +242,8 @@ static void *gpu_encode_thread(void *data)
 				success = encoder->info.encode_texture2(encoder->context.data, &tex, encoder->cur_pts,
 									lock_key, &next_key, &pkt, &received);
 #ifdef __ANDROID__
+				if (uvc_trace)
+					obs_android_uvc_trace_set_encode_ctx(NULL);
 				if (use_fenced)
 					gs_android_encoder_surface_set_submit_fences(NULL, NULL);
 				if (tex.android_dropped_overload)
@@ -279,6 +294,9 @@ static void *gpu_encode_thread(void *data)
 
 		if (--tf.count) {
 			tf.timestamp += interval;
+#ifdef __ANDROID__
+			tf.android_uvc_q_dup = true;
+#endif
 			deque_push_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
 			video_output_inc_texture_skipped_frames(video->video);

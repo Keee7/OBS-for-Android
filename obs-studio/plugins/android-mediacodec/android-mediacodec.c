@@ -1538,6 +1538,31 @@ static enum submit_result submit_yuv(struct encoder *e, const struct encoder_fra
 		       ? SUBMIT_OK : SUBMIT_FAILED;
 }
 
+static void log_uvc_encode_trace(const struct encoder *e, const struct encoder_texture *input, int64_t pts, int64_t ns,
+				 const char *result, uint64_t submit_us, uint64_t pending)
+{
+	if (!obs_android_uvc_trace_enabled())
+		return;
+	const struct obs_android_uvc_encode_ctx *ctx = input ? obs_android_uvc_trace_get_encode_ctx() : NULL;
+	const struct obs_android_uvc_encode_trace et = {
+		.session_id = e->session_id,
+		.codec = e->format ? e->format->codec : "?",
+		.input = input ? "surface" : "yuv",
+		.enc_pts = pts,
+		.pts_ns = ns,
+		.canvas_ts = ctx ? ctx->canvas_ts : 0ULL,
+		.uvc_seq = ctx ? ctx->uvc_seq : 0ULL,
+		.uvc_frame_ts = ctx ? ctx->uvc_frame_ts : 0ULL,
+		.uvc_updated = ctx && ctx->uvc_updated,
+		.uvc_ahb = ctx && ctx->uvc_ahb,
+		.q_dup = ctx && ctx->q_dup,
+		.result = result,
+		.submit_us = submit_us,
+		.pending = pending,
+	};
+	obs_android_uvc_trace_log_encode(&et);
+}
+
 static bool encode_frame(struct encoder *e, struct encoder_texture *input, const struct encoder_frame *frame, int64_t pts,
 			 struct encoder_packet *packet, bool *received)
 {
@@ -1609,6 +1634,7 @@ static bool encode_frame(struct encoder *e, struct encoder_texture *input, const
 	if (drop.emit || drop.limit_reached)
 		drop_trace_log(e, &drop);
 	if (shed) {
+		log_uvc_encode_trace(e, input, pts, ns, stale_repeat ? "shed_repeat" : "shed_overload", 0, pending_now);
 		/* Keep draining while shedding: the codec is still producing packets
 		 * for frames submitted before the backlog appeared. Skipping
 		 * take_packet() here would strand them in e->head until the output
@@ -1687,6 +1713,7 @@ static bool encode_frame(struct encoder *e, struct encoder_texture *input, const
 			&e->degraded_until_ns, os_gettime_ns());
 	pthread_mutex_unlock(&e->mutex);
 	if (submitted == SUBMIT_FAILED) {
+		log_uvc_encode_trace(e, input, pts, ns, "fail", submit_us, pending_now);
 		fail(e, frame ? (e->input_mode == MC_INPUT_P010 ? "Submitting P010 frame to MediaCodec failed"
 								 : "Submitting YUV frame to MediaCodec failed")
 			      : "Submitting texture to MediaCodec Surface failed");
@@ -1695,6 +1722,7 @@ static bool encode_frame(struct encoder *e, struct encoder_texture *input, const
 	}
 	uint64_t now = os_gettime_ns();
 	if (submitted == SUBMIT_BUSY) {
+		log_uvc_encode_trace(e, input, pts, ns, "busy", submit_us, pending_now);
 		if (!e->input_busy_since_ns)
 			e->input_busy_since_ns = now;
 		if (now - e->input_busy_since_ns > NO_OUTPUT_NS) {
@@ -1726,9 +1754,11 @@ static bool encode_frame(struct encoder *e, struct encoder_texture *input, const
 		e->last_report_ns = now;
 	}
 	mc_flow_input(&e->flow, now, e->input_gap_ns);
+	const uint64_t pending_after = e->flow.submitted > e->flow.output ? e->flow.submitted - e->flow.output : 0;
 	bool stalled = mc_flow_stalled(&e->flow, now, NO_OUTPUT_NS);
 	bool backlogged = mc_flow_backlogged(&e->flow, e->max_pending);
 	pthread_mutex_unlock(&e->mutex);
+	log_uvc_encode_trace(e, input, pts, ns, "ok", submit_us, pending_after);
 	if (stalled || backlogged) {
 		fail(e, stalled ? "MediaCodec produced no video for 5 seconds while input is active" :
 			"MediaCodec pending input exceeded its frame limit (5 seconds, minimum 120 frames)");
