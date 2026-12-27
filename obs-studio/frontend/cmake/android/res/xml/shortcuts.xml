@@ -27,7 +27,7 @@
     <shortcut
         android:shortcutId="obs_safe_mode"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_shortcut_obs_safe_mode"
         android:shortcutShortLabel="@string/obs_shortcut_safe_mode_short"
         android:shortcutLongLabel="@string/obs_shortcut_safe_mode_long">
         <intent
