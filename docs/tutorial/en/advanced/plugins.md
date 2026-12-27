@@ -109,7 +109,6 @@ Safe Mode temporarily disables all third-party plugins, Lua scripts, and WebSock
 
 To build, port, or publish a plugin for OBS for Android, see the repository tools and directory registry:
 
-* **Sample Plugin**: [`examples/android-sample-tint-filter`](https://github.com/Keee7/OBS-for-Android/tree/main/examples/android-sample-tint-filter) (includes GLES `.effect` shader and `data/manifest.json` template)
 * **ABI & Symbol Contract**: [`scripts/android-plugin-abi.json`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/android-plugin-abi.json)
 * **SDK Exporter & Packager**: [`scripts/export-android-plugin-sdk.py`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/export-android-plugin-sdk.py) and [`scripts/pack-obsplugin.py`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/pack-obsplugin.py)
 * **Submit to the Plugin Directory**: Open a Pull Request on [`Keee7/OBS-for-Android-Plugins`](https://github.com/Keee7/OBS-for-Android-Plugins) (see [CONTRIBUTING.md](https://github.com/Keee7/OBS-for-Android-Plugins/blob/main/CONTRIBUTING.md)). CI automatically verifies package structure, ABI contract, and host symbol compatibility before publishing; you can also file a port request via repository Issues.

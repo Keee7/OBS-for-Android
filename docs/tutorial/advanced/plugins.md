@@ -109,7 +109,6 @@ OBS for Android 区分两类第三方插件：
 
 如果你希望为 OBS for Android 开发、移植插件或将已发布插件收录至目录站，可参考以下资源：
 
-* **示例插件**：[`examples/android-sample-tint-filter`](https://github.com/Keee7/OBS-for-Android/tree/main/examples/android-sample-tint-filter)（含 GLES `.effect` 着色器与 `data/manifest.json` 模板）
 * **ABI 与允许符号契约**：[`scripts/android-plugin-abi.json`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/android-plugin-abi.json)
 * **SDK 导出与打包脚本**：[`scripts/export-android-plugin-sdk.py`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/export-android-plugin-sdk.py) 与 [`scripts/pack-obsplugin.py`](https://github.com/Keee7/OBS-for-Android/blob/main/scripts/pack-obsplugin.py)
 * **提交至插件目录站**：前往 [`Keee7/OBS-for-Android-Plugins`](https://github.com/Keee7/OBS-for-Android-Plugins)（参阅 [提交指南](https://github.com/Keee7/OBS-for-Android-Plugins/blob/main/CONTRIBUTING.md)）发起 Pull Request，CI 会自动复核包结构、ABI 契约与宿主符号兼容性，合并后自动上架目录站；也可通过仓库 Issue 提交新插件移植需求。
