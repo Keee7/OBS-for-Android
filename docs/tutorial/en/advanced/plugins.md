@@ -18,21 +18,29 @@ Before installing anything, pick the extension type that fits your use case:
 
 ## 2. Finding, Installing & Upgrading Third-Party Plugins
 
-### Download from the Official Plugin Directory (Recommended)
+### Method 1: Install & Update Directly from the In-App Directory (Recommended)
 
-Visit the **[OBS for Android Plugin Directory](https://keee7.github.io/OBS-for-Android-Plugins/?lang=en)** to browse and download ABI-verified `.obsplugin` packages:
+OBS includes a built-in client for the official [Plugin Directory](https://keee7.github.io/OBS-for-Android-Plugins/?lang=en), letting you browse, install, and update plugins without leaving the app:
 
-* **Filter by Host Version**: Select your installed OBS for Android version at the top of the page to see packages compatible with its ABI and Qt version.
-* **Inspect Verification & Digests**: Check each plugin's verification status (device-verified or statically passed), tier (`Pure-C` / `Qt`), known desktop differences, and SHA-256 digest before downloading from its GitHub Releases page.
-* **Featured Listed Plugins**: Includes Multiple RTMP Outputs (`obs-multi-rtmp`), Move (`move-transition`), Source Record (`source-record`), and `obs-shaderfilter`. Check the directory's **index** and **porting** tabs for the latest listings and porting tracker.
+1. Open `☰` → **Tools (T) → Plugin Manager**.
+2. Switch to the **Browse** tab to load the latest registry index, automatically checking ABI and Qt compatibility against your installed OBS build (including `obs-multi-rtmp`, `move-transition`, `source-record`, and `obs-shaderfilter`).
+3. Tap **Details** to view descriptions, verification status (device-verified or statically passed), and changelogs, or tap **Install** directly. Downloads require HTTPS and enforce mandatory SHA-256 digest matching against the registry before opening the install confirmation dialog.
 
-### Method 1: Import Inside Plugin Manager
+![In-App Plugin Directory in Plugin Manager](../../images/fig18-plugin-discover.webp)
+
+4. To keep installed plugins up to date, open the **Updates** tab and tap **Check for Updates** to upgrade to new versions or rebuilds in one tap (if offline, OBS gracefully falls back to the last cached directory snapshot; tap **Web Directory** anytime to open the full website and porting tracker in your browser).
+
+![In-App Plugin Updates in Plugin Manager](../../images/fig19-plugin-updates.webp)
+
+### Method 2: Import a Local Package in Plugin Manager
+
+If you downloaded a `.obsplugin` (or `.zip`) package manually from GitHub Releases or a developer:
 
 1. Open `☰` → **Tools (T) → Plugin Manager**.
 2. In the **Third-Party Plugins** section at the top of the **Installed** tab, tap **Import Plugin**.
 3. Pick a `.obsplugin` (or `.zip`) package in the Android file picker.
 
-### Method 2: Open a `.obsplugin` File Directly
+### Method 3: Open a `.obsplugin` File Directly
 
 Tap a `.obsplugin` file in your file manager, browser downloads, or messaging app and choose **OBS Studio**. This works both from a cold launch and while OBS is already running.
 
@@ -52,6 +60,8 @@ Tap **Install** (or **Upgrade**) and restart OBS to activate the plugin.
 ## 3. Managing Installed Plugins
 
 Open `☰` → **Tools (T) → Plugin Manager** to manage both third-party plugins and built-in optional modules:
+
+![Plugin Manager Installed Tab with Third-Party Plugins and Built-in Modules](../../images/fig17-plugin-manager.webp)
 
 * **Enable / Disable**: Toggle the switch next to any plugin in the **Installed** list, tap **Save**, and restart OBS.
 * **Roll Back an Upgrade**: Upgrading a plugin automatically keeps the previous working compatible version. If a new version misbehaves, tap **Roll Back to x.y.z**, save, and restart OBS.

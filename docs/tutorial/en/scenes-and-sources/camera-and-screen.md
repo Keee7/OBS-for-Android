@@ -20,6 +20,8 @@ Ideal for mobile gaming streams and app demos, with built-in internal system aud
 
 ## 2. Built-in Camera (Camera2)
 
+![Built-in Camera2 Properties: Lens Focal Length, Resolution/FPS, and GPU Passthrough](../../images/fig14-prop-camera.webp)
+
 * **Camera and Lens**: Choose a front or rear lens from **Camera** in the source properties. New sources prefer a rear camera. The list shows available lens types, equivalent focal lengths, and logical multi-camera indicators.
 * **Live Zoom Ratio**: Adjust **Zoom Ratio** in real time without interrupting capture; logical multi-camera phones automatically switch between ultra-wide, main, and telephoto lenses.
 * **GPU Passthrough and High-Speed Capture**: **Use GPU Passthrough When Available** is enabled by default. Select a high-speed option under **Frame Rate** when your camera and resolution support it. OBS uses CPU conversion for color overrides, deinterlacing, async filters, or when GPU passthrough is unavailable.

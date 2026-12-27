@@ -30,8 +30,12 @@ Before going live for a long session, verify these four settings:
 
 You can configure background and OS-level quick controls under **Settings → General**:
 
+![Android Notification, Floating Controls, and Quick Settings Tile Options in Settings](../../images/fig20-settings-quick-controls.webp)
+
 * **Notification Quick Actions**: Control streaming, recording, pause/resume, and replay saves directly from the persistent foreground notification (enabled by default).
 * **Floating Quick Controls**: After granting overlay permission (`SYSTEM_ALERT_WINDOW`), displays a floating bubble/control pill over other apps.
+
+![Expanded Floating Quick Controls Pill for Streaming, Recording, and Main UI](../../images/fig21-floating-controls.webp)
 * **Auto-hide floating controls while capturing screen**: **Off by default** (on Android 13 and below, the bubble dims in edge-tucked mode during screen capture; on Android 14+, it keeps standard edge-tucked visibility for quick access). Enable this option if you capture the full screen and want the bubble hidden from the recording.
 * **Quick Settings Tiles**: Under **Settings → General → System Quick Actions**, add **Record tile**, **Stream tile**, **Save Replay tile**, and **Floating controls tile** directly to the Android Quick Settings shade (or add them manually from the shade editor) for one-tap control from any app.
 * **Launcher App Shortcuts**: Long-press the OBS Studio icon on your home screen for **Record**, **Stream**, or **Safe Mode** (see [Plugins & Safe Mode](../advanced/plugins.md#_4-automatic-crash-recovery-safe-mode)). You can also enable **Automatically start recording / streaming on quick launch** under **System Quick Actions**.

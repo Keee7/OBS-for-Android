@@ -2,7 +2,15 @@
 
 以下记录整理自本仓库主要发布节点与工程提交历史（完整提交记录见 [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) 与 [Releases](https://github.com/Keee7/OBS-for-Android/releases)）。
 
-## v0.4.1（当前版本）
+## v0.5.0（当前版本）
+
+* **第三方原生插件生态与独立 Plugin SDK**：正式支持安装 `.obsplugin` 第三方插件（含 `pure-c` 核心插件与 `qt-ui` 界面插件），新增插件管理器应用内 **浏览**（在线插件目录）与 **更新** 页面、HTTPS 强制 SHA-256 校验下载、本地导入与文件直开、版本回滚、保留禁用状态、启动崩溃自动恢复（LKG 回滚与安全模式降级），并在手机紧凑模式下自动收纳插件停靠面板至右侧标签页；GitHub Release 同步随包提供 `OBS-Android-plugin-sdk-arm64-v8a.tar.gz`。
+* **内置相机 10-bit HDR 采集与 SDR 亮度适配**：Camera2 采集新增 Android 13+ 10-bit HDR 管线，并支持在 HDR 画布下对 SDR 画面进行亮度适配。
+* **Android 快捷设置磁贴与桌面快捷方式**：新增下拉控制中心快捷设置磁贴（录制、推流、保存回放、悬浮控制）以及桌面长按图标快捷方式（开始录制、开始推流、以安全模式启动）。
+* **UVC 全格式零拷贝与独立 VSync 节拍呈现**：将全格式 UVC 采集统一至单 `AHardwareBuffer` 零拷贝管线，并将预览呈现解耦至 `AChoreographer` 独立 VSync 线程，新增动态刷新率自适应追踪与外接显示/媒体渲染合批优化，同步修复高帧率及多滤镜场景下的闪退、黑屏、退出卡死与色彩格式兼容问题。
+* **Qt 6.12.1 升级、触控交互与 21 语言本地化**：底层界面框架升级至 Qt 6.12.1（兼容 6.12.x 插件 ABI）；标签栏支持单指滑动与长按拖拽排序，修复转屏弹窗尺寸/焦点丢失、返回键关闭非模态窗口、手机端插件对话框裁切及文件选择器浏览内置/插件资源受限问题；补全全部内置插件、NDI 设置、插件目录及系统快捷项的 21 种语言本地化，并新增第三方插件使用指南。
+
+## v0.4.1
 
 * **消除录制/推流 30 秒周期性卡顿**：在 Android 平台禁用 `libobs` 遗留的 Linux 桌面 `xdg-screensaver` 防休眠子进程（由 `ObsForegroundService` 与 `FLAG_KEEP_SCREEN_ON` 原生负责防休眠），彻底消除录制/直播期间每 30 秒触发的 46–68 ms 帧间隔尖峰。
 * **UVC 采集与 GLES 渲染性能大幅优化**：新增 `libobs` 引用计数零拷贝异步帧交接与 UVC 共享帧池（消除每帧整帧内存拷贝，1080p60 YUYV 采集提交耗时降至 ~0.07 ms）、Packed 4:2:2（`YUYV`/`UYVY`/`YVYU`）原始字节直传 GPU、3 槽 PBO 轮换上传、ARM64 NEON BGRA 通道换序、`texelFetch` 精确整数亮度采样、按协商吞吐量动态分配 USB 接收队列（2–16 MiB）以及 0.5 ms 选帧迟滞保护；1080p60 YUYV 渲染帧均值从 8.5 ms 降至约 3.4 ms。

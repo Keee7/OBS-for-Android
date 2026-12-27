@@ -2,7 +2,15 @@
 
 Highlights compiled from major repository releases and commit milestones (full history on [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) and [Releases](https://github.com/Keee7/OBS-for-Android/releases)).
 
-## v0.4.1 (Current Release)
+## v0.5.0 (Current Release)
+
+* **Third-Party Native Plugin Ecosystem & Standalone Plugin SDK**: Added full `.obsplugin` third-party plugin support for both `pure-c` core and `qt-ui` interface plugins, featuring in-app **Browse** (online directory) and **Updates** tabs with mandatory SHA-256 HTTPS verification, local import and direct file open, version rollback, preserved disabled states, automatic startup crash recovery (LKG rollback and Safe Mode fallback), and automatic right-panel tabification for plugin docks on phones; GitHub Releases now ship `OBS-Android-plugin-sdk-arm64-v8a.tar.gz`.
+* **Built-in Camera 10-bit HDR Capture & HDR Canvas SDR Scaling**: Added Android 13+ 10-bit HDR capture for Camera2 alongside SDR brightness scaling on HDR canvases.
+* **Android Quick Settings Tiles & Launcher App Shortcuts**: Added Quick Settings tiles (Record, Stream, Save Replay, Floating Controls) and home-screen icon shortcuts (Start Recording, Start Streaming, Safe Mode).
+* **Unified AHardwareBuffer UVC Zero-Copy & Adaptive VSync Pacing**: Unified all UVC formats onto a single `AHardwareBuffer` zero-copy pipeline, decoupled preview presentation onto a dedicated `AChoreographer` VSync thread with adaptive refresh-rate tracking, and optimized external display and media rendering—fixing high-FPS crashes, black screens, exit hangs, and multi-frame filter / color-format edge cases.
+* **Qt 6.12.1 Upgrade, Touch UX & 21-Language Localization**: Upgraded the UI stack to Qt 6.12.1 (keeping 6.12.x plugin ABI compatibility), added single-finger swipe scrolling and long-press drag reordering on tab bars, fixed rotation dialog sizing/focus loss, Back-key dismissal for non-modal dialogs, clipped phone plugin dialogs, and asset browsing in file pickers, and completed 21-language localization across built-in plugins, NDI settings, the plugin directory, and Android system controls alongside a new third-party plugin guide.
+
+## v0.4.1
 
 * **Eliminated 30-Second Periodic Recording/Streaming Stutter**: Disabled the inherited Linux desktop `xdg-screensaver` sleep-inhibitor subprocess on Android (where `ObsForegroundService` and `FLAG_KEEP_SCREEN_ON` already handle keep-awake natively), eliminating the 46–68 ms frame-interval spikes every 30 seconds during recording, streaming, and projectors.
 * **Major UVC Capture & GLES Rendering Performance Upgrade**: Added reference-counted zero-copy async frame handoff in `libobs` with a shared UVC frame pool (cutting 1080p60 YUYV submit latency to ~0.07 ms), raw-byte GPU upload for packed 4:2:2 (`YUYV`/`UYVY`/`YVYU`), 3-slot PBO ring uploads, ARM64 NEON BGRA R/B channel swap, exact integer `texelFetch` luma sampling, throughput-based dynamic USB receive queue sizing (2–16 MiB), and 0.5 ms async frame catch-up hysteresis—reducing 1080p60 YUYV average render time from 8.5 ms to ~3.4 ms.
