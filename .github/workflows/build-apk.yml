@@ -117,6 +117,7 @@ jobs:
           python3 scripts/verify-android-apk.py --source-only
           python3 scripts/tests/test-android-surface-repeats.py
           python3 scripts/tests/test-android-codec-capabilities.py
+          python3 scripts/tests/test-android-vsync-period.py
 
   build:
     name: Build arm64-v8a APK
@@ -497,6 +498,7 @@ jobs:
         with:
           tag_name: ${{ steps.apk.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(steps.apk.outputs.release_tag, '-') }}
           files: |
             ${{ steps.apk.outputs.path }}
             ${{ steps.apk.outputs.sdk_tarball }}
