@@ -875,17 +875,25 @@ public final class ObsFloatingControlsHost {
                     break;
                 }
                 case REPLAY: {
-                    /* 保存回放：270° 逆时针圆弧 + 箭头 */
+                    /* 保存回放：与控制中心磁贴一致的 270° 圆弧 + 顶部向左实心回指箭头 */
+                    final float arcCy = cy + s * 0.04f;
+                    final float r = s * 0.33f;
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(sw);
-                    float r = s * 0.34f;
-                    rect.set(cx - r, cy - r, cx + r, cy + r);
-                    canvas.drawArc(rect, -60, 290, false, paint);
-                    /* 顶部回指箭头 */
-                    float ax = cx - r * 0.5f;
-                    float ay = cy - r * 0.86f;
-                    canvas.drawLine(ax, ay, ax - s * 0.14f, ay + s * 0.10f, paint);
-                    canvas.drawLine(ax, ay, ax + s * 0.14f, ay + s * 0.08f, paint);
+                    rect.set(cx - r, arcCy - r, cx + r, arcCy + r);
+                    canvas.drawArc(rect, -88f, 268f, false, paint);
+
+                    paint.setStyle(Paint.Style.FILL);
+                    final float tipY = arcCy - r;
+                    final float baseX = cx + s * 0.03f;
+                    final float tipX = cx - s * 0.17f;
+                    final float halfH = s * 0.145f;
+                    path.reset();
+                    path.moveTo(tipX, tipY);
+                    path.lineTo(baseX, tipY - halfH);
+                    path.lineTo(baseX, tipY + halfH);
+                    path.close();
+                    canvas.drawPath(path, paint);
                     break;
                 }
                 case HOME: {
