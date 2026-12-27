@@ -486,7 +486,7 @@ def main():
     parser.add_argument("--tools-root", type=Path, default=REPO_ROOT.parent / "build-tools")
     parser.add_argument("--ndk-dir", type=Path, help="Optional explicit Android NDK directory")
     parser.add_argument("--deps-include-dir", type=Path, help="Optional android-deps include dir containing simde/")
-    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6121-review")
+    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6121")
     parser.add_argument("--skip-abi-check", action="store_true", help="Skip running verify-android-plugin-abi.py (when already run separately)")
     parser.add_argument("--device", help="ADB serial to run arm64-v8a C++ Store+Validator tests on-device")
     args = parser.parse_args()

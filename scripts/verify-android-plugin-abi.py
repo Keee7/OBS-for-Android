@@ -414,7 +414,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools-root", type=Path, default=REPO_ROOT.parent / "build-tools")
     parser.add_argument("--ndk-dir", type=Path)
-    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6121-review")
+    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT.parent / "build-tools/build-obs33-arm64-qt6121")
     parser.add_argument("--deps-include-dir", type=Path, help="Optional android-deps include dir containing simde/")
     parser.add_argument("--apk", type=Path, help="Optional APK to verify exported dynamic symbols")
     parser.add_argument("--write-baseline", action="store_true", help="Write current ABI snapshot to scripts/android-plugin-abi.json")
