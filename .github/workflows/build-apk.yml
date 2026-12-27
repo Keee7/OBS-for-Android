@@ -313,17 +313,25 @@ jobs:
               exit 1
             fi
             MODE="release"
+            VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
+            if [ -z "$VER_NAME" ]; then
+              echo "FATAL: 无法从 AndroidManifest.xml 解析 android:versionName" >&2
+              exit 1
+            fi
             RELEASE_TAG=""
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               RELEASE_TAG="${GITHUB_REF#refs/tags/}"
             elif [ -n "${INPUT_RELEASE_TAG:-}" ]; then
               RELEASE_TAG="$INPUT_RELEASE_TAG"
             else
-              VER_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' obs-studio/frontend/cmake/android/AndroidManifest.xml | head -1)"
-              [ -n "$VER_NAME" ] && RELEASE_TAG="v$VER_NAME"
+              RELEASE_TAG="v$VER_NAME"
             fi
             if [ -z "$RELEASE_TAG" ]; then
               echo "FATAL: 无法解析本次 Release 的 tag 名" >&2
+              exit 1
+            fi
+            if [ "$RELEASE_TAG" != "v$VER_NAME" ]; then
+              echo "FATAL: 发版 tag '$RELEASE_TAG' 与 AndroidManifest.xml 的 android:versionName='$VER_NAME'（期望 v$VER_NAME）不一致" >&2
               exit 1
             fi
             if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
