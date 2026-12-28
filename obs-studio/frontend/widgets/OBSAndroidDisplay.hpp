@@ -40,6 +40,7 @@ public:
 	bool attach(QWindow *window, OBSAndroidDisplayRole role);
 	bool attachExternalDisplay(int displayId, std::function<void()> onDismissed);
 	void *acquireWindow() const;
+	void setResizeLock(bool locked);
 	QSize surfaceSize() const { return externalSize; }
 	bool isExternalDisplay() const { return externalMode; }
 	void surfaceChanged(const QJniObject &surface, int generation, QSize size = {});

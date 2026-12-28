@@ -23,9 +23,11 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.WeakHashMap;
 
@@ -51,8 +53,8 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
 
     private static volatile boolean displayStatsEnabled;
     private static volatile long displayStatsNextCheckNs;
-    /** Last positive target refresh rate requested via setPreferredRefreshRate(), or 0 for Auto. */
-    private static volatile float preferredSurfaceRate;
+    /** Tracks OBS video display SurfaceViews so UI refresh-rate votes never force video SurfaceViews. */
+    private static final Set<SurfaceView> videoSurfaceViews = Collections.newSetFromMap(new WeakHashMap<>());
 
     private static final WeakHashMap<Window, Boolean> windowContainerLogged = new WeakHashMap<>();
     private static final WeakHashMap<Window, FrameMetricsSession> frameMetricSessions = new WeakHashMap<>();
@@ -511,8 +513,20 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         return result;
     }
 
+    private static boolean isVideoSurfaceView(final View view) {
+        if (!(view instanceof SurfaceView))
+            return false;
+        synchronized (videoSurfaceViews) {
+            return videoSurfaceViews.contains(view);
+        }
+    }
+
     /**
-     * Locks the Activity window and SurfaceView frame-rate votes to targetHz (<= 0 restores system Auto).
+     * Requests a UI refresh rate on the Activity window and Qt UI surfaces without overriding
+     * OBS video preview SurfaceViews:
+     *   targetHz == 0  -> Auto (system default / dynamic refresh rate)
+     *   targetHz < 0   -> Highest refresh rate supported at the current physical resolution
+     *   targetHz > 0   -> Explicit target refresh rate (e.g. 60, 90, 120, 144, 165)
      */
     public static void setPreferredRefreshRate(final Activity activity, final int targetHz) {
         if (activity == null)
@@ -531,15 +545,17 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         if (window == null)
             return;
 
+        final boolean isAuto = (targetHz == 0);
         int matchedModeId = 0;
         float matchedRate = 0.0f;
-        if (targetHz > 0) {
+        if (!isAuto) {
             Display display = getActivityDisplay(activity);
             if (display != null) {
                 Display.Mode current = display.getMode();
                 Display.Mode[] modes = display.getSupportedModes();
                 Display.Mode bestMode = null;
                 float bestDiff = Float.MAX_VALUE;
+                float highestRate = 0.0f;
                 if (current != null && modes != null) {
                     final int curW = current.getPhysicalWidth();
                     final int curH = current.getPhysicalHeight();
@@ -548,20 +564,35 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
                             continue;
                         if (mode.getPhysicalWidth() != curW || mode.getPhysicalHeight() != curH)
                             continue;
-                        float diff = Math.abs(mode.getRefreshRate() - targetHz);
-                        if (diff < bestDiff) {
-                            bestDiff = diff;
-                            bestMode = mode;
+                        final float modeRate = mode.getRefreshRate();
+                        if (targetHz < 0) {
+                            if (modeRate > highestRate) {
+                                highestRate = modeRate;
+                                bestMode = mode;
+                            }
+                        } else {
+                            float diff = Math.abs(modeRate - targetHz);
+                            if (diff < bestDiff) {
+                                bestDiff = diff;
+                                bestMode = mode;
+                            }
                         }
                     }
                 }
-                if (bestMode != null && bestDiff <= 2.0f) {
+                if (targetHz < 0) {
+                    if (bestMode != null) {
+                        matchedModeId = bestMode.getModeId();
+                        matchedRate = bestMode.getRefreshRate();
+                    } else {
+                        matchedRate = display.getRefreshRate();
+                    }
+                } else if (bestMode != null && bestDiff <= 2.0f) {
                     matchedModeId = bestMode.getModeId();
                     matchedRate = bestMode.getRefreshRate();
                 } else {
                     matchedRate = (float) targetHz;
                 }
-            } else {
+            } else if (targetHz > 0) {
                 matchedRate = (float) targetHz;
             }
         }
@@ -578,8 +609,8 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            window.setFrameRateBoostOnTouchEnabled(targetHz <= 0);
-            window.setFrameRatePowerSavingsBalanced(targetHz <= 0);
+            window.setFrameRateBoostOnTouchEnabled(isAuto);
+            window.setFrameRatePowerSavingsBalanced(isAuto);
             View decor = window.getDecorView();
             if (decor != null) {
                 applyViewRequestedFrameRateRecursive(
@@ -587,21 +618,23 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
             }
         }
 
-        int surfaceViewsUpdated = 0;
+        final int[] surfaceCounts = new int[2]; // [0] = uiSurfaces, [1] = skippedVideoSurfaces
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             View decor = window.getDecorView();
             if (decor != null)
-                surfaceViewsUpdated = applySurfaceFrameRateRecursive(decor, matchedRate);
+                applyUiSurfaceFrameRateRecursive(decor, matchedRate, surfaceCounts);
         }
 
-        preferredSurfaceRate = matchedRate;
         Log.i("OBS-display", "setPreferredRefreshRate: targetHz=" + targetHz
                 + " modeId=" + matchedModeId + " rate=" + matchedRate
-                + " surfaceViews=" + surfaceViewsUpdated);
+                + " uiSurfaces=" + surfaceCounts[0]
+                + " skippedVideoSurfaces=" + surfaceCounts[1]);
     }
 
     private static void applyViewRequestedFrameRateRecursive(final View view, final float rate) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            if (isVideoSurfaceView(view))
+                return;
             view.setRequestedFrameRate(rate);
             if (view instanceof ViewGroup) {
                 ViewGroup group = (ViewGroup) view;
@@ -614,28 +647,23 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         }
     }
 
-    private static boolean applySurfaceFrameRate(final Surface surface, final float rate) {
+    private static boolean applyUiSurfaceFrameRate(final Surface surface, final float rate) {
         if (surface == null || !surface.isValid())
             return false;
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 if (rate > 0.0f) {
                     surface.setFrameRate(rate,
-                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                             Surface.CHANGE_FRAME_RATE_ALWAYS);
                 } else {
-                    // Equivalent to Surface.clearFrameRate(): clears the fixed-rate vote
-                    // instead of capping the display at 0 Hz on system Auto.
+                    // Equivalent to Surface.clearFrameRate(): restores system dynamic selection.
                     surface.setFrameRate(0.0f,
                             Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                             Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (rate > 0.0f) {
-                    surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                } else {
-                    surface.setFrameRate(0.0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-                }
+                surface.setFrameRate(rate > 0.0f ? rate : 0.0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
             } else {
                 return false;
             }
@@ -645,14 +673,17 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         }
     }
 
-    private static int applySurfaceFrameRateRecursive(final View view, final float rate) {
-        int count = 0;
+    private static void applyUiSurfaceFrameRateRecursive(final View view, final float rate, final int[] counts) {
         if (view instanceof SurfaceView) {
+            if (isVideoSurfaceView(view)) {
+                counts[1]++;
+                return;
+            }
             SurfaceHolder holder = ((SurfaceView) view).getHolder();
             Surface surface = holder != null ? holder.getSurface() : null;
             if (surface != null && surface.isValid()) {
-                applySurfaceFrameRate(surface, rate);
-                count++;
+                if (applyUiSurfaceFrameRate(surface, rate))
+                    counts[0]++;
             }
         }
         if (view instanceof ViewGroup) {
@@ -660,10 +691,9 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
             for (int i = 0; i < group.getChildCount(); i++) {
                 View child = group.getChildAt(i);
                 if (child != null)
-                    count += applySurfaceFrameRateRecursive(child, rate);
+                    applyUiSurfaceFrameRateRecursive(child, rate, counts);
             }
         }
-        return count;
     }
 
     private static final class Retired {
@@ -696,6 +726,7 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
     private int surfaceViewMode;
     private String backendName = "TextureView";
     private String zOrderName = "n/a";
+    private boolean resizeLocked;
     private boolean closed;
 
     private Window statsWindow;
@@ -904,6 +935,9 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
             }
         });
         surfaceView = sv;
+        synchronized (videoSurfaceViews) {
+            videoSurfaceViews.add(sv);
+        }
         view = sv;
         addHostView(sv);
         attachSurfaceViewSurface(sv.getHolder());
@@ -968,9 +1002,6 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         surface = next;
         surfaceOwned = false;
         final int gen = ++generation;
-        final float rate = preferredSurfaceRate;
-        if (rate > 0.0f)
-            applySurfaceFrameRate(next, rate);
         nativeSurfaceChanged(id, next, gen);
         logBackendSelectionOnUi("attach");
         attachDiagnosticsOnUi();
@@ -990,6 +1021,7 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
     public synchronized void surfaceDestroyed(SurfaceHolder holder) {
         detachDiagnosticsOnUi();
         textureLastUpdateNs = 0;
+        resizeLocked = false;
         final Surface old = surface;
         surface = null;
         surfaceOwned = false;
@@ -1050,8 +1082,40 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
         notifyAll();
     }
 
+    /**
+     * Locks SurfaceView's buffer size during interactive window resize drags so SurfaceFlinger
+     * scales the live buffer in hardware (SCALING_MODE_SCALE_TO_WINDOW) at display refresh rate
+     * instead of rejecting mismatched frames under BLASTBufferQueue's SCALING_MODE_FREEZE.
+     * Unlocking calls setSizeFromLayout() to restore 1:1 native pixel resolution.
+     */
+    public void setResizeLock(final boolean locked) {
+        ui.post(() -> {
+            synchronized (ObsDisplayHost.this) {
+                if (closed || surfaceView == null)
+                    return;
+                final SurfaceHolder holder = surfaceView.getHolder();
+                if (holder == null)
+                    return;
+                if (locked) {
+                    if (!resizeLocked && !"0".equals(readSystemProperty("debug.obs.display.vsync_presenter"))) {
+                        final int fw = surfaceView.getWidth();
+                        final int fh = surfaceView.getHeight();
+                        if (fw > 0 && fh > 0) {
+                            resizeLocked = true;
+                            holder.setFixedSize(fw, fh);
+                        }
+                    }
+                } else if (resizeLocked) {
+                    resizeLocked = false;
+                    holder.setSizeFromLayout();
+                }
+            }
+        });
+    }
+
     public synchronized void close() {
         closed = true;
+        resizeLocked = false;
         if (surfaceOwned && surface != null)
             surface.release();
         surface = null;
@@ -1063,6 +1127,9 @@ public final class ObsDisplayHost implements TextureView.SurfaceTextureListener,
                 final View hostView = view;
                 if (hostView != null) {
                     if (surfaceView != null && hostView == surfaceView) {
+                        synchronized (videoSurfaceViews) {
+                            videoSurfaceViews.remove(surfaceView);
+                        }
                         final SurfaceHolder holder = surfaceView.getHolder();
                         if (holder != null)
                             holder.removeCallback(ObsDisplayHost.this);

@@ -57,6 +57,7 @@ private:
 	QPoint androidDragStartPos;
 	QPoint androidMultiviewTapPos;
 	QRect androidDragStartGeo;
+	QRect androidDragAvail;
 	std::atomic<bool> androidShowChrome{false};
 	std::atomic<float> androidChromeDpr{1.0f};
 	bool IsAndroidWindowedMovable() const;

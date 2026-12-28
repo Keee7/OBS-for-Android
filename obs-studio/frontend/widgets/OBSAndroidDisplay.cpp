@@ -296,6 +296,15 @@ void *OBSAndroidDisplay::acquireWindow() const
 	return ANativeWindow_fromSurface(env.jniEnv(), surface.object());
 }
 
+void OBSAndroidDisplay::setResizeLock(bool locked)
+{
+	if (externalMode || !host.isValid())
+		return;
+	host.callMethod<void>("setResizeLock", "(Z)V", jboolean(locked));
+	QJniEnvironment env;
+	env.checkAndClearExceptions();
+}
+
 void OBSAndroidDisplay::surfaceChanged(const QJniObject &nextSurface, int generation, QSize size)
 {
 	surface = nextSurface;

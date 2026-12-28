@@ -70,6 +70,9 @@ struct vsync_slot {
 	GLuint ds_rbo;
 	uint32_t width;
 	uint32_t height;
+	uint32_t alloc_width;
+	uint32_t alloc_height;
+	uint32_t oversize_frames;
 	bool is_srgb;
 	EGLSyncKHR produced_sync;
 	EGLSyncKHR consumed_sync;
@@ -152,6 +155,8 @@ struct android_vsync_presenter {
 	GLuint vao;
 	GLuint sampler;
 	GLint u_image;
+	GLint u_uv_scale;
+	GLint u_uv_max;
 	bool has_srgb_write_control;
 
 	int wake_fd;
@@ -204,10 +209,13 @@ static const char *const blit_fs_src =
 	"#version 300 es\n"
 	"precision mediump float;\n"
 	"uniform sampler2D u_image;\n"
+	"uniform vec2 u_uv_scale;\n"
+	"uniform vec2 u_uv_max;\n"
 	"in vec2 v_uv;\n"
 	"out vec4 frag_color;\n"
 	"void main() {\n"
-	"    frag_color = texture(u_image, v_uv);\n"
+	"    vec2 uv = min(v_uv * u_uv_scale, u_uv_max);\n"
+	"    frag_color = texture(u_image, uv);\n"
 	"}\n";
 
 static bool vsync_presenter_property_enabled(void)
@@ -616,6 +624,10 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p, const stru
 		int slot_idx = -1;
 		EGLSurface surf = EGL_NO_SURFACE;
 		GLuint tex = 0;
+		uint32_t slot_w = 0;
+		uint32_t slot_h = 0;
+		uint32_t slot_alloc_w = 0;
+		uint32_t slot_alloc_h = 0;
 		bool is_srgb = false;
 		bool need_swap_interval = false;
 		EGLSyncKHR prod_sync = EGL_NO_SYNC_KHR;
@@ -649,6 +661,10 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p, const stru
 			is_srgb = s->surface_is_srgb;
 			need_swap_interval = !s->swap_interval_applied;
 			tex = s->slots[slot_idx].tex;
+			slot_w = s->slots[slot_idx].width;
+			slot_h = s->slots[slot_idx].height;
+			slot_alloc_w = s->slots[slot_idx].alloc_width;
+			slot_alloc_h = s->slots[slot_idx].alloc_height;
 			prod_sync = s->slots[slot_idx].produced_sync;
 			s->slots[slot_idx].produced_sync = EGL_NO_SYNC_KHR;
 			break;
@@ -712,6 +728,21 @@ static void presenter_handle_vsync(struct android_vsync_presenter *p, const stru
 				glBindTexture(GL_TEXTURE_2D, tex);
 				glBindSampler(0, p->sampler);
 				glUniform1i(p->u_image, 0);
+				const float uv_scale_x =
+					(slot_alloc_w > 0 && slot_w > 0) ? (float)slot_w / (float)slot_alloc_w : 1.0f;
+				const float uv_scale_y =
+					(slot_alloc_h > 0 && slot_h > 0) ? (float)slot_h / (float)slot_alloc_h : 1.0f;
+				const float uv_max_x = (slot_alloc_w > 0 && slot_w > 0)
+							       ? (((float)slot_w - 0.5f) / (float)slot_alloc_w)
+							       : 1.0f;
+				const float uv_max_y = (slot_alloc_h > 0 && slot_h > 0)
+							       ? (((float)slot_h - 0.5f) / (float)slot_alloc_h)
+							       : 1.0f;
+				if (p->u_uv_scale >= 0)
+					glUniform2f(p->u_uv_scale, uv_scale_x, uv_scale_y);
+				if (p->u_uv_max >= 0)
+					glUniform2f(p->u_uv_max, uv_max_x > 0.0f ? uv_max_x : 0.0f,
+						    uv_max_y > 0.0f ? uv_max_y : 0.0f);
 				glDrawArrays(GL_TRIANGLES, 0, 3);
 				glBindTexture(GL_TEXTURE_2D, 0);
 				cons_sync = p->create_sync(p->display, EGL_SYNC_FENCE_KHR, NULL);
@@ -1004,6 +1035,8 @@ static void *presenter_thread_main(void *arg)
 			p->program = create_blit_program();
 			if (p->program) {
 				p->u_image = glGetUniformLocation(p->program, "u_image");
+				p->u_uv_scale = glGetUniformLocation(p->program, "u_uv_scale");
+				p->u_uv_max = glGetUniformLocation(p->program, "u_uv_max");
 				glGenVertexArrays(1, &p->vao);
 				glGenSamplers(1, &p->sampler);
 				glSamplerParameteri(p->sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1298,6 +1331,17 @@ static void destroy_slot_gl(struct vsync_slot *slot)
 	}
 	slot->width = 0;
 	slot->height = 0;
+	slot->alloc_width = 0;
+	slot->alloc_height = 0;
+	slot->oversize_frames = 0;
+}
+
+static uint32_t align_resize_bucket(uint32_t dim)
+{
+	/* Align growing resize allocations to 256px buckets to avoid rebuilding
+	 * FBOs/textures on every 1px drag step while capping transient slack. */
+	const uint32_t kStep = 256;
+	return (dim + kStep - 1u) & ~(kStep - 1u);
 }
 
 static bool ensure_slot_gl(struct vsync_slot *slot, uint32_t width, uint32_t height, bool is_srgb)
@@ -1306,8 +1350,30 @@ static bool ensure_slot_gl(struct vsync_slot *slot, uint32_t width, uint32_t hei
 		width = 1;
 	if (height == 0)
 		height = 1;
-	if (slot->fbo && slot->tex && slot->width == width && slot->height == height && slot->is_srgb == is_srgb)
-		return true;
+
+	const uint32_t kCompactSlack = 256;
+	const uint32_t kCompactFrames = 60;
+
+	if (slot->fbo && slot->tex && slot->is_srgb == is_srgb && width <= slot->alloc_width &&
+	    height <= slot->alloc_height) {
+		slot->width = width;
+		slot->height = height;
+		const bool oversized = (slot->alloc_width > width + kCompactSlack) ||
+				       (slot->alloc_height > height + kCompactSlack);
+		if (!oversized) {
+			slot->oversize_frames = 0;
+			return true;
+		}
+		if (++slot->oversize_frames < kCompactFrames)
+			return true;
+		/* Steady-state shrink after interactive resize settles: compact back to exact size. */
+	}
+
+	const bool is_growth_resize =
+		(slot->alloc_width > 0 && slot->alloc_height > 0 && slot->is_srgb == is_srgb &&
+		 (width > slot->alloc_width || height > slot->alloc_height));
+	const uint32_t alloc_w = is_growth_resize ? align_resize_bucket(width) : width;
+	const uint32_t alloc_h = is_growth_resize ? align_resize_bucket(height) : height;
 
 	destroy_slot_gl(slot);
 
@@ -1322,11 +1388,11 @@ static bool ensure_slot_gl(struct vsync_slot *slot, uint32_t width, uint32_t hei
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexStorage2D(GL_TEXTURE_2D, 1, is_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, (GLsizei)width, (GLsizei)height);
+	glTexStorage2D(GL_TEXTURE_2D, 1, is_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, (GLsizei)alloc_w, (GLsizei)alloc_h);
 
 	glGenRenderbuffers(1, &slot->ds_rbo);
 	glBindRenderbuffer(GL_RENDERBUFFER, slot->ds_rbo);
-	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)width, (GLsizei)height);
+	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)alloc_w, (GLsizei)alloc_h);
 
 	glGenFramebuffers(1, &slot->fbo);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
@@ -1340,13 +1406,16 @@ static bool ensure_slot_gl(struct vsync_slot *slot, uint32_t width, uint32_t hei
 
 	if (status != GL_FRAMEBUFFER_COMPLETE) {
 		blog(LOG_ERROR, "Android VSync presenter: offscreen FBO incomplete (0x%x, %ux%u)",
-		     (unsigned int)status, width, height);
+		     (unsigned int)status, alloc_w, alloc_h);
 		destroy_slot_gl(slot);
 		return false;
 	}
 
 	slot->width = width;
 	slot->height = height;
+	slot->alloc_width = alloc_w;
+	slot->alloc_height = alloc_h;
+	slot->oversize_frames = 0;
 	slot->is_srgb = is_srgb;
 	return true;
 }

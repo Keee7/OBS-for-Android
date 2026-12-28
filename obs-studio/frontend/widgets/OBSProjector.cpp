@@ -83,7 +83,7 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	// can skip it
 	windowHandle()->setProperty("isOBSProjectorWindow", true);
 #ifdef __ANDROID__
-	if (monitor == -1 && androidDisplayId < 0) {
+	if (androidDisplayId < 0) {
 		if (OBSBasic *main = OBSBasic::Get(); main && main->windowHandle() && windowHandle())
 			windowHandle()->setTransientParent(main->windowHandle());
 	}
@@ -168,6 +168,34 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	}
 	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
+	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+		if (state != Qt::ApplicationActive)
+			ClearAndroidTouchState();
+	});
+	if (QWindow *wh = windowHandle()) {
+		class AndroidProjectorWindowCancelFilter final : public QObject {
+		public:
+			explicit AndroidProjectorWindowCancelFilter(OBSProjector *owner)
+				: QObject(owner),
+				  projector(owner)
+			{
+			}
+
+		protected:
+			bool eventFilter(QObject *, QEvent *ev) override
+			{
+				const QEvent::Type t = ev->type();
+				if (t == QEvent::TouchCancel || t == QEvent::Hide || t == QEvent::Close) {
+					projector->ClearAndroidTouchState();
+				}
+				return false;
+			}
+
+		private:
+			OBSProjector *projector;
+		};
+		wh->installEventFilter(new AndroidProjectorWindowCancelFilter(this));
+	}
 #else
 	show();
 #endif
@@ -178,6 +206,9 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 
 OBSProjector::~OBSProjector()
 {
+#ifdef __ANDROID__
+	ClearAndroidTouchState();
+#endif
 	sigs.clear();
 
 	bool isMultiview = type == ProjectorType::Multiview;
@@ -198,6 +229,9 @@ OBSProjector::~OBSProjector()
 
 void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 {
+#ifdef __ANDROID__
+	ClearAndroidTouchState();
+#endif
 	savedMonitor = monitor;
 #ifdef __ANDROID__
 	if (androidDisplayId >= 0) {
@@ -436,12 +470,18 @@ void OBSProjector::mousePressEvent(QMouseEvent *event)
 	if (event->button() == Qt::LeftButton) {
 #ifdef __ANDROID__
 		if (IsAndroidWindowedMovable()) {
+			ClearAndroidTouchState();
 			androidDragMode = HitTestAndroidDrag(event->pos());
 			androidDragActive = false;
 			androidMultiviewTapPending = false;
 			androidDragStartGlobal = obsAndroidTrueGlobalPos(this, event);
 			androidDragStartPos = event->pos();
 			androidDragStartGeo = geometry();
+			androidDragAvail = androidAvailableWindowRect(this);
+			if (androidDragAvail.isEmpty()) {
+				if (const QScreen *scr = screen())
+					androidDragAvail = scr->availableGeometry();
+			}
 			event->accept();
 			return;
 		}
@@ -605,6 +645,8 @@ void OBSProjector::ClearAndroidTouchState()
 	androidDragMode = AndroidDragNone;
 	androidDragActive = false;
 	androidMultiviewTapPending = false;
+	androidDragAvail = QRect();
+	SetAndroidResizeLocked(false);
 }
 
 void OBSProjector::SwitchAndroidMultiviewSceneAt(const QPoint &pos)
@@ -624,7 +666,7 @@ bool OBSProjector::event(QEvent *event)
 {
 	const QEvent::Type evType = event->type();
 	if (evType == QEvent::TouchCancel || evType == QEvent::WindowDeactivate || evType == QEvent::UngrabMouse ||
-	    evType == QEvent::Hide) {
+	    evType == QEvent::Hide || evType == QEvent::Close) {
 		ClearAndroidTouchState();
 	}
 	return OBSQTDisplay::event(event);
@@ -655,13 +697,11 @@ void OBSProjector::mouseMoveEvent(QMouseEvent *event)
 		if (delta.manhattanLength() < threshold)
 			return;
 		androidDragActive = true;
+		if (androidDragMode != AndroidDragMove)
+			SetAndroidResizeLocked(true);
 	}
 
-	QRect avail = androidAvailableWindowRect(this);
-	if (avail.isEmpty()) {
-		if (const QScreen *scr = screen())
-			avail = scr->availableGeometry();
-	}
+	const QRect &avail = androidDragAvail;
 
 	if (androidDragMode == AndroidDragMove) {
 		QPoint target = androidDragStartGeo.topLeft() + delta;
@@ -734,10 +774,10 @@ void OBSProjector::mouseReleaseEvent(QMouseEvent *event)
 		const bool wasTap = !androidDragActive && androidDragMode == AndroidDragMove &&
 				    rect().contains(event->position().toPoint());
 		const QPoint tapPos = androidDragStartPos;
-		androidDragMode = AndroidDragNone;
-		androidDragActive = false;
-		if (wasTap)
+		ClearAndroidTouchState();
+		if (wasTap) {
 			SwitchAndroidMultiviewSceneAt(tapPos);
+		}
 		event->accept();
 		return;
 	}
@@ -877,6 +917,8 @@ void OBSProjector::OpenWindowedProjector()
 
 	savedMonitor = -1;
 #ifdef __ANDROID__
+	if (OBSBasic *main = OBSBasic::Get(); main && main->windowHandle() && windowHandle())
+		windowHandle()->setTransientParent(main->windowHandle());
 	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
 #endif

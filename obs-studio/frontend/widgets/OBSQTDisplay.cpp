@@ -146,6 +146,7 @@ void OBSQTDisplay::releaseDisplay()
 {
 	display = nullptr;
 #ifdef __ANDROID__
+	androidResizeLocked = false;
 	androidDisplay.reset();
 #endif
 }
@@ -181,6 +182,20 @@ void OBSQTDisplay::SetAndroidExternalDisplay(int displayId, QSize fallbackSize, 
 	androidExternalDismissed = std::move(onDismissed);
 	if (displayId >= 0)
 		CreateDisplay();
+}
+
+void OBSQTDisplay::SetAndroidResizeLocked(bool locked)
+{
+	if (androidExternalDisplayId >= 0 || androidResizeLocked == locked)
+		return;
+	androidResizeLocked = locked;
+	if (androidDisplay)
+		androidDisplay->setResizeLock(locked);
+	if (!locked && !destroying && isVisible() && display) {
+		const QSize size = GetPixelSize(this);
+		if (!size.isEmpty())
+			obs_display_resize(display, size.width(), size.height());
+	}
 }
 #endif
 

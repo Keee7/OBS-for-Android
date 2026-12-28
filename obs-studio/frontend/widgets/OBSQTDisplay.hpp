@@ -60,6 +60,7 @@ public:
 	void SetAndroidExternalDisplay(int displayId, QSize fallbackSize, std::function<void()> onDismissed);
 	bool IsAndroidExternalDisplay() const { return androidExternalDisplayId >= 0; }
 	void SetAndroidDeferDisplayCreate(bool defer) { androidDeferDisplayCreate = defer; }
+	void SetAndroidResizeLocked(bool locked);
 #endif
 
 private:
@@ -73,6 +74,7 @@ private:
 	bool androidSyncingGeometry = false;
 	bool androidPausedByWindowHide = false;
 	bool androidDeferDisplayCreate = false;
+	bool androidResizeLocked = false;
 	int androidExternalDisplayId = -1;
 	QSize androidExternalFallbackSize;
 	std::function<void()> androidExternalDismissed;
