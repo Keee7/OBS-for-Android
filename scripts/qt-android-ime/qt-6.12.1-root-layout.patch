@@ -53,10 +53,11 @@ index 28d71e2..3adfa04 100644
      static QtRootLayout findIn(Activity activity)
      {
          View root = activity.findViewById(s_viewId);
-@@ -96,6 +131,7 @@ class QtRootLayout extends QtLayout
+@@ -96,6 +131,8 @@ class QtRootLayout extends QtLayout
          // called a bit late (QTBUG-94459).
          QtNative.runAction(() -> {
              QtDisplayManager.handleOrientationChange(activity);
++            QtDisplayManager.updateScreenDensity(activity);
 +            QtWindowInsetsController.restoreFullScreenVisibility(activity);
          });
      }

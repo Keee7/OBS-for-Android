@@ -71,12 +71,19 @@ QT_PLATFORM_PATCH_MARKERS = (
     (b'IME call timed out waiting for Qt', 'Qt platform plugin is missing the IME/drag deadlock-protector patch'),
     (b'QAndroidRhiBackingStore: Failed to build graphics pipeline',
      'Qt platform plugin is missing the partial backingstore patch'),
+    (b'QAndroidPlatformWindow::setVisible: platform window destroyed during event flush',
+     'Qt platform plugin is missing the setVisible re-entrancy UAF patch'),
+    (b'setDensity',
+     'Qt platform plugin is missing the runtime screen density DPR sync patch'),
 )
 QT_DEX_PATCH_MARKERS = (
     b'm_lastShownFocusGeneration',
     b'dismissEditingHandles',
     b'reportReadySize',
     b'hideLandscapeStatusBar',
+    b'setDecorSafeAreaAnimationListener',
+    b'setPendingImeAnimationEndListener',
+    b'm_safeMarginsPreDrawListener',
     b'notifyFocusObjectChanged',
     b'safeMimePairCount',
 )

@@ -1,0 +1,203 @@
+diff --git a/src/plugins/platforms/android/androidjnimain.cpp b/src/plugins/platforms/android/androidjnimain.cpp
+index 8d44782..cd751d4 100644
+--- a/src/plugins/platforms/android/androidjnimain.cpp
++++ b/src/plugins/platforms/android/androidjnimain.cpp
+@@ -8,6 +8,8 @@
+ #include <qplugin.h>
+ #include <semaphore.h>
+ 
++#include <atomic>
++
+ #include "androidcontentfileengine.h"
+ #include "qandroidapkfileengine.h"
+ #include "androidjniinput.h"
+@@ -79,7 +81,7 @@ static sem_t m_exitSemaphore, m_stopQtSemaphore;
+ 
+ static QAndroidPlatformIntegration *m_androidPlatformIntegration = nullptr;
+ 
+-static double m_density = 1.0;
++static std::atomic<double> m_density{1.0};
+ 
+ static AndroidAssetsFileEngineHandler *m_androidAssetsFileEngineHandler = nullptr;
+ static AndroidContentFileEngineHandler *m_androidContentFileEngineHandler = nullptr;
+@@ -153,7 +155,13 @@ namespace QtAndroid
+ 
+     double pixelDensity()
+     {
+-        return m_density;
++        return m_density.load(std::memory_order_relaxed);
++    }
++
++    void setPixelDensity(double density)
++    {
++        if (density > 0.0)
++            m_density.store(density, std::memory_order_relaxed);
+     }
+ 
+     AAssetManager *assetManager()
+@@ -744,7 +752,13 @@ Q_DECLARE_JNI_NATIVE_METHOD(handleUiDarkModeChanged)
+ 
+ static void handleScreenDensityChanged(JNIEnv */*env*/, jclass /*cls*/, jdouble density)
+ {
+-    m_density = density;
++    if (density <= 0.0)
++        return;
++    QMutexLocker lock(&m_platformMutex);
++    if (m_androidPlatformIntegration)
++        m_androidPlatformIntegration->setScreenDensity(density);
++    else
++        m_density.store(density, std::memory_order_relaxed);
+ }
+ Q_DECLARE_JNI_NATIVE_METHOD(handleScreenDensityChanged)
+ 
+diff --git a/src/plugins/platforms/android/androidjnimain.h b/src/plugins/platforms/android/androidjnimain.h
+index 043d14b..3683052 100644
+--- a/src/plugins/platforms/android/androidjnimain.h
++++ b/src/plugins/platforms/android/androidjnimain.h
+@@ -45,6 +45,7 @@ namespace QtAndroid
+     int availableWidthPixels();
+     int availableHeightPixels();
+     double pixelDensity();
++    void setPixelDensity(double density);
+     jobject assets();
+     AAssetManager *assetManager();
+     jclass applicationClass();
+diff --git a/src/plugins/platforms/android/qandroidplatformintegration.cpp b/src/plugins/platforms/android/qandroidplatformintegration.cpp
+index ccc21dc..bb65e5c 100644
+--- a/src/plugins/platforms/android/qandroidplatformintegration.cpp
++++ b/src/plugins/platforms/android/qandroidplatformintegration.cpp
+@@ -604,6 +604,18 @@ void QAndroidPlatformIntegration::setRefreshRate(qreal refreshRate)
+                                   Q_ARG(qreal, refreshRate));
+ }
+ 
++void QAndroidPlatformIntegration::setScreenDensity(qreal density)
++{
++    if (density <= 0.0)
++        return;
++    if (m_primaryScreen) {
++        QMetaObject::invokeMethod(m_primaryScreen, "setDensity", Qt::QueuedConnection,
++                                  Q_ARG(qreal, density));
++    } else {
++        QtAndroid::setPixelDensity(density);
++    }
++}
++
+ void QAndroidPlatformIntegration::handleScreenAdded(int displayId)
+ {
+     auto result = m_screens.insert(displayId, nullptr);
+diff --git a/src/plugins/platforms/android/qandroidplatformintegration.h b/src/plugins/platforms/android/qandroidplatformintegration.h
+index eab1265..272643b 100644
+--- a/src/plugins/platforms/android/qandroidplatformintegration.h
++++ b/src/plugins/platforms/android/qandroidplatformintegration.h
+@@ -73,6 +73,7 @@ public:
+     void setPhysicalSize(int width, int height);
+     void setScreenSize(int width, int height);
+     void setRefreshRate(qreal refreshRate);
++    void setScreenDensity(qreal density);
+     bool isVirtualDesktop() { return true; }
+ 
+     QPlatformFontDatabase *fontDatabase() const override;
+diff --git a/src/plugins/platforms/android/qandroidplatformscreen.cpp b/src/plugins/platforms/android/qandroidplatformscreen.cpp
+index 4375af5..5c09261 100644
+--- a/src/plugins/platforms/android/qandroidplatformscreen.cpp
++++ b/src/plugins/platforms/android/qandroidplatformscreen.cpp
+@@ -23,6 +23,7 @@
+ #include <QtCore/qpointer.h>
+ #include <QtGui/QGuiApplication>
+ #include <QtGui/QWindow>
++#include <QtGui/private/qhighdpiscaling_p.h>
+ #include <QtGui/private/qwindow_p.h>
+ #include <QtGui/private/qmath_p.h>
+ #include <vector>
+@@ -265,6 +266,79 @@ void QAndroidPlatformScreen::setRefreshRate(qreal refreshRate)
+     QWindowSystemInterface::handleScreenRefreshRateChange(QPlatformScreen::screen(), refreshRate);
+ }
+ 
++void QAndroidPlatformScreen::setDensity(qreal density)
++{
++    if (density <= 0.0 || qFuzzyCompare(QtAndroid::pixelDensity(), density))
++        return;
++
++    QtAndroid::setPixelDensity(density);
++    const QDpi lDpi = logicalDpi();
++    QWindowSystemInterface::handleScreenLogicalDotsPerInchChange(
++        QPlatformScreen::screen(), lDpi.first, lDpi.second);
++    QWindowSystemInterface::flushWindowSystemEvents();
++
++    resizeMaximizedWindows();
++
++    // Re-sync non-maximized top-level windows within the physical screen bounds
++    // so their device-independent geometries and backing stores match the new DPR.
++    const QRect screenRect = geometry();
++    QList<QPointer<QWindow>> topLevels;
++    const auto allBeforeFlush = QGuiApplication::allWindows();
++    topLevels.reserve(allBeforeFlush.size());
++    for (QWindow *w : allBeforeFlush) {
++        if (w && w->isTopLevel() && w->screen() == QPlatformScreen::screen())
++            topLevels.append(w);
++    }
++    for (const QPointer<QWindow> &win : std::as_const(topLevels)) {
++        if (!win || !win->handle() || !win->isVisible())
++            continue;
++        const Qt::WindowStates states = win->windowStates();
++        if (states & (Qt::WindowMaximized | Qt::WindowFullScreen))
++            continue;
++        QRect nativeRect = win->handle()->geometry();
++        if (nativeRect.isEmpty())
++            continue;
++        if (!screenRect.isEmpty()) {
++            const int clampedW = qMin(nativeRect.width(), screenRect.width());
++            const int clampedH = qMin(nativeRect.height(), screenRect.height());
++            const int clampedX = qBound(screenRect.left(), nativeRect.x(),
++                                        qMax(screenRect.left(), screenRect.right() - clampedW + 1));
++            const int clampedY = qBound(screenRect.top(), nativeRect.y(),
++                                        qMax(screenRect.top(), screenRect.bottom() - clampedH + 1));
++            nativeRect = QRect(clampedX, clampedY, clampedW, clampedH);
++        }
++        win->handle()->setGeometry(nativeRect);
++    }
++
++    QWindowSystemInterface::flushWindowSystemEvents();
++
++    // Re-sync child native windows whose DIP geometry happened to stay identical,
++    // refresh DIP safe-area margins, and trigger fresh exposes at the new DPR.
++    QList<QPointer<QWindow>> allWindows;
++    const auto currentWindows = QGuiApplication::allWindows();
++    allWindows.reserve(currentWindows.size());
++    for (QWindow *w : currentWindows) {
++        if (w && w->screen() == QPlatformScreen::screen())
++            allWindows.append(w);
++    }
++    for (const QPointer<QWindow> &win : std::as_const(allWindows)) {
++        if (!win || !win->handle() || !win->isVisible())
++            continue;
++        auto *pw = static_cast<QAndroidPlatformWindow *>(win->handle());
++        if (!win->isTopLevel()) {
++            const QRect expectedNative = QHighDpi::toNativeWindowGeometry(win->geometry(), win);
++            if (!expectedNative.isEmpty() && expectedNative != pw->geometry())
++                win->handle()->setGeometry(expectedNative);
++        }
++        if (!pw->safeAreaMargins().isNull())
++            QWindowSystemInterface::handleSafeAreaMarginsChanged(win);
++        if (pw->isExposed() && !pw->geometry().isEmpty()) {
++            QWindowSystemInterface::handleExposeEvent(
++                win, QRect(QPoint(0, 0), pw->geometry().size()));
++        }
++    }
++}
++
+ void QAndroidPlatformScreen::setOrientation(Qt::ScreenOrientation orientation)
+ {
+     QWindowSystemInterface::handleScreenOrientationChange(QPlatformScreen::screen(), orientation);
+diff --git a/src/plugins/platforms/android/qandroidplatformscreen.h b/src/plugins/platforms/android/qandroidplatformscreen.h
+index 5b5f592..f4866df 100644
+--- a/src/plugins/platforms/android/qandroidplatformscreen.h
++++ b/src/plugins/platforms/android/qandroidplatformscreen.h
+@@ -57,6 +57,7 @@ public slots:
+     void setAvailableGeometry(const QRect &rect);
+     void setSize(const QSize &size);
+     void setRefreshRate(qreal refreshRate);
++    void setDensity(qreal density);
+     void setOrientation(Qt::ScreenOrientation orientation);
+ 
+ protected:

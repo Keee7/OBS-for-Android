@@ -53,11 +53,17 @@ set(QtBase_SOURCE_DIR "${obs_qtbase_android_SOURCE_DIR}")
 set(accessibility_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-accessibility.patch")
 set(backingstore_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-backingstore.patch")
 set(deadlock_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-deadlock-protector.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}")
+set(window_setvisible_uaf_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-window-setvisible-uaf.patch")
+set(screen_density_patch "${CMAKE_CURRENT_LIST_DIR}/qt-6.12.1-screen-density.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}" "${window_setvisible_uaf_patch}"
+  "${screen_density_patch}")
 file(SHA256 "${accessibility_patch}" accessibility_hash)
 file(SHA256 "${backingstore_patch}" backingstore_hash)
 file(SHA256 "${deadlock_patch}" deadlock_hash)
-string(SHA256 patch_hash "${accessibility_hash}${backingstore_hash}${deadlock_hash}")
+file(SHA256 "${window_setvisible_uaf_patch}" window_setvisible_uaf_hash)
+file(SHA256 "${screen_density_patch}" screen_density_hash)
+string(SHA256 patch_hash "${accessibility_hash}${backingstore_hash}${deadlock_hash}${window_setvisible_uaf_hash}${screen_density_hash}")
 string(SUBSTRING "${patch_hash}" 0 16 patch_hash)
 set(patched_source "${CMAKE_CURRENT_BINARY_DIR}/qtbase-${patch_hash}")
 if(NOT EXISTS "${patched_source}/applied")
@@ -69,7 +75,9 @@ if(NOT EXISTS "${patched_source}/applied")
     COMMAND_ERROR_IS_FATAL ANY
   )
   execute_process(
-    COMMAND git -c core.autocrlf=false -c core.longpaths=true apply "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}"
+    COMMAND git -c core.autocrlf=false -c core.longpaths=true apply
+      "${accessibility_patch}" "${backingstore_patch}" "${deadlock_patch}" "${window_setvisible_uaf_patch}"
+      "${screen_density_patch}"
     WORKING_DIRECTORY "${patched_source}"
     COMMAND_ERROR_IS_FATAL ANY
   )

@@ -17,19 +17,30 @@ import zipfile
 PATCH_DIR = Path(__file__).resolve().parent
 JAVA_REL_DIR = Path('src/android/jar/src/org/qtproject/qt/android')
 JAVA_PATCHES = (
+    ('QtActivityDelegate.java', PATCH_DIR / 'qt-6.12.1-activity-delegate.patch'),
     ('QtInputDelegate.java', PATCH_DIR / 'qt-6.12.1-ime.patch'),
     ('QtRootLayout.java', PATCH_DIR / 'qt-6.12.1-root-layout.patch'),
+    ('QtWindow.java', PATCH_DIR / 'qt-6.12.1-window-lifecycle.patch'),
     ('QtWindowInsetsController.java', PATCH_DIR / 'qt-6.12.1-window-insets.patch'),
     ('QtDragManager.java', PATCH_DIR / 'qt-6.12.1-drag-null-mime.patch'),
 )
 QT_VERSION = '6.12.1'
 ORIGINAL_CLASS_HASHES = {
+    'org/qtproject/qt/android/QtActivityDelegate.class': '3d3e3932db6b8bab735c735f896cc4c9d62bf45377132414ec7f348c42d96c2d',
+    'org/qtproject/qt/android/QtWindow.class': '6325b648e6364b524455adb1932ff995ba7471a03daf0097e7a774e0b0af5a23',
     'org/qtproject/qt/android/QtInputDelegate.class': '9927ee326c4065db977ed74e4e23ae38e16f45c9b83fd3fa303768c773f7f067',
     'org/qtproject/qt/android/QtRootLayout.class': '9d803c6f7c0f3b01d72ccac5061e6c6c06177b55d17ce14be40bcd2f9c737b25',
     'org/qtproject/qt/android/QtWindowInsetsController.class': 'f46c2fdb6b4049823359240b7676703d6e9a714f196b559deaaf7666ac7d7bfd',
     'org/qtproject/qt/android/QtDragManager.class': '0a0df4d712f832cb9073579a181c894afc56d4ad785def5d0203d4cb894018ad',
 }
 CLASS_PREFIXES = tuple(name.removesuffix('.class') for name in ORIGINAL_CLASS_HASHES)
+
+
+def matches_patched_class(entry_name: str) -> bool:
+    if not entry_name.endswith('.class'):
+        return False
+    return any(entry_name == f'{prefix}.class' or entry_name.startswith(f'{prefix}$')
+               for prefix in CLASS_PREFIXES)
 
 
 def main():
@@ -76,13 +87,13 @@ def main():
                             '-d', str(classes), *(str(java_dir / name) for name, _ in JAVA_PATCHES)], check=True)
             replacements = {p.relative_to(classes).as_posix(): p.read_bytes()
                             for p in classes.rglob('*.class')
-                            if p.relative_to(classes).as_posix().startswith(CLASS_PREFIXES)}
+                            if matches_patched_class(p.relative_to(classes).as_posix())}
             if not set(ORIGINAL_CLASS_HASHES).issubset(replacements):
                 raise RuntimeError('javac did not produce all patched Qt classes')
             output = tmp / 'Qt6Android.jar'
             with zipfile.ZipFile(output, 'w') as patched:
                 for entry in jar.infolist():
-                    if entry.filename.startswith(CLASS_PREFIXES) and entry.filename.endswith('.class'):
+                    if matches_patched_class(entry.filename):
                         continue
                     patched.writestr(entry, jar.read(entry.filename))
                 for name, data in sorted(replacements.items()):

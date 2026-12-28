@@ -1,0 +1,246 @@
+diff --git a/src/plugins/platforms/android/qandroidplatformclipboard.cpp b/src/plugins/platforms/android/qandroidplatformclipboard.cpp
+index 6dfc10c..93fd16e 100644
+--- a/src/plugins/platforms/android/qandroidplatformclipboard.cpp
++++ b/src/plugins/platforms/android/qandroidplatformclipboard.cpp
+@@ -76,12 +76,16 @@ void QAndroidPlatformClipboard::onClipboardDataChanged(JNIEnv *env, jobject obj,
+     Q_UNUSED(obj)
+ 
+     auto *clipboardManager = reinterpret_cast<QAndroidPlatformClipboard *>(nativePointer);
+-    if (clipboardManager)
+-        QMetaObject::invokeMethod(QGuiApplication::clipboard(), [] {
+-            QClipboard *clipboard = QGuiApplication::clipboard();
++    if (!clipboardManager || !qGuiApp || QCoreApplication::closingDown())
++        return;
++    QMetaObject::invokeMethod(qGuiApp, [] {
++        if (QCoreApplication::closingDown())
++            return;
++        if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+             emit clipboard->dataChanged();
+             emit clipboard->changed(QClipboard::Clipboard);
+-        }, Qt::QueuedConnection);
++        }
++    }, Qt::QueuedConnection);
+ }
+ 
+ QAndroidPlatformClipboard::QAndroidPlatformClipboard()
+diff --git a/src/plugins/platforms/android/qandroidplatformscreen.cpp b/src/plugins/platforms/android/qandroidplatformscreen.cpp
+index 561de52..4375af5 100644
+--- a/src/plugins/platforms/android/qandroidplatformscreen.cpp
++++ b/src/plugins/platforms/android/qandroidplatformscreen.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <QtCore/QJniObject>
+ #include <QtCore/QJniEnvironment>
++#include <QtCore/qpointer.h>
+ #include <QtGui/QGuiApplication>
+ #include <QtGui/QWindow>
+ #include <QtGui/private/qwindow_p.h>
+@@ -193,6 +194,17 @@ void QAndroidPlatformScreen::raise(QAndroidPlatformWindow *window)
+     int index = m_windowStack.indexOf(window);
+     if (index < 0)
+         return;
++    // Never raise a non-popup window above visible Qt::Popup windows, otherwise
++    // popups become visually buried while still holding Qt's popup input grab.
++    if (window->window()->type() != Qt::Popup) {
++        for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
++            if (w == window)
++                break;
++            if (w && w->window() && w->window()->isVisible()
++                    && w->window()->type() == Qt::Popup)
++                return;
++        }
++    }
+     if (index > 0) {
+         m_windowStack.move(index, 0);
+ 
+@@ -284,8 +296,19 @@ void QAndroidPlatformScreen::setAvailableGeometry(const QRect &rect)
+ 
+ void QAndroidPlatformScreen::applicationStateChanged(Qt::ApplicationState state)
+ {
+-    for (QAndroidPlatformWindow *w : std::as_const(m_windowStack))
+-        w->applicationStateChanged(state);
++    // w->applicationStateChanged() flushes window system events, which can
++    // synchronously create, reorder, or destroy windows and mutate m_windowStack.
++    QList<QPointer<QWindow>> windows;
++    windows.reserve(m_windowStack.size());
++    for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
++        if (w && w->window())
++            windows.append(w->window());
++    }
++    for (const QPointer<QWindow> &win : std::as_const(windows)) {
++        if (!win || !win->handle())
++            continue;
++        static_cast<QAndroidPlatformWindow *>(win->handle())->applicationStateChanged(state);
++    }
+ }
+ 
+ void QAndroidPlatformScreen::topVisibleWindowChanged()
+diff --git a/src/plugins/platforms/android/qandroidplatformscreen.h b/src/plugins/platforms/android/qandroidplatformscreen.h
+index e0dc81d..5b5f592 100644
+--- a/src/plugins/platforms/android/qandroidplatformscreen.h
++++ b/src/plugins/platforms/android/qandroidplatformscreen.h
+@@ -38,7 +38,7 @@ public:
+     int currentMode() const override { return m_currentMode; }
+     int preferredMode() const override { return m_currentMode; }
+     qreal refreshRate() const override { return m_refreshRate; }
+-    inline QWindow *topVisibleWindow() const;
++    QWindow *topVisibleWindow() const;
+     QWindow *topLevelAt(const QPoint & p) const override;
+ 
+     void addWindow(QAndroidPlatformWindow *window);
+diff --git a/src/plugins/platforms/android/qandroidplatformwindow.cpp b/src/plugins/platforms/android/qandroidplatformwindow.cpp
+index e3d699f..0e5498d 100644
+--- a/src/plugins/platforms/android/qandroidplatformwindow.cpp
++++ b/src/plugins/platforms/android/qandroidplatformwindow.cpp
+@@ -11,6 +11,7 @@
+ #include "androidjnimain.h"
+ 
+ #include <qguiapplication.h>
++#include <qpointer.h>
+ #include <qpa/qwindowsysteminterface.h>
+ #include <qthread.h>
+ #include <private/qhighdpiscaling_p.h>
+@@ -107,8 +108,12 @@ void QAndroidPlatformWindow::initialize()
+ QAndroidPlatformWindow::~QAndroidPlatformWindow()
+ {
+     releaseSurface();
+-    if (window()->isTopLevel())
++    if (m_nativeParentQtWindow.isValid()) {
++        if (m_nativeQtWindow.isValid())
++            m_nativeQtWindow.callMethod<void>("removeWindow");
++    } else if (window()->isTopLevel()) {
+         platformScreen()->removeWindow(this);
++    }
+ }
+ 
+ void QAndroidPlatformWindow::lower()
+@@ -211,8 +216,14 @@ void QAndroidPlatformWindow::setVisible(bool visible)
+         return;
+ 
+     if (window()->isTopLevel()) {
+-        if (!visible && window() == qGuiApp->focusWindow()) {
+-            platformScreen()->topVisibleWindowChanged();
++        if (!visible) {
++            QWindow *focus = qGuiApp->focusWindow();
++            if (window() == focus || (focus && window()->isAncestorOf(focus))) {
++                platformScreen()->topVisibleWindowChanged();
++            } else if (QWindow *top = platformScreen()->topVisibleWindow(); top && top->handle()) {
++                static_cast<QAndroidPlatformWindow *>(top->handle())
++                        ->applySystemUi(top->windowStates(), top->flags());
++            }
+         } else {
+             const Qt::WindowStates states = window()->windowStates();
+             const Qt::WindowFlags flags = window()->flags();
+@@ -238,7 +249,15 @@ void QAndroidPlatformWindow::setVisible(bool visible)
+     if (geometry().isEmpty() || screen()->availableGeometry().isEmpty())
+         return;
+ 
++    QPointer<QWindow> win(window());
+     QPlatformWindow::setVisible(visible);
++    // QPlatformWindow::setVisible() flushes window system events, which can
++    // synchronously close and destroy this platform window (e.g. a queued touch
++    // dismissing a QMenu popup mid-show).
++    if (!win || win->handle() != this) {
++        qCWarning(lcQpaWindow, "QAndroidPlatformWindow::setVisible: platform window destroyed during event flush");
++        return;
++    }
+     sendChildExposeEvents();
+ }
+ 
+@@ -353,6 +372,11 @@ void QAndroidPlatformWindow::applySystemUi(Qt::WindowStates states, Qt::WindowFl
+         return;
+ 
+     const std::optional<SystemUiMode> mode = systemUiModeFor(states, flags);
++    // Keep Expanded edge-to-edge active when a non-maximized floating window
++    // (such as a third-party plugin tool window) appears over an expanded main window.
++    if (!mode && g_ownedSystemUiMode == SystemUiMode::Expanded
++            && !(states & (Qt::WindowMaximized | Qt::WindowFullScreen)))
++        return;
+     if (mode != g_ownedSystemUiMode)
+         applySystemUiMode(mode);
+ }
+@@ -405,16 +429,19 @@ void QAndroidPlatformWindow::applicationStateChanged(Qt::ApplicationState)
+ void QAndroidPlatformWindow::sendChildExposeEvents() const
+ {
+     // Child exposure depends on this window's, so it changes with it.
+-    for (QObject *object : window()->children()) {
++    const QObjectList children = window()->children();
++    for (QObject *object : children) {
+         auto *child = qobject_cast<QWindow *>(object);
+         if (!child || !child->handle())
+             continue;
++        QPointer<QWindow> childGuard(child);
+         auto *platformChild = static_cast<QAndroidPlatformWindow *>(child->handle());
+         QRegion region;
+         if (platformChild->isExposed())
+             region = QRect(QPoint(), platformChild->geometry().size());
+         QWindowSystemInterface::handleExposeEvent(child, region);
+-        platformChild->sendChildExposeEvents();
++        if (childGuard && childGuard->handle() == platformChild)
++            platformChild->sendChildExposeEvents();
+     }
+ }
+ 
+@@ -454,11 +481,16 @@ void QAndroidPlatformWindow::onSurfaceCreated(QtJniTypes::Surface surface)
+         // Android, so keep the GPU surface and drop the extra reference.
+         ANativeWindow_release(native);
+     } else {
++        QPointer<QWindow> win(window());
+         if (m_nativeWindow) {
+             // New Surface without a surfaceDestroyed. Release the old GPU
+             // surface first, else eglCreateWindowSurface() hits EGL_BAD_ALLOC.
+             QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+-            QGuiApplication::sendEvent(window(), &surfaceEvent);
++            QGuiApplication::sendEvent(win, &surfaceEvent);
++            if (!win || win->handle() != this) {
++                ANativeWindow_release(native);
++                return;
++            }
+             releaseSurface();
+         }
+         m_nativeWindow = native;
+@@ -466,7 +498,9 @@ void QAndroidPlatformWindow::onSurfaceCreated(QtJniTypes::Surface surface)
+         // Pairs with SurfaceAboutToBeDestroyed. QWidget recreates its native
+         // state (winId) only on SurfaceCreated.
+         QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceCreated);
+-        QGuiApplication::sendEvent(window(), &surfaceEvent);
++        QGuiApplication::sendEvent(win, &surfaceEvent);
++        if (!win || win->handle() != this)
++            return;
+     }
+ 
+     m_surfaceValid = true;
+@@ -494,17 +528,22 @@ void QAndroidPlatformWindow::onSurfaceDestroyed()
+     if (isForeignWindow() || isEmbeddingContainer())
+         return;
+ 
++    QPointer<QWindow> win(window());
+     // Unexpose first so the scene graph stops scheduling frames and doesn't
+     // rebuild its swapchain against the missing surface.
+     m_surfaceValid = false;
+     QWindowSystemInterface::handleExposeEvent<QWindowSystemInterface::SynchronousDelivery>(
+-            window(), QRegion());
++            win, QRegion());
++    if (!win || win->handle() != this)
++        return;
+     sendChildExposeEvents();
+ 
+     // Returns once the scene graph released its swapchain, so the render thread
+     // no longer uses the GPU surface.
+     QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+-    QGuiApplication::sendEvent(window(), &surfaceEvent);
++    QGuiApplication::sendEvent(win, &surfaceEvent);
++    if (!win || win->handle() != this)
++        return;
+ 
+     releaseSurface();
+ }
+@@ -624,7 +663,7 @@ void QAndroidPlatformWindow::windowFocusChanged(JNIEnv *env, jobject object,
+     QMetaObject::invokeMethod(qApp, [windowId, focus]() {
+         QWindow *window = QtAndroid::windowFromId(windowId);
+         if (!window) {
+-            qCWarning(lcQpaWindow,
++            qCDebug(lcQpaWindow,
+                 "windowFocusChanged event received for non-existing window %d", windowId);
+             return;
+         }

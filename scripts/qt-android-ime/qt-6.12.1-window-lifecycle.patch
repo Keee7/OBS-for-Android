@@ -1,0 +1,99 @@
+diff --git a/src/android/jar/src/org/qtproject/qt/android/QtWindow.java b/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
+index 0fdba9f..a16cffd 100644
+--- a/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
++++ b/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
+@@ -41,6 +41,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     private boolean m_editTextFocusInitialized = false;
+     private final QtInputConnection.QtInputConnectionListener m_inputConnectionListener;
+     private boolean m_firstSafeMarginsDelivered = false;
++    private ViewTreeObserver.OnPreDrawListener m_safeMarginsPreDrawListener;
+     private WindowInsets m_pendingSafeAreaInsets;
+     private int m_actionBarHeight = -1;
+ 
+@@ -144,13 +145,14 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+ 
+         // Further, tag into pre draw to deliver safe area margins early on
+         if (!m_firstSafeMarginsDelivered) {
+-            ViewTreeObserver.OnPreDrawListener listener = new ViewTreeObserver.OnPreDrawListener() {
++            m_safeMarginsPreDrawListener = new ViewTreeObserver.OnPreDrawListener() {
+                 @Override
+                 public boolean onPreDraw() {
+                     if (isAttachedToWindow()) {
+                         WindowInsets insets = getRootWindowInsets();
+                         if (insets != null) {
+                             getViewTreeObserver().removeOnPreDrawListener(this);
++                            m_safeMarginsPreDrawListener = null;
+                             getRootView().post(() -> updateSafeAreaMargins(insets));
+                             m_firstSafeMarginsDelivered = true;
+                             return true;
+@@ -162,7 +164,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+                     return true;
+                 }
+             };
+-            getViewTreeObserver().addOnPreDrawListener(listener);
++            getViewTreeObserver().addOnPreDrawListener(m_safeMarginsPreDrawListener);
+         }
+     }
+ 
+@@ -324,9 +326,11 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+             }
+         }
+ 
+-        windowFocusChanged(true, getId());
+-        if (m_editText != null && m_inputConnectionListener != null)
+-            m_inputConnectionListener.onEditTextChanged(m_editText);
++        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
++            windowFocusChanged(true, getId());
++            if (m_editText != null && m_inputConnectionListener != null)
++                m_inputConnectionListener.onEditTextChanged(m_editText);
++        }
+ 
+         QtInputDelegate.sendTouchEvent(event, getId());
+         if (m_gestureDetector != null)
+@@ -357,6 +361,12 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     @Override
+     protected void onDetachedFromWindow()
+     {
++        if (m_safeMarginsPreDrawListener != null) {
++            ViewTreeObserver observer = getViewTreeObserver();
++            if (observer.isAlive())
++                observer.removeOnPreDrawListener(m_safeMarginsPreDrawListener);
++            m_safeMarginsPreDrawListener = null;
++        }
+         QtDragManager.getInstance().onSourceWindowDetached(this);
+         setOnDragListener(null);
+         super.onDetachedFromWindow();
+@@ -365,8 +375,14 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     @UsedFromNativeCode
+     void removeWindow()
+     {
+-        if (m_parentWindow != null)
+-            m_parentWindow.removeChildWindow(getId());
++        QtNative.runAction(() -> {
++            setOnApplyWindowInsetsListener(null);
++            if (m_parentWindow != null) {
++                QtWindow parent = m_parentWindow;
++                m_parentWindow = null;
++                parent.removeChildWindow(getId());
++            }
++        });
+     }
+ 
+     // Qt's latest values, applied together once per UI thread turn, so the
+@@ -404,6 +420,8 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+ 
+     private void applyUpdate()
+     {
++        if (m_nativeSurfaceRetired)
++            return;
+         final int x, y, width, height, containerType;
+         final boolean visible, needsSurface, onTop, isOpaque;
+         synchronized (this) {
+@@ -460,6 +478,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     {
+         // Native teardown precedes this action, including delayed callbacks.
+         m_nativeSurfaceRetired = true;
++        removeCallbacks(m_applyUpdate);
+         Throwable removalFailure = null;
+         try {
+             if (m_surfaceContainer != null) {

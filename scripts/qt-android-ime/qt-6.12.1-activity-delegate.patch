@@ -1,0 +1,36 @@
+diff --git a/src/android/jar/src/org/qtproject/qt/android/QtActivityDelegate.java b/src/android/jar/src/org/qtproject/qt/android/QtActivityDelegate.java
+index 1390eb4..1d3d410 100644
+--- a/src/android/jar/src/org/qtproject/qt/android/QtActivityDelegate.java
++++ b/src/android/jar/src/org/qtproject/qt/android/QtActivityDelegate.java
+@@ -386,29 +386,8 @@ class QtActivityDelegate extends QtActivityDelegateBase
+             return view.onApplyWindowInsets(insets);
+         });
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-            decor.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+-                    WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+-                private WindowInsets m_lastAnimatedInsets;
+-
+-                @Override
+-                public WindowInsets onProgress(WindowInsets insets,
+-                                               java.util.List<WindowInsetsAnimation> animations)
+-                {
+-                    m_lastAnimatedInsets = insets;
+-                    return insets;
+-                }
+-
+-                @Override
+-                public void onEnd(WindowInsetsAnimation animation)
+-                {
+-                    // The root insets can still be stale here, the last
+-                    // animated insets hold the end state.
+-                    WindowInsets insets = m_lastAnimatedInsets != null
+-                            ? m_lastAnimatedInsets : decor.getRootWindowInsets();
+-                    if (insets != null)
+-                        fanOutSafeAreaMargins(insets);
+-                }
+-            });
++            QtWindowInsetsController.setDecorSafeAreaAnimationListener(
++                    decor, this::fanOutSafeAreaMargins);
+         }
+     }
+ 
