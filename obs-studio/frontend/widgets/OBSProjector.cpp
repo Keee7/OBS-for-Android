@@ -36,10 +36,13 @@ static QSize defaultProjectorSize(const QWidget *w)
 {
 	QSize s(480, 270);
 #ifdef __ANDROID__
-	const QScreen *scr = w ? w->screen() : nullptr;
-	if (!scr)
+	QRect avail = androidAvailableWindowRect(w);
+	if (avail.isEmpty()) {
+		if (const QScreen *scr = w ? w->screen() : nullptr)
+			avail = scr->availableGeometry();
+	}
+	if (avail.isEmpty())
 		return s;
-	const QRect avail = scr->availableGeometry();
 	const int maxW = avail.width() * 90 / 100;
 	const int maxH = avail.height() * 90 / 100;
 	if (s.width() > maxW)
@@ -68,6 +71,13 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	if (isAlwaysOnTop) {
 		setWindowFlags(Qt::WindowStaysOnTopHint);
 	}
+#ifdef __ANDROID__
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+	// Keep the Activity in expanded edge-to-edge mode so opening a projector
+	// does not revert QtRootLayout to inset mode and clip OBSBasic behind it.
+	setWindowFlag(Qt::ExpandedClientAreaHint, true);
+#endif
+#endif
 
 	// Mark the window as a projector so SetDisplayAffinity
 	// can skip it
@@ -141,28 +151,25 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 #ifdef __ANDROID__
 	if (IsAndroidExternalDisplay())
 		return;
-	const bool deferWindowedCreate = (monitor == -1 && androidDisplayId < 0);
-	if (deferWindowedCreate) {
+	if (monitor == -1 && androidDisplayId < 0) {
+		// On Android show() maximizes Qt::Window. The native view then fills the
+		// root layout even when the widget is subsequently moved or resized.
 		SetAndroidDeferDisplayCreate(true);
 		setUpdatesEnabled(false);
-	}
-#endif
+		showNormal();
 
-	show();
-
-#ifdef __ANDROID__
-	/* Apply windowed projector geometry after show() because the Android platform
-	 * plugin ignores pre-show resize() calls. Defer SurfaceView creation and updates
-	 * until resized to the target geometry to avoid a full-screen initial flash. */
-	if (deferWindowedCreate) {
 		resize(defaultProjectorSize(this));
 		CenterAndroidWindowedProjector();
 		setUpdatesEnabled(true);
 		SetAndroidDeferDisplayCreate(false);
 		CreateDisplay();
+	} else if (!isVisible()) {
+		showFullScreen();
 	}
 	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
+#else
+	show();
 #endif
 
 	// We need it here to allow keyboard input in X11 to listen to Escape
@@ -230,8 +237,8 @@ void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 	}
 	QScreen *screen = QGuiApplication::primaryScreen();
 	setGeometry(screen->geometry());
-	if (ready && !isVisible()) {
-		show();
+	if (ready) {
+		showFullScreen();
 	}
 	SyncAndroidChromeState();
 #else
@@ -853,7 +860,6 @@ void OBSProjector::OpenWindowedProjector()
 	if (IsAndroidExternalDisplay()) {
 		SetAndroidExternalDisplay(-1, {}, {});
 	}
-	show();
 #else
 	showFullScreen();
 #endif

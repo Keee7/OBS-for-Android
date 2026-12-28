@@ -8,6 +8,7 @@
 #include "OBSBasicControls.hpp"
 #include <utility/android-layout-policy.hpp>
 #include <utility/android-window-fit.hpp>
+#include <QApplication>
 #include <QDockWidget>
 #include <QInputMethod>
 #include <QMouseEvent>
@@ -211,16 +212,18 @@ void OBSBasic::SaveAndroidDockState(config_t *userCfg)
 	const bool phone = !androidRegularDockLayout.isEmpty();
 	const QByteArray currentState = saveState();
 	if (phone) {
-		config_set_string(userCfg, "BasicWindow", "AndroidPhoneDockState",
-				  currentState.toBase64().constData());
+		if (OBSAndroidLayout::phoneLandscape(width(), height(), false)) {
+			config_set_string(userCfg, "BasicWindow", "AndroidPhoneDockState",
+					  currentState.toBase64().constData());
+			if (!androidDockViewport.isEmpty()) {
+				config_set_int(userCfg, "BasicWindow", "AndroidPhoneDockViewportW",
+					       androidDockViewport.width());
+				config_set_int(userCfg, "BasicWindow", "AndroidPhoneDockViewportH",
+					       androidDockViewport.height());
+			}
+		}
 		config_set_string(userCfg, "BasicWindow", "DockState",
 				  androidRegularDockLayout.toBase64().constData());
-		if (!androidDockViewport.isEmpty()) {
-			config_set_int(userCfg, "BasicWindow", "AndroidPhoneDockViewportW",
-				       androidDockViewport.width());
-			config_set_int(userCfg, "BasicWindow", "AndroidPhoneDockViewportH",
-				       androidDockViewport.height());
-		}
 	} else {
 		config_set_string(userCfg, "BasicWindow", "DockState", currentState.toBase64().constData());
 		if (!androidDockViewport.isEmpty()) {
@@ -286,6 +289,16 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 	} restoreGuard(androidRestoringDockLayout);
 
 	CancelAndroidDockDrag();
+	// Dismiss any open popup menu before switching between phone and tablet dock
+	// layouts so popups never linger at stale anchor coordinates or get buried
+	// behind the main window while restoreState() updates focus.
+	while (QWidget *popup = QApplication::activePopupWidget()) {
+		popup->close();
+		if (QApplication::activePopupWidget() == popup)
+			popup->hide();
+		if (QApplication::activePopupWidget() == popup)
+			break;
+	}
 	// Trim vertical padding to leave room for the mixer and status bar.
 	const QString compactInputs = phone ? QStringLiteral(
 		"QPushButton, QComboBox, QSpinBox { padding-top: 2px; padding-bottom: 2px; }") : QString();
@@ -307,9 +320,13 @@ void OBSBasic::SetAndroidPhoneDockLayout(bool phone)
 		mixer->setPhoneLayout(phone);
 
 	if (!phone) {
-		if (config_t *userCfg = App()->GetUserConfig()) {
-			config_set_string(userCfg, "BasicWindow", "AndroidPhoneDockState",
-					  saveState().toBase64().constData());
+		// Never overwrite the saved phone-landscape dock state after the window has
+		// already been resized to a transient portrait or non-phone viewport.
+		if (OBSAndroidLayout::phoneLandscape(width(), height(), false)) {
+			if (config_t *userCfg = App()->GetUserConfig()) {
+				config_set_string(userCfg, "BasicWindow", "AndroidPhoneDockState",
+						  saveState().toBase64().constData());
+			}
 		}
 		restoreState(androidRegularDockLayout);
 		androidRegularDockLayout.clear();
@@ -458,8 +475,13 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 {
 	const auto type = event->type();
 	if (androidObservedWindow && watched == androidObservedWindow) {
-		if (type == QEvent::Expose && androidObservedWindow->isExposed())
+		if (type == QEvent::Expose && androidObservedWindow->isExposed()) {
 			ScheduleAndroidWindowRefresh();
+		} else if (type == QEvent::DevicePixelRatioChange) {
+			ScheduleAndroidWindowRefresh();
+			if (androidLayoutResizeTimer)
+				androidLayoutResizeTimer->start();
+		}
 		return OBSMainWindow::eventFilter(watched, event);
 	}
 	if (androidDraggedDock && watched == androidDraggedDock &&
@@ -685,9 +707,24 @@ void OBSBasic::ResizeAndroidDocks()
 
 	// Preserve user-set divider positions and dock arrangements when only transient
 	// system-bar insets change (e.g. pulling down the status bar or entering Recents).
-	// Re-proportion docks only when the Activity's available geometry itself changes.
+	// Re-proportion docks when the Activity's available geometry changes, or if a
+	// rotation transition crushed a toolbar-bearing phone dock narrower than its toolbar.
+	auto isToolbarDockClipped = [this](int minW) {
+		for (QDockWidget *dock : {ui->scenesDock, ui->sourcesDock}) {
+			if (!dock || dock->isHidden() || dock->isFloating())
+				continue;
+			const Qt::DockWidgetArea area = dockWidgetArea(dock);
+			if (area != Qt::LeftDockWidgetArea && area != Qt::RightDockWidgetArea)
+				continue;
+			if (dock->width() > 0 && dock->width() < minW)
+				return true;
+		}
+		return false;
+	};
 	if (isVisible()) {
-		if (available == androidDockViewport)
+		const int currentToolbarW =
+			qMax(ui->scenesToolbar->sizeHint().width(), ui->sourcesToolbar->sizeHint().width());
+		if (available == androidDockViewport && !(phone && isToolbarDockClipped(currentToolbarW)))
 			return;
 		androidDockViewport = available;
 		androidDockMargins = contentsMargins();
@@ -745,7 +782,8 @@ void OBSBasic::ResizeAndroidDocks()
 		if (savedW > 0 && savedH > 0) {
 			if (!isVisible())
 				return;
-			if (qAbs(available.width() - savedW) <= 4 && qAbs(available.height() - savedH) <= 4) {
+			if (qAbs(available.width() - savedW) <= 4 && qAbs(available.height() - savedH) <= 4 &&
+			    !(phone && isToolbarDockClipped(toolbarWidth))) {
 				restoredFlag = false;
 				obsAndroidDisplayLog("Android layout: preserved restored %s dock sizes for available=%dx%d",
 						     phone ? "phone" : "regular", available.width(),

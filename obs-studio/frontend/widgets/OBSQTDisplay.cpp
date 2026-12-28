@@ -342,6 +342,13 @@ void OBSQTDisplay::changeEvent(QEvent *event)
 	if (event->type() == QEvent::ParentChange) {
 		RefreshAndroidAncestorFilters();
 		SyncAndroidWindowGeometry();
+	} else if (event->type() == QEvent::DevicePixelRatioChange && androidExternalDisplayId < 0) {
+		SyncAndroidWindowGeometry();
+		if (isVisible() && display) {
+			const QSize size = GetPixelSize(this);
+			if (!size.isEmpty())
+				obs_display_resize(display, size.width(), size.height());
+		}
 	}
 }
 

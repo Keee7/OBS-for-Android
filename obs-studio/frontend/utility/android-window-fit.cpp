@@ -80,6 +80,22 @@ QRect applySafeRect(const QRect &screenAvail, const QRect &hostRect, const QMarg
 	return available;
 }
 
+const QWidget *resolveActivityHostWindow(const QWidget *exclude, const QScreen *scr)
+{
+	const QWidget *fallback = nullptr;
+	for (QWidget *top : QApplication::topLevelWidgets()) {
+		if (!top || top == exclude || !top->isVisible())
+			continue;
+		if (scr && top->screen() && top->screen() != scr)
+			continue;
+		if (qobject_cast<QMainWindow *>(top))
+			return top;
+		if (!fallback && (top->isMaximized() || top->isFullScreen()))
+			fallback = top;
+	}
+	return fallback;
+}
+
 } // namespace
 
 QMargins obsAndroidWindowSafeMargins(const QWindow *wh, const QScreen *fallbackScreen)
@@ -109,21 +125,20 @@ QRect androidAvailableWindowRect(const QWidget *w)
 	const QScreen *scr = w ? w->screen() : nullptr;
 	if (!scr)
 		return {};
-	// Dialogs must also fit the current app window in Android multi-window
-	// mode. QScreen alone may still describe the complete tablet display.
-	const QWidget *parent = w->parentWidget();
-	const QWidget *host = parent ? parent->window() : nullptr;
-	if (!host || host == w) {
-		if (QWidget *active = QApplication::activeWindow(); active && active != w) {
-			host = active->window();
-		} else {
-			for (QWidget *top : QApplication::topLevelWidgets()) {
-				if (top && top != w && top->isVisible() && qobject_cast<QMainWindow *>(top)) {
-					host = top;
-					break;
-				}
-			}
+	// Dialogs and floating windows must fit the Activity window in Android
+	// multi-window mode, not a smaller active floating dialog/projector.
+	const QWidget *host = resolveActivityHostWindow(w, scr);
+	if (!host) {
+		const QWidget *parent = w->parentWidget();
+		const QWidget *candidate = parent ? parent->window() : nullptr;
+		if (!candidate || candidate == w) {
+			if (QWidget *active = QApplication::activeWindow(); active && active != w)
+				candidate = active->window();
 		}
+		if (candidate && candidate->isVisible() &&
+		    (qobject_cast<const QMainWindow *>(candidate) || candidate->isMaximized() ||
+		     candidate->isFullScreen()))
+			host = candidate;
 	}
 	const QRect hostRect = (host && host->isVisible()) ? QRect(host->mapToGlobal(QPoint()), host->size()) : QRect();
 	const QMargins safe = host ? obsAndroidWindowSafeMargins(host)
@@ -142,15 +157,19 @@ QRect androidAvailablePopupRect(const QWidget *popup, const QWidget *anchor, int
 		return {};
 
 	const QWindow *host = nullptr;
-	if (anchor && anchor->window())
-		host = anchor->window()->windowHandle();
-	else if (popup->windowHandle() && popup->windowHandle()->transientParent())
-		host = popup->windowHandle()->transientParent();
-	else if (QWidget *active = QApplication::activeWindow())
-		host = active->windowHandle();
+	if (const QWidget *mainHost = resolveActivityHostWindow(popup, scr)) {
+		host = mainHost->windowHandle();
+	} else {
+		if (anchor && anchor->window())
+			host = anchor->window()->windowHandle();
+		else if (popup->windowHandle() && popup->windowHandle()->transientParent())
+			host = popup->windowHandle()->transientParent();
+		else if (QWidget *active = QApplication::activeWindow())
+			host = active->windowHandle();
 
-	while (host && host->transientParent())
-		host = host->transientParent();
+		while (host && host->transientParent())
+			host = host->transientParent();
+	}
 
 	const QRect hostRect = host ? host->geometry() : QRect();
 	const QMargins safe = obsAndroidWindowSafeMargins(host, scr);
