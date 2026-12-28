@@ -5,6 +5,8 @@
 #include <OBSApp.hpp>
 #include <utility/android-window-fit.hpp>
 #include <widgets/OBSAndroidDisplay.hpp>
+#include <widgets/OBSBasicStats.hpp>
+#include <widgets/OBSProjector.hpp>
 #include <util/base.h>
 
 #include <QAbstractButton>
@@ -55,6 +57,7 @@
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
+#include <QTouchEvent>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
@@ -661,11 +664,11 @@ static bool canScrollAreaAnyDirection(const QAbstractScrollArea *area)
 	return area && (canScrollAxis(area->horizontalScrollBar()) || canScrollAxis(area->verticalScrollBar()));
 }
 
-static const QComboBox *comboBoxForPopup(const QWidget *popup)
+static QComboBox *comboBoxForPopup(const QWidget *popup)
 {
 	if (!popup || popup->windowType() != Qt::Popup)
 		return nullptr;
-	const auto *combo = qobject_cast<const QComboBox *>(popup->parentWidget());
+	auto *combo = qobject_cast<QComboBox *>(popup->parentWidget());
 	return combo && combo->view()->window() == popup ? combo : nullptr;
 }
 
@@ -1412,6 +1415,8 @@ public:
 			 * Key_Back then minimizes the Activity instead of closing the dialog. */
 			connect(qGuiApp, &QGuiApplication::focusWindowChanged, this,
 				[this](QWindow *newFocus) { restoreModalFocusIfStolen(newFocus); });
+			connect(qGuiApp, &QGuiApplication::focusWindowChanged, this,
+				&AndroidInputFilter::restoreSubmenuFocus, Qt::QueuedConnection);
 		}
 	}
 
@@ -1422,10 +1427,9 @@ protected:
 			if (watched == qApp) {
 				const auto state = QGuiApplication::applicationState();
 				if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
-					timer.stop();
-					armed = false;
-					comboPress = nullptr;
-					target.clear();
+					backEaten = false;
+					multiTouchActive = false;
+					cancelLongPress();
 				} else if (state == Qt::ApplicationActive) {
 					scheduleVisibleDialogRefit();
 					QTimer::singleShot(0, this, [this] {
@@ -1436,40 +1440,38 @@ protected:
 			return false;
 		}
 
-		/* Android 的返回键 = Escape。必须在 isWidgetType() 过滤之前拦截：
+		/* Android 的返回键必须在 isWidgetType() 过滤之前拦截：
 		 * 1) 模态对话框（OBSBasicSettings / NameDialog / QMessageBox 等）打开而 Qt 的
 		 *    focusWindow 仍指向主窗 QWidgetWindow 时，QWidgetWindow::handleKeyEvent 会因
 		 *    modalState() 吞掉事件且不转发给任何 QWidget；
 		 * 2) 非模态对话框（OBSBasicProperties / OBSBasicFilters / OBSBasicTransform 等）在
 		 *    Qt 6.12.1 下常因主窗触摸产生的延迟 windowFocusChanged 丢失 focusWindow，或其内部
 		 *    原生子 QWindow（OBSQTDisplay 预览）接收按键而未直接命中顶层 QWidgetWindow。
-		 * 统一在此按优先级定位当前前景对话框并转派 Key_Escape，避免 Key_Back 漏给 Activity 退回后台。 */
+		 * 优先处理弹层，再定位前景窗口，避免 Key_Back 漏给 Activity 退回后台。 */
 		if (ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) {
 			auto *ke = static_cast<QKeyEvent *>(ev);
-			if (ke->key() == Qt::Key_Back && !QApplication::activePopupWidget()) {
-				if (ev->type() == QEvent::KeyRelease) {
-					if (backEaten) {
-						backEaten = false;
-						ke->accept();
-						return true;
-					}
-				} else {
-					QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
-					QWidget *top = resolveBackTarget(watched, mainWin);
-					if (top && top != mainWin) {
-						const QByteArray clsName = top->metaObject()->className();
-						const bool wasModal = top->isModal();
-						backEaten = true;
-						ke->accept();
-						QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-						QApplication::sendEvent(top, &esc);
-						blog(LOG_DEBUG,
-						     "AndroidInputFilter: Back 键转换为 Escape 发送至 %s（modal=%d，accepted=%d）",
-						     clsName.constData(), (int)wasModal, (int)esc.isAccepted());
-						return true;
-					}
-				}
+			if (ke->key() == Qt::Key_Back)
+				return handleBackKey(watched, ke);
+		}
+
+		/* Cancel long-press arming on any multi-touch sequence (e.g. two-finger pinch-zoom on
+		 * OBSBasicPreview where the anchored finger stays within MOVE_SLOP for >= HOLD_MS).
+		 * Must run before isWidgetType() because QTouchEvent is first delivered to QWidgetWindow. */
+		if (ev->type() == QEvent::TouchBegin || ev->type() == QEvent::TouchUpdate ||
+		    ev->type() == QEvent::TouchEnd || ev->type() == QEvent::TouchCancel) {
+			auto *te = static_cast<QTouchEvent *>(ev);
+			if (ev->type() == QEvent::TouchCancel) {
+				multiTouchActive = false;
+				cancelLongPress();
+			} else if (ev->type() == QEvent::TouchEnd) {
+				multiTouchActive = false;
+			} else if (te->points().size() > 1) {
+				multiTouchActive = true;
+				cancelLongPress();
+			} else if (ev->type() == QEvent::TouchBegin) {
+				multiTouchActive = false;
 			}
+			return false;
 		}
 
 		if (!watched->isWidgetType())
@@ -1477,25 +1479,20 @@ protected:
 
 		switch (ev->type()) {
 		case QEvent::WindowActivate: {
-			if (auto *dlg = qobject_cast<QDialog *>(watched);
-			    dlg && dlg->isWindow() && static_cast<QWidget *>(dlg) != static_cast<OBSApp *>(qApp)->GetMainWindow())
-				recordRecentDialog(dlg);
+			auto *window = static_cast<QWidget *>(watched);
+			if (window->isWindow() && window != static_cast<OBSApp *>(qApp)->GetMainWindow())
+				recordBackWindow(window);
 			break;
 		}
 		case QEvent::WindowDeactivate:
 			if (!obsAndroidShouldCancelOnWindowDeactivate(qobject_cast<QWidget *>(watched)))
 				break;
-			timer.stop();
-			armed = false;
-			comboPress = nullptr;
-			target.clear();
+			multiTouchActive = false;
+			cancelLongPress();
 			break;
-		case QEvent::TouchCancel:
 		case QEvent::UngrabMouse:
-			timer.stop();
-			armed = false;
-			comboPress = nullptr;
-			target.clear();
+			multiTouchActive = false;
+			cancelLongPress();
 			break;
 		case QEvent::Polish: {
 			auto *pw = qobject_cast<QWidget *>(watched);
@@ -1566,12 +1563,10 @@ protected:
 			}
 			if (!pw->isWindow() || pw == static_cast<OBSApp *>(qApp)->GetMainWindow())
 				break;
-			if (auto *dlg = qobject_cast<QDialog *>(pw)) {
-				if (ev->type() == QEvent::Show)
-					recordRecentDialog(dlg);
-				else if (ev->type() == QEvent::Hide || ev->type() == QEvent::Close)
-					forgetRecentDialog(dlg);
-			}
+			if (ev->type() == QEvent::Show)
+				recordBackWindow(pw);
+			else if (ev->type() == QEvent::Hide)
+				recentBackWindows.removeAll(pw);
 			const Qt::WindowFlags flags = pw->windowFlags();
 			const QRect geo = pw->geometry();
 			const char *kind = ev->type() == QEvent::Show
@@ -1660,6 +1655,8 @@ protected:
 		}
 		case QEvent::Gesture: {
 			QGestureEvent *ge = static_cast<QGestureEvent *>(ev);
+			if (ge->gesture(Qt::PinchGesture))
+				cancelLongPress();
 			if (QGesture *g = ge->gesture(Qt::TapAndHoldGesture))
 				obsAndroidDisplayLog("P8-G tapandhold state=%d recv=%s accepted=%d", (int)g->state(),
 						       watched->metaObject()->className(), int(ev->isAccepted()));
@@ -1674,7 +1671,8 @@ protected:
 					     int(qobject_cast<QComboBox *>(pw) != nullptr),
 					     pw->window() ? pw->window()->metaObject()->className() : "?");
 			QMouseEvent *me = static_cast<QMouseEvent *>(ev);
-			if (me->button() != Qt::LeftButton || me->source() == Qt::MouseEventNotSynthesized)
+			if (me->button() != Qt::LeftButton || me->source() == Qt::MouseEventNotSynthesized ||
+			    multiTouchActive)
 				break;
 			/* 组合框弹层：Qt 会在按下时自己建弹层，但这发松手送到的是主窗的 widget，不是刚建出来的
 			 * 弹层，`QComboBoxPrivateContainer::eventFilter` 对落在弹层外的 MouseButtonRelease
@@ -1765,6 +1763,14 @@ private:
 	static constexpr int HOLD_MS = 500;
 	static constexpr int MOVE_SLOP = 24;
 
+	void cancelLongPress()
+	{
+		timer.stop();
+		armed = false;
+		comboPress = nullptr;
+		target.clear();
+	}
+
 	bool showLongPressMenu()
 	{
 		QPointer<QWidget> pressedWidget = target;
@@ -1832,6 +1838,27 @@ private:
 		}
 	}
 
+	// QtWindow posts focus changes for each touch, including the release that follows
+	// opening a submenu. A late parent focus moves it above the child in Qt's popup
+	// stack, so the next tap on the child is treated as an outside press. Recheck
+	// after the focus transition, when closing menus have finished hiding.
+	void restoreSubmenuFocus(QWindow *newFocus)
+	{
+		auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+		if (!menu || !newFocus || menu->windowHandle() != newFocus ||
+		    QGuiApplication::focusWindow() != newFocus ||
+		    QGuiApplication::applicationState() != Qt::ApplicationActive)
+			return;
+
+		QAction *action = menu->activeAction();
+		QMenu *child = action ? action->menu() : nullptr;
+		if (!child || !child->isVisible())
+			return;
+		QWindow *popup = child->windowHandle();
+		if (popup && popup->isVisible() && popup->transientParent() == newFocus)
+			popup->requestActivate();
+	}
+
 	void restoreModalFocusIfStolen(QWindow *newFocus)
 	{
 		if (restoringModalFocus)
@@ -1886,23 +1913,86 @@ private:
 		modal->activateWindow();
 	}
 
-	void recordRecentDialog(QDialog *dlg)
+	static bool isBackWindow(QWidget *window)
 	{
-		if (!dlg)
-			return;
-		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
-			if (!recentDialogs.at(i) || recentDialogs.at(i) == dlg)
-				recentDialogs.removeAt(i);
-		}
-		recentDialogs.append(dlg);
+		if (auto *projector = qobject_cast<OBSProjector *>(window))
+			return !projector->IsAndroidExternalDisplay();
+		return qobject_cast<QDialog *>(window) || qobject_cast<OBSBasicStats *>(window);
 	}
 
-	void forgetRecentDialog(QDialog *dlg)
+	void recordBackWindow(QWidget *window)
 	{
-		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
-			if (!recentDialogs.at(i) || recentDialogs.at(i) == dlg)
-				recentDialogs.removeAt(i);
+		if (!isBackWindow(window))
+			return;
+		recentBackWindows.removeIf([window](const QPointer<QWidget> &w) { return !w || w == window; });
+		recentBackWindows.append(window);
+	}
+
+	bool handleBackKey(QObject *watched, QKeyEvent *key)
+	{
+		// A closing popup can move focus before the release. Consume the whole
+		// sequence so a held Back key cannot dismiss the next layer as well.
+		if (key->type() == QEvent::KeyRelease || key->isAutoRepeat()) {
+			if (!backEaten)
+				return false;
+			if (!key->isAutoRepeat())
+				backEaten = false;
+			key->accept();
+			return true;
 		}
+
+		backEaten = false;
+		QWidget *top = QApplication::activePopupWidget();
+		QComboBox *combo = comboBoxForPopup(top);
+		if (top) {
+			// Leave custom popups (e.g. completers) to their own key handlers.
+			if (!combo && !qobject_cast<QMenu *>(top))
+				return false;
+		} else {
+			QWidget *mainWin = static_cast<OBSApp *>(qApp)->GetMainWindow();
+			top = resolveBackTarget(watched, mainWin);
+			if (!top || top == mainWin)
+				return false;
+		}
+
+		backEaten = true;
+		key->accept();
+		/* Qt 6.12.1 delivers Key_Back from the Android UI thread via BlockingQueuedConnection.
+		 * Dispatch the dismiss action asynchronously so any nested modal exec() (e.g.
+		 * OBSBasicSettings::QueryChanges() / OBSBasicProperties::ConfirmQuit() QMessageBox)
+		 * cannot deadlock the blocked Android UI thread and trigger an ANR. */
+		if (combo) {
+			QPointer<QComboBox> safeCombo(combo);
+			QMetaObject::invokeMethod(
+				combo,
+				[safeCombo] {
+					if (safeCombo)
+						safeCombo->hidePopup();
+				},
+				Qt::QueuedConnection);
+		} else if (qobject_cast<OBSBasicStats *>(top) || qobject_cast<OBSProjector *>(top)) {
+			// Stats is a QFrame. A projector's Escape shortcut requires keyboard focus.
+			QPointer<QWidget> safeTop(top);
+			QMetaObject::invokeMethod(
+				top,
+				[safeTop] {
+					if (safeTop && safeTop->isVisible())
+						safeTop->close();
+				},
+				Qt::QueuedConnection);
+		} else {
+			QPointer<QWidget> safeTop(top);
+			QMetaObject::invokeMethod(
+				top,
+				[safeTop] {
+					if (!safeTop || !safeTop->isVisible())
+						return;
+					QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+					QApplication::sendEvent(safeTop, &esc);
+				},
+				Qt::QueuedConnection);
+		}
+		return true;
 	}
 
 	QWidget *resolveBackTarget(QObject *watched, QWidget *mainWin)
@@ -1935,28 +2025,26 @@ private:
 		    active && active->isVisible() && active != mainWin && !qobject_cast<QDockWidget *>(active))
 			return active;
 
-		/* 4. Fallback when Qt 6.12.1 delayed touch focus stole focusWindow() back to mainWin
-		 *    while a non-modal QDialog (e.g. OBSBasicProperties / OBSBasicFilters) is visible. */
-		for (qsizetype i = recentDialogs.size() - 1; i >= 0; --i) {
-			QDialog *dlg = recentDialogs.at(i);
-			if (!dlg) {
-				recentDialogs.removeAt(i);
-				continue;
-			}
-			if (dlg->isWindow() && dlg->isVisible() && !dlg->isMinimized() && dlg != mainWin)
-				return dlg;
+		/* 4. A touch on the main window can leave a non-modal window visible but unfocused.
+		 * Prefer the most recently shown or activated one, including non-QDialog windows. */
+		auto eligible = [mainWin](QWidget *w) {
+			return w && w != mainWin && w->isWindow() && w->isVisible() && !w->isMinimized() &&
+			       isBackWindow(w);
+		};
+		for (auto it = recentBackWindows.crbegin(); it != recentBackWindows.crend(); ++it) {
+			if (eligible(*it))
+				return *it;
 		}
 		for (QWidget *tlw : QApplication::topLevelWidgets()) {
-			auto *dlg = qobject_cast<QDialog *>(tlw);
-			if (dlg && dlg->isWindow() && dlg->isVisible() && !dlg->isMinimized() && dlg != mainWin)
-				return dlg;
+			if (eligible(tlw))
+				return tlw;
 		}
 		return nullptr;
 	}
 
 	QTimer timer{this};
 	QTimer refitTimer{this};
-	QList<QPointer<QDialog>> recentDialogs;
+	QList<QPointer<QWidget>> recentBackWindows;
 	QPointer<QScreen> observedScreen;
 	QMetaObject::Connection screenAvailConn;
 	QMetaObject::Connection screenGeoConn;
@@ -1964,6 +2052,7 @@ private:
 	QPointer<QWidget> target;
 	QPoint pressGlobal;
 	bool armed = false;
+	bool multiTouchActive = false;
 	bool restoringModalFocus = false;
 	bool *longPressMenuShown = nullptr;
 	bool backEaten = false;
