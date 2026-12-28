@@ -1,0 +1,261 @@
+diff --git a/src/android/jar/src/org/qtproject/qt/android/QtAccessibilityDelegate.java b/src/android/jar/src/org/qtproject/qt/android/QtAccessibilityDelegate.java
+index d559863..f1c3fd9 100644
+--- a/src/android/jar/src/org/qtproject/qt/android/QtAccessibilityDelegate.java
++++ b/src/android/jar/src/org/qtproject/qt/android/QtAccessibilityDelegate.java
+@@ -4,9 +4,13 @@
+ 
+ package org.qtproject.qt.android;
+ 
++import android.accessibilityservice.AccessibilityServiceInfo;
+ import android.graphics.Rect;
+ import android.os.Build;
+ import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
+ import android.system.Os;
+ import android.text.SpannableString;
+ import android.text.Spanned;
+@@ -22,6 +26,9 @@ import android.view.accessibility.AccessibilityManager;
+ import android.view.accessibility.AccessibilityNodeInfo;
+ import android.view.accessibility.AccessibilityNodeInfo.CollectionInfo;
+ import android.view.accessibility.AccessibilityNodeProvider;
++import java.util.ArrayList;
++import java.util.LinkedHashSet;
++import java.util.List;
+ import java.util.Locale;
+ 
+ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+@@ -49,6 +56,99 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+     private int m_oldOffsetX = 0;
+     private int m_oldOffsetY = 0;
+ 
++    private static final long RECURRING_A11Y_EVENT_INTERVAL_MS = 100L;
++    private static final long SUBSCRIBED_EVENTS_REFRESH_MS = 2000L;
++    private static final int MAX_PENDING_INVALIDATIONS = 16;
++
++    private final Handler m_a11yHandler = new Handler(Looper.getMainLooper());
++    private volatile int m_subscribedEventTypes = 0;
++    private volatile boolean m_touchExplorationEnabled = false;
++    private volatile long m_subscribedEventsCheckedMs = 0L;
++    private final LinkedHashSet<Integer> m_pendingInvalidations = new LinkedHashSet<>();
++    private boolean m_invalidationFlushScheduled = false;
++    private int m_pendingScrollViewId = INVALID_ID;
++    private boolean m_scrollFlushScheduled = false;
++
++    private final Runnable m_flushInvalidations = new Runnable() {
++        @Override
++        public void run() {
++            m_invalidationFlushScheduled = false;
++            if (m_pendingInvalidations.isEmpty())
++                return;
++            if (!isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) {
++                m_pendingInvalidations.clear();
++                return;
++            }
++            final ArrayList<Integer> batch = new ArrayList<>(m_pendingInvalidations);
++            m_pendingInvalidations.clear();
++            for (Integer id : batch) {
++                dispatchInvalidateVirtualViewId(id);
++            }
++        }
++    };
++
++    private final Runnable m_flushScrollEvent = new Runnable() {
++        @Override
++        public void run() {
++            m_scrollFlushScheduled = false;
++            final int viewId = m_pendingScrollViewId;
++            m_pendingScrollViewId = INVALID_ID;
++            if (viewId != INVALID_ID && isEventTypeObserved(AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
++                sendEventForVirtualViewId(viewId, AccessibilityEvent.TYPE_VIEW_SCROLLED);
++            }
++        }
++    };
++
++    private void refreshSubscribedEventTypesOnUi()
++    {
++        if (m_manager == null || !m_manager.isEnabled()) {
++            m_subscribedEventTypes = 0;
++            m_touchExplorationEnabled = false;
++            m_subscribedEventsCheckedMs = SystemClock.uptimeMillis();
++            return;
++        }
++        m_touchExplorationEnabled = m_manager.isTouchExplorationEnabled();
++        int mask = 0;
++        try {
++            final List<AccessibilityServiceInfo> services =
++                    m_manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
++            if (services != null) {
++                for (AccessibilityServiceInfo info : services) {
++                    if (info != null)
++                        mask |= info.eventTypes;
++                }
++            }
++        } catch (Throwable ignored) {
++            mask = AccessibilityEvent.TYPES_ALL_MASK;
++        }
++        m_subscribedEventTypes = mask;
++        m_subscribedEventsCheckedMs = SystemClock.uptimeMillis();
++    }
++
++    private boolean isEventTypeObserved(int eventType)
++    {
++        if (m_manager == null || !m_manager.isEnabled())
++            return false;
++        if (m_touchExplorationEnabled)
++            return true;
++        final long now = SystemClock.uptimeMillis();
++        if (now - m_subscribedEventsCheckedMs >= SUBSCRIBED_EVENTS_REFRESH_MS) {
++            m_subscribedEventsCheckedMs = now;
++            m_a11yHandler.post(this::refreshSubscribedEventTypesOnUi);
++        }
++        return (m_subscribedEventTypes & eventType) != 0;
++    }
++
++    private void clearPendingCallbacksOnUi()
++    {
++        m_a11yHandler.removeCallbacks(m_flushInvalidations);
++        m_a11yHandler.removeCallbacks(m_flushScrollEvent);
++        m_pendingInvalidations.clear();
++        m_invalidationFlushScheduled = false;
++        m_pendingScrollViewId = INVALID_ID;
++        m_scrollFlushScheduled = false;
++    }
++
+     private class HoverEventListener implements View.OnHoverListener
+     {
+         @Override
+@@ -77,6 +177,8 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+             AccessibilityManagerListener accServiceListener = new AccessibilityManagerListener();
+             if (!m_manager.addAccessibilityStateChangeListener(accServiceListener))
+                 Log.w("Qt A11y", "Could not register a11y state change listener");
++            m_manager.addTouchExplorationStateChangeListener(enabled -> m_touchExplorationEnabled = enabled);
++            refreshSubscribedEventTypesOnUi();
+             if (m_manager.isEnabled())
+                 accServiceListener.onAccessibilityStateChanged(true);
+         }
+@@ -95,7 +197,9 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+             if (isA11yOff != null && (isA11yOff.equalsIgnoreCase("true") || isA11yOff.equals("1")))
+                 return;
+ 
++            refreshSubscribedEventTypesOnUi();
+             if (!enabled) {
++                clearPendingCallbacksOnUi();
+                 if (m_view != null) {
+                     m_layout.removeView(m_view);
+                     m_view = null;
+@@ -180,8 +284,15 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     void notifyScrolledEvent(int viewId)
+     {
+-        QtNative.runAction(() -> sendEventForVirtualViewId(viewId,
+-                AccessibilityEvent.TYPE_VIEW_SCROLLED));
++        if (!isEventTypeObserved(AccessibilityEvent.TYPE_VIEW_SCROLLED))
++            return;
++        QtNative.runAction(() -> {
++            m_pendingScrollViewId = viewId;
++            if (!m_scrollFlushScheduled) {
++                m_scrollFlushScheduled = true;
++                m_a11yHandler.postDelayed(m_flushScrollEvent, RECURRING_A11Y_EVENT_INTERVAL_MS);
++            }
++        });
+     }
+ 
+     void notifyLocationChange(int viewId)
+@@ -194,6 +305,9 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     void notifyObjectHide(int viewId, int parentId)
+     {
++        if (m_focusedVirtualViewId != viewId
++                && !isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
++            return;
+         QtNative.runAction(() -> {
+             // If the object had accessibility focus, we need to clear it.
+             // Note: This code is mostly copied from
+@@ -213,6 +327,8 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     void notifyObjectShow(int parentId)
+     {
++        if (!isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
++            return;
+         QtNative.runAction(() -> {
+             // When the object is shown, we need to notify its parent about
+             // content change, not the shown object itself
+@@ -234,6 +350,9 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     void notifyObjectDestroyed(int viewId, int parentId)
+     {
++        if (m_focusedVirtualViewId != viewId
++                && !isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
++            return;
+         QtNative.runAction(() -> {
+             if (m_view != null && m_focusedVirtualViewId == viewId) {
+                 m_focusedVirtualViewId = INVALID_ID;
+@@ -247,6 +366,8 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     void notifyObjectCreated(int parentId)
+     {
++        if (!isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
++            return;
+         QtNative.runAction(() -> {
+             invalidateVirtualViewId(parentId);
+         });
+@@ -259,7 +380,7 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     private void notifyContentChanged(int viewId, int contentChangeType)
+     {
+-        if (m_manager == null)
++        if (!isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
+             return;
+ 
+         QtNative.runAction(() -> {
+@@ -401,6 +522,19 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+     }
+ 
+     void invalidateVirtualViewId(int virtualViewId)
++    {
++        if (virtualViewId == INVALID_ID
++                || !isEventTypeObserved(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED))
++            return;
++        if (m_pendingInvalidations.size() < MAX_PENDING_INVALIDATIONS)
++            m_pendingInvalidations.add(virtualViewId);
++        if (!m_invalidationFlushScheduled) {
++            m_invalidationFlushScheduled = true;
++            m_a11yHandler.postDelayed(m_flushInvalidations, RECURRING_A11Y_EVENT_INTERVAL_MS);
++        }
++    }
++
++    private void dispatchInvalidateVirtualViewId(int virtualViewId)
+     {
+         final AccessibilityEvent event = getEventForVirtualViewId(virtualViewId,
+                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+@@ -426,8 +560,9 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+ 
+     private AccessibilityEvent getEventForVirtualViewId(int virtualViewId, int eventType)
+     {
+-        final boolean isManagerEnabled = m_manager != null && m_manager.isEnabled();
+-        if (m_view == null || !isManagerEnabled || (virtualViewId == INVALID_ID)) {
++        if (!isEventTypeObserved(eventType))
++            return null;
++        if (m_view == null || (virtualViewId == INVALID_ID)) {
+             Log.w(TAG, "getEventForVirtualViewId for invalid view");
+             return null;
+         }
+@@ -435,10 +570,15 @@ class QtAccessibilityDelegate extends View.AccessibilityDelegate
+         if (m_layout == null || m_layout.getChildCount() == 0)
+             return null;
+ 
++        final AccessibilityNodeInfo node = getNodeForVirtualViewId(virtualViewId);
++        if (node.getClassName() == null && TextUtils.isEmpty(node.getText())
++                && TextUtils.isEmpty(node.getContentDescription()))
++            return null;
++
+         final AccessibilityEvent event = obtainAccessibilityEvent(eventType);
+ 
+         event.setEnabled(true);
+-        event.setClassName(getNodeForVirtualViewId(virtualViewId).getClassName());
++        event.setClassName(node.getClassName());
+ 
+         String description = QtNativeAccessibility.descriptionForAccessibleObject(virtualViewId);
+         event.setContentDescription(addLocaleSpan(virtualViewId, description));

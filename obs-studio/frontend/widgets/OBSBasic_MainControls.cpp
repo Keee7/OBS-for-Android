@@ -781,6 +781,10 @@ void OBSBasic::on_stats_triggered()
 	});
 #endif
 	statsDlg->show();
+#ifdef __ANDROID__
+	if (statsDlg->windowHandle() && windowHandle())
+		statsDlg->windowHandle()->setTransientParent(windowHandle());
+#endif
 	stats = statsDlg;
 }
 

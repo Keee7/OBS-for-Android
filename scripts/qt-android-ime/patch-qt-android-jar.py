@@ -17,6 +17,7 @@ import zipfile
 PATCH_DIR = Path(__file__).resolve().parent
 JAVA_REL_DIR = Path('src/android/jar/src/org/qtproject/qt/android')
 JAVA_PATCHES = (
+    ('QtAccessibilityDelegate.java', PATCH_DIR / 'qt-6.12.1-accessibility-delegate.patch'),
     ('QtActivityDelegate.java', PATCH_DIR / 'qt-6.12.1-activity-delegate.patch'),
     ('QtInputDelegate.java', PATCH_DIR / 'qt-6.12.1-ime.patch'),
     ('QtRootLayout.java', PATCH_DIR / 'qt-6.12.1-root-layout.patch'),
@@ -26,6 +27,7 @@ JAVA_PATCHES = (
 )
 QT_VERSION = '6.12.1'
 ORIGINAL_CLASS_HASHES = {
+    'org/qtproject/qt/android/QtAccessibilityDelegate.class': '339c32fa531a7b65e52ac0bbca41544819330d05a4b60fd0d9511dcaace72ebb',
     'org/qtproject/qt/android/QtActivityDelegate.class': '3d3e3932db6b8bab735c735f896cc4c9d62bf45377132414ec7f348c42d96c2d',
     'org/qtproject/qt/android/QtWindow.class': '6325b648e6364b524455adb1932ff995ba7471a03daf0097e7a774e0b0af5a23',
     'org/qtproject/qt/android/QtInputDelegate.class': '9927ee326c4065db977ed74e4e23ae38e16f45c9b83fd3fa303768c773f7f067',

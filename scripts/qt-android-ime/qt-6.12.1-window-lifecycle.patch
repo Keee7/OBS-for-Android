@@ -1,5 +1,5 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtWindow.java b/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
-index 0fdba9f..a16cffd 100644
+index 0fdba9f..fa7fbf1 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtWindow.java
 @@ -41,6 +41,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
@@ -50,7 +50,7 @@ index 0fdba9f..a16cffd 100644
  
          QtInputDelegate.sendTouchEvent(event, getId());
          if (m_gestureDetector != null)
-@@ -357,6 +361,12 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+@@ -357,6 +361,16 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
      @Override
      protected void onDetachedFromWindow()
      {
@@ -60,10 +60,14 @@ index 0fdba9f..a16cffd 100644
 +                observer.removeOnPreDrawListener(m_safeMarginsPreDrawListener);
 +            m_safeMarginsPreDrawListener = null;
 +        }
++        synchronized (this) {
++            m_updatePosted = false;
++        }
++        removeCallbacks(m_applyUpdate);
          QtDragManager.getInstance().onSourceWindowDetached(this);
          setOnDragListener(null);
          super.onDetachedFromWindow();
-@@ -365,8 +375,14 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+@@ -365,14 +379,21 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
      @UsedFromNativeCode
      void removeWindow()
      {
@@ -80,19 +84,58 @@ index 0fdba9f..a16cffd 100644
      }
  
      // Qt's latest values, applied together once per UI thread turn, so the
-@@ -404,6 +420,8 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     // view system never lays out an intermediate state. Guarded by this.
+     private int m_x, m_y, m_width, m_height;
+     private boolean m_visible;
++    private boolean m_updatePosted;
+     private boolean m_needsSurface, m_surfaceOnTop, m_surfaceOpaque;
+     private int m_surfaceContainerType;
+     private final Runnable m_applyUpdate = this::applyUpdate;
+@@ -391,15 +412,18 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+     @UsedFromNativeCode
+     void updateWindow(int x, int y, int width, int height, boolean visible)
+     {
++        final boolean shouldPost;
+         synchronized (this) {
+             m_x = x;
+             m_y = y;
+             m_width = width;
+             m_height = height;
+             m_visible = visible;
++            shouldPost = !m_updatePosted;
++            m_updatePosted = true;
+         }
+-        removeCallbacks(m_applyUpdate);
+-        post(m_applyUpdate);
++        if (shouldPost)
++            post(m_applyUpdate);
+     }
  
      private void applyUpdate()
-     {
-+        if (m_nativeSurfaceRetired)
-+            return;
+@@ -407,6 +431,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
          final int x, y, width, height, containerType;
          final boolean visible, needsSurface, onTop, isOpaque;
          synchronized (this) {
-@@ -460,6 +478,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
++            m_updatePosted = false;
+             x = m_x;
+             y = m_y;
+             width = m_width;
+@@ -417,6 +442,8 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
+             isOpaque = m_surfaceOpaque;
+             containerType = m_surfaceContainerType;
+         }
++        if (m_nativeSurfaceRetired)
++            return;
+         if (getContext() instanceof QtActivityBase && !hasLayoutGeometry(x, y, width, height))
+             setLayoutParams(new QtLayout.LayoutParams(width, height, x, y));
+         // Added after the geometry, so the first Surface has the final size.
+@@ -460,6 +487,10 @@ class QtWindow extends QtLayout implements QtSurfaceInterface
      {
          // Native teardown precedes this action, including delayed callbacks.
          m_nativeSurfaceRetired = true;
++        synchronized (this) {
++            m_updatePosted = false;
++        }
 +        removeCallbacks(m_applyUpdate);
          Throwable removalFailure = null;
          try {

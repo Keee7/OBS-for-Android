@@ -98,7 +98,7 @@ index eab1265..272643b 100644
  
      QPlatformFontDatabase *fontDatabase() const override;
 diff --git a/src/plugins/platforms/android/qandroidplatformscreen.cpp b/src/plugins/platforms/android/qandroidplatformscreen.cpp
-index 4375af5..5c09261 100644
+index 76ea4e8..3063fe4 100644
 --- a/src/plugins/platforms/android/qandroidplatformscreen.cpp
 +++ b/src/plugins/platforms/android/qandroidplatformscreen.cpp
 @@ -23,6 +23,7 @@
@@ -109,7 +109,7 @@ index 4375af5..5c09261 100644
  #include <QtGui/private/qwindow_p.h>
  #include <QtGui/private/qmath_p.h>
  #include <vector>
-@@ -265,6 +266,79 @@ void QAndroidPlatformScreen::setRefreshRate(qreal refreshRate)
+@@ -286,6 +287,79 @@ void QAndroidPlatformScreen::setRefreshRate(qreal refreshRate)
      QWindowSystemInterface::handleScreenRefreshRateChange(QPlatformScreen::screen(), refreshRate);
  }
  

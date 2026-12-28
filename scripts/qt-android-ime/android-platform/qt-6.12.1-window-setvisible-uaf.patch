@@ -24,7 +24,7 @@ index 6dfc10c..93fd16e 100644
  
  QAndroidPlatformClipboard::QAndroidPlatformClipboard()
 diff --git a/src/plugins/platforms/android/qandroidplatformscreen.cpp b/src/plugins/platforms/android/qandroidplatformscreen.cpp
-index 561de52..4375af5 100644
+index 561de52..76ea4e8 100644
 --- a/src/plugins/platforms/android/qandroidplatformscreen.cpp
 +++ b/src/plugins/platforms/android/qandroidplatformscreen.cpp
 @@ -20,6 +20,7 @@
@@ -35,25 +35,51 @@ index 561de52..4375af5 100644
  #include <QtGui/QGuiApplication>
  #include <QtGui/QWindow>
  #include <QtGui/private/qwindow_p.h>
-@@ -193,6 +194,17 @@ void QAndroidPlatformScreen::raise(QAndroidPlatformWindow *window)
+@@ -188,11 +189,43 @@ void QAndroidPlatformScreen::removeWindow(QAndroidPlatformWindow *window)
+     topVisibleWindowChanged();
+ }
+ 
++static bool isTransientDescendantOf(const QWindow *candidate, const QWindow *ancestor)
++{
++    const QWindow *tp = candidate ? candidate->transientParent() : nullptr;
++    for (int depth = 0; tp && depth < 8; ++depth, tp = tp->transientParent()) {
++        if (tp == ancestor)
++            return true;
++    }
++    return false;
++}
++
+ void QAndroidPlatformScreen::raise(QAndroidPlatformWindow *window)
+ {
      int index = m_windowStack.indexOf(window);
      if (index < 0)
          return;
-+    // Never raise a non-popup window above visible Qt::Popup windows, otherwise
-+    // popups become visually buried while still holding Qt's popup input grab.
-+    if (window->window()->type() != Qt::Popup) {
-+        for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
-+            if (w == window)
-+                break;
-+            if (w && w->window() && w->window()->isVisible()
-+                    && w->window()->type() == Qt::Popup)
-+                return;
-+        }
++    QWindow *target = window->window();
++    const bool targetIsPopup = (target->type() == Qt::Popup);
++    const bool targetStaysOnTop = target->flags().testFlag(Qt::WindowStaysOnTopHint);
++    const bool targetIsModal = (target->modality() != Qt::NonModal);
++    for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
++        if (w == window)
++            break;
++        QWindow *above = w ? w->window() : nullptr;
++        if (!above || !above->isVisible())
++            continue;
++        // 1) Never raise a non-popup window above visible Qt::Popup menus.
++        if (!targetIsPopup && above->type() == Qt::Popup)
++            return;
++        // 2) Never raise a parent window above its own visible transient child
++        //    (e.g. main window above floating Multiview, Stats, or dialogs).
++        if (isTransientDescendantOf(above, target))
++            return;
++        // 3) Never raise a non-modal normal window above a visible StaysOnTop window.
++        if (!targetIsPopup && !targetIsModal && !targetStaysOnTop
++                && above->flags().testFlag(Qt::WindowStaysOnTopHint))
++            return;
 +    }
      if (index > 0) {
          m_windowStack.move(index, 0);
  
-@@ -284,8 +296,19 @@ void QAndroidPlatformScreen::setAvailableGeometry(const QRect &rect)
+@@ -284,8 +317,19 @@ void QAndroidPlatformScreen::setAvailableGeometry(const QRect &rect)
  
  void QAndroidPlatformScreen::applicationStateChanged(Qt::ApplicationState state)
  {
