@@ -2,7 +2,13 @@
 
 Highlights compiled from major repository releases and commit milestones (full history on [GitHub Commits](https://github.com/Keee7/OBS-for-Android/commits/main) and [Releases](https://github.com/Keee7/OBS-for-Android/releases)).
 
-## v0.5.0 (Current Release)
+## v0.5.1 (Current Release)
+
+* **Qt 6.12.1 Window Lifecycle, Insets & Runtime DPI Hardening**: Fixed re-entrancy races in Qt 6.12.1 Android QPA window visibility, surface callbacks, and clipboard teardown, cleaned up leaked child `QtWindow` views/listeners, preserved edge-to-edge `Expanded` mode when floating windows appear, shared a single `WindowInsetsAnimation.Callback` across IME and safe-area listeners, and added GUI-thread runtime display density (DPI/DPR) synchronization to eliminate post-density-switch shrinking, corruption, and stale safe-area margins.
+* **Multiview Submenus, Back-Key Deadlock & Landscape Dock Fixes**: Fixed nested submenu touch targeting, focus restoration, and step-by-step Back dismissal, queued Back-key dispatch to prevent Qt 6.12.1 modal confirmation dialog deadlocks in Settings/Properties, fixed Android projector safe-area edge-to-edge fullscreen and sizing, prevented 180-degree reverse-landscape dock width collapse, and eliminated invisible buried-menu ghost clicks across phone/tablet layout switches.
+* **Build & Example Cleanup**: Removed the redundant sample tint filter plugin example and updated CI packaging scripts and plugin docs accordingly.
+
+## v0.5.0
 
 * **Third-Party Native Plugin Ecosystem & Standalone Plugin SDK**: Added full `.obsplugin` third-party plugin support for both `pure-c` core and `qt-ui` interface plugins, featuring in-app **Browse** (online directory) and **Updates** tabs with mandatory SHA-256 HTTPS verification, local import and direct file open, version rollback, preserved disabled states, automatic startup crash recovery (LKG rollback and Safe Mode fallback), and automatic right-panel tabification for plugin docks on phones; GitHub Releases now ship `OBS-Android-plugin-sdk-arm64-v8a.tar.gz`.
 * **Built-in Camera 10-bit HDR Capture & HDR Canvas SDR Scaling**: Added Android 13+ 10-bit HDR capture for Camera2 alongside SDR brightness scaling on HDR canvases.
