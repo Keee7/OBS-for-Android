@@ -388,6 +388,13 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->replayWhileStreaming, CHECK_CHANGED,  GENERAL_CHANGED);
 	HookWidget(ui->keepReplayStreamStops,CHECK_CHANGED,  GENERAL_CHANGED);
 #ifdef __ANDROID__
+	androidUiRefreshRate = new QComboBox(ui->groupBox_15);
+	androidUiRefreshRate->setObjectName(QStringLiteral("androidUiRefreshRate"));
+	if (ui->formLayout_32) {
+		ui->formLayout_32->addRow(QTStr("Basic.Settings.General.AndroidUiRefreshRate"), androidUiRefreshRate);
+	}
+	HookWidget(androidUiRefreshRate, COMBO_CHANGED, GENERAL_CHANGED);
+
 	keepScreenOnDuringCapture =
 		new QCheckBox(QTStr("Basic.Settings.General.KeepScreenOnDuringCapture"), ui->groupBox_16);
 	keepScreenOnDuringCapture->setObjectName(QStringLiteral("keepScreenOnDuringCapture"));
@@ -1700,6 +1707,7 @@ void OBSBasicSettings::LoadGeneralSettings()
 	if (androidUiRefreshRate) {
 		androidUiRefreshRate->clear();
 		androidUiRefreshRate->addItem(QTStr("Basic.Settings.General.AndroidUiRefreshRate.Auto"), 0);
+		androidUiRefreshRate->addItem(QTStr("Basic.Settings.General.AndroidUiRefreshRate.Highest"), -1);
 		for (int hz : obsAndroidSupportedRefreshRates()) {
 			androidUiRefreshRate->addItem(QStringLiteral("%1 Hz").arg(hz), hz);
 		}

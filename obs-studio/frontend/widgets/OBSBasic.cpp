@@ -256,12 +256,21 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	connect(this, &OBSBasic::ReplayBufStopped, this, syncKeepAlive, Qt::DirectConnection);
 	obsAndroidKeepAliveSetAppForeground(QGuiApplication::applicationState() == Qt::ApplicationActive);
 	obsAndroidAttachRefreshRateReprobe(this);
+	auto applySavedUiRefreshRate = [] {
+		const int savedHz = static_cast<int>(
+			config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate"));
+		if (savedHz != 0)
+			obsAndroidSetPreferredRefreshRate(savedHz);
+	};
+	if (QGuiApplication::applicationState() == Qt::ApplicationActive)
+		applySavedUiRefreshRate();
 	connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
-		[this, syncPreviewVisibility](Qt::ApplicationState state) {
+		[this, syncPreviewVisibility, applySavedUiRefreshRate](Qt::ApplicationState state) {
 			const bool active = (state == Qt::ApplicationActive);
 			obsAndroidKeepAliveSetAppForeground(active);
 			syncPreviewVisibility();
 			if (active) {
+				applySavedUiRefreshRate();
 				obs_display_request_android_vsync_reprobe(nullptr);
 				SyncAndroidKeepAlive(true);
 			}

@@ -60,7 +60,8 @@ CLASSES = (b'Lcom/obsproject/studio/ObsCodecCapabilities;', b'Lcom/obsproject/st
            b'Lcom/obsproject/studio/ObsStreamTileService;', b'Lcom/obsproject/studio/ObsReplayTileService;',
            b'Lcom/obsproject/studio/ObsFloatingTileService;', b'Lcom/obsproject/studio/ObsShortcutDispatchActivity;',
            b'Lcom/obsproject/studio/ObsNdiHost;', b'Lcom/obsproject/studio/ObsNdiRuntimeInstaller;',
-           b'Lcom/obsproject/studio/ObsPluginInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;')
+           b'Lcom/obsproject/studio/ObsPluginInstaller;', b'Lcom/obsproject/studio/ObsUsbAudioMatcher;',
+           b'Lcom/obsproject/studio/ObsUiVsyncDriver;')
 QUICK_CONTROL_DEX_SYMBOLS = (
     b'nativeOnNotificationAction', b'setNativeActionReady', b'setQuickActionsEnabled',
     b'setAppForeground', b'needsRetry', b'postBackgroundAlert',
@@ -71,6 +72,8 @@ QT_PLATFORM_PATCH_MARKERS = (
     (b'IME call timed out waiting for Qt', 'Qt platform plugin is missing the IME/drag deadlock-protector patch'),
     (b'QAndroidRhiBackingStore: Failed to build graphics pipeline',
      'Qt platform plugin is missing the partial backingstore patch'),
+    (b'OBS-rhi-bs',
+     'Qt platform plugin is missing the zero-copy/scroll backingstore telemetry patch'),
     (b'QAndroidPlatformWindow::setVisible: platform window destroyed during event flush',
      'Qt platform plugin is missing the setVisible re-entrancy UAF patch'),
     (b'setDensity',
@@ -84,8 +87,10 @@ QT_DEX_PATCH_MARKERS = (
     b'setDecorSafeAreaAnimationListener',
     b'setPendingImeAnimationEndListener',
     b'm_safeMarginsPreDrawListener',
+    b'm_updatePosted',
     b'notifyFocusObjectChanged',
     b'safeMimePairCount',
+    b'm_subscribedEventTypes',
 )
 
 

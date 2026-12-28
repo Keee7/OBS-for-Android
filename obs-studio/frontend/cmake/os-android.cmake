@@ -16,6 +16,7 @@ target_sources(
     utility/CrashHandler_Android.cpp
     utility/NativeEventFilter.cpp
     utility/OBSAndroidInput.cpp
+    utility/OBSAndroidVSyncAnimationDriver.cpp
     utility/OBSAndroidMultitrack.cpp
     utility/OBSAndroidPluginStore.cpp
     utility/OBSAndroidPluginValidator.cpp

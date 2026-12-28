@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "OBSAndroidInput.hpp"
+#include "OBSAndroidVSyncAnimationDriver.hpp"
 
 #include <OBSApp.hpp>
 #include <utility/android-window-fit.hpp>
@@ -2064,6 +2065,7 @@ void InstallAndroidAppFilters(QApplication *app)
 {
 	app->installEventFilter(new AndroidInputFilter(app));
 	AndroidTouchScrollGuard::globalSlot() = new AndroidTouchScrollGuard(app);
+	OBSAndroidVSyncAnimationDriver::installForApplication(app);
 }
 
 bool AndroidBeforeAppNotify(QApplication *app, QObject *receiver, QEvent *e, bool &result)
