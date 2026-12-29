@@ -18,6 +18,7 @@ target_sources(
     utility/OBSAndroidInput.cpp
     utility/OBSAndroidScrollCache.cpp
     utility/OBSAndroidUiProfiler.cpp
+    utility/OBSAndroidUpdateCoalescer.cpp
     utility/OBSAndroidVSyncAnimationDriver.cpp
     utility/OBSAndroidMultitrack.cpp
     utility/OBSAndroidPluginStore.cpp
