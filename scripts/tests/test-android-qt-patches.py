@@ -911,7 +911,7 @@ constexpr int kMaxPerRectUploadCount = 12;
 constexpr int kAdjacentMergeGap = 8;
 constexpr int kMaxPreCoalesceRawRects = 128;
 constexpr int kMaxPostAdjacentRects = 48;
-constexpr qint64 kUploadCallOverheadPx = 4096;
+constexpr qint64 kUploadCallOverheadPx = 512;
 
 // --- Exact coalesceDirtyRects() extracted from qt-6.12.1-backingstore.patch ---
 ''' + coalesce_cpp + r'''
@@ -1172,7 +1172,7 @@ int main() {
         check(sumPixels(out) == 20000, "distant diagonal dirty rects must have zero waste");
     }
 
-    // Coalesce 4: Tight horizontal/vertical aligned fragments (low waste <= 4096 px) must merge into 1 rect
+    // Coalesce 4: Tight horizontal/vertical aligned fragments (low waste <= 512 px and <= 50% unionArea) must merge into 1 rect
     {
         QRegion horiz{{{10, 10, 20, 20}, {34, 10, 20, 20}}};
         const QList<QRect> outH = coalesceDirtyRects(horiz, screenBounds, kMaxPerRectUploadCount);
@@ -1187,7 +1187,7 @@ int main() {
         QRegion modGap{{{100, 100, 20, 20}, {135, 100, 20, 20}}};
         const QList<QRect> outM = coalesceDirtyRects(modGap, screenBounds, kMaxPerRectUploadCount);
         check(outM.size() == 1 && outM[0].width() == 55 && outM[0].height() == 20,
-              "moderate-gap fragments with waste <= 4096 px must merge in greedy cost pass");
+              "moderate-gap fragments with waste <= 512 px and <= 50% unionArea must merge in greedy cost pass");
     }
 
     // Coalesce 5: High-coverage dirty rects (>= 85% of bounding box) must collapse to { all }
@@ -1224,6 +1224,30 @@ int main() {
         const QList<QRect> outCont = coalesceDirtyRects(contained, screenBounds, kMaxPerRectUploadCount);
         check(outCont.size() == 1 && sumPixels(outCont) == 40000,
               "contained rect must collapse with zero waste");
+    }
+
+    // Coalesce 8: Separated tiny VolumeMeter rects must stay 2 separate rects with amp == 1.0x
+    {
+        // Two small meter bars separated by 80px (waste = 960 px > 512 px)
+        QRegion vmSmall{{{100, 900, 40, 12}, {220, 900, 30, 12}}};
+        const QList<QRect> outSmall = coalesceDirtyRects(vmSmall, screenBounds, kMaxPerRectUploadCount);
+        check(outSmall.size() == 2, "separated VolumeMeter rects (40x12 + 30x12, gap 80px) must stay 2 rects");
+        check(sumPixels(outSmall) == 40LL * 12 + 30LL * 12,
+              "separated VolumeMeter rects must have zero upload amplification (amp == 1.0x)");
+
+        // Meter bar + peak indicator separated by 120px (waste = 1200 px > 512 px)
+        QRegion vmPeak{{{100, 920, 100, 10}, {320, 920, 12, 10}}};
+        const QList<QRect> outPeak = coalesceDirtyRects(vmPeak, screenBounds, kMaxPerRectUploadCount);
+        check(outPeak.size() == 2, "separated VolumeMeter bar + peak (gap 120px) must stay 2 rects");
+        check(sumPixels(outPeak) == 100LL * 10 + 12LL * 10,
+              "separated VolumeMeter bar + peak must have zero upload amplification (amp == 1.0x)");
+
+        // Two tiny rects with waste <= 512 px (200 px) but > 50% of unionArea (240 px) must not merge
+        QRegion vmTinyRel{{{100, 940, 12, 10}, {132, 940, 12, 10}}};
+        const QList<QRect> outTinyRel = coalesceDirtyRects(vmTinyRel, screenBounds, kMaxPerRectUploadCount);
+        check(outTinyRel.size() == 2, "tiny rects whose merge waste exceeds 50% of unionArea must stay 2 rects");
+        check(sumPixels(outTinyRel) == 12LL * 10 * 2,
+              "tiny rects rejected by 50% relative-waste guard must have amp == 1.0x");
     }
 
     std::printf("BACKINGSTORE_DIAG_CPP_TESTS_PASSED\n");

@@ -45,7 +45,7 @@ new file mode 100644
 index 0000000..fb6a006
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
-@@ -0,0 +1,1215 @@
+@@ -0,0 +1,1225 @@
 +// Copyright (C) 2021 The Qt Company Ltd.
 +// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -82,7 +82,7 @@ index 0000000..fb6a006
 +constexpr int kAdjacentMergeGap = 8;
 +constexpr int kMaxPreCoalesceRawRects = 128;
 +constexpr int kMaxPostAdjacentRects = 48;
-+constexpr qint64 kUploadCallOverheadPx = 4096;
++constexpr qint64 kUploadCallOverheadPx = 512;
 +constexpr qint64 kDiagPropRefreshNs = 1000000000LL;
 +constexpr qint64 kDiagWindowNs = 2000000000LL;
 +constexpr qint64 kDiagIdleGapNs = 500000000LL;
@@ -169,18 +169,22 @@ index 0000000..fb6a006
 +    auto rectArea = [](const QRect &r) -> qint64 {
 +        return r.isEmpty() ? 0 : qint64(r.width()) * r.height();
 +    };
-+    auto pairMergeWaste = [&](const QRect &a, const QRect &b, qint64 *mergedAreaOut = nullptr) -> qint64 {
-+        const QRect merged = a | b;
-+        const qint64 mergedArea = rectArea(merged);
++    auto isLowWasteMerge = [&](const QRect &a, const QRect &b,
++                               qint64 *wasteOut = nullptr,
++                               qint64 *mergedAreaOut = nullptr) -> bool {
++        const qint64 unionArea = rectArea(a) + rectArea(b) - rectArea(a & b);
++        const qint64 mergedArea = rectArea(a | b);
++        const qint64 waste = mergedArea - unionArea;
++        if (wasteOut)
++            *wasteOut = waste;
 +        if (mergedAreaOut)
 +            *mergedAreaOut = mergedArea;
-+        const qint64 unionArea = rectArea(a) + rectArea(b) - rectArea(a & b);
-+        return mergedArea - unionArea;
++        return waste == 0 || (waste <= kUploadCallOverheadPx && waste * 2 <= unionArea);
 +    };
 +
 +    // Step 1: Merge exact duplicates, contained rects, and tightly adjacent fragments
-+    // (pixel gap <= 8 px) to a fixed point ONLY when merge waste <= kUploadCallOverheadPx.
-+    // This prevents hollow frames / L-shaped orthogonal strips from collapsing into a full-screen rect.
++    // (pixel gap <= 8 px) to a fixed point ONLY when isLowWasteMerge() holds.
++    // This prevents hollow frames, L-shaped strips, and separated tiny rects from inflating.
 +    const int pad = kAdjacentMergeGap + 1;
 +    bool mergedAny = true;
 +    while (mergedAny && rects.size() > 1) {
@@ -188,7 +192,7 @@ index 0000000..fb6a006
 +        for (int i = 0; i < rects.size(); ++i) {
 +            for (int j = i + 1; j < rects.size();) {
 +                if (rects[i].adjusted(-pad, -pad, pad, pad).intersects(rects[j])
-+                    && pairMergeWaste(rects[i], rects[j]) <= kUploadCallOverheadPx) {
++                    && isLowWasteMerge(rects[i], rects[j])) {
 +                    rects[i] |= rects[j];
 +                    rects.removeAt(j);
 +                    mergedAny = true;
@@ -204,17 +208,21 @@ index 0000000..fb6a006
 +
 +    // Step 3: Greedy cost-based merging.
 +    // While above maxRects, merge the minimum-waste pair to satisfy the upload-count cap.
-+    // Once <= maxRects, continue merging only while bestWaste <= kUploadCallOverheadPx
-+    // (strictly reducing total upload cost: N * kUploadCallOverheadPx + sum(areas)).
++    // Once <= maxRects, continue merging only while isLowWasteMerge() holds
++    // (waste == 0 || (waste <= kUploadCallOverheadPx && waste * 2 <= unionArea)).
 +    while (rects.size() > 1) {
-+        int bestI = 0;
-+        int bestJ = 1;
++        const bool mustReduce = rects.size() > maxRects;
++        int bestI = -1;
++        int bestJ = -1;
 +        qint64 bestWaste = std::numeric_limits<qint64>::max();
 +        qint64 bestMergedArea = std::numeric_limits<qint64>::max();
 +        for (int i = 0; i < rects.size(); ++i) {
 +            for (int j = i + 1; j < rects.size(); ++j) {
++                qint64 waste = 0;
 +                qint64 mergedArea = 0;
-+                const qint64 waste = pairMergeWaste(rects[i], rects[j], &mergedArea);
++                const bool lowWaste = isLowWasteMerge(rects[i], rects[j], &waste, &mergedArea);
++                if (!mustReduce && !lowWaste)
++                    continue;
 +                if (waste < bestWaste || (waste == bestWaste && mergedArea < bestMergedArea)) {
 +                    bestWaste = waste;
 +                    bestMergedArea = mergedArea;
@@ -223,7 +231,7 @@ index 0000000..fb6a006
 +                }
 +            }
 +        }
-+        if (rects.size() <= maxRects && bestWaste > kUploadCallOverheadPx)
++        if (bestI < 0)
 +            break;
 +        rects[bestI] |= rects[bestJ];
 +        rects.removeAt(bestJ);
@@ -231,7 +239,7 @@ index 0000000..fb6a006
 +        while (absorbed) {
 +            absorbed = false;
 +            for (int k = 0; k < rects.size();) {
-+                if (k != bestI && pairMergeWaste(rects[bestI], rects[k]) <= kUploadCallOverheadPx) {
++                if (k != bestI && isLowWasteMerge(rects[bestI], rects[k])) {
 +                    rects[bestI] |= rects[k];
 +                    rects.removeAt(k);
 +                    if (k < bestI)
@@ -249,10 +257,12 @@ index 0000000..fb6a006
 +        for (const QRect &r : rects)
 +            sliceAreaSum += rectArea(r);
 +        const qint64 allArea = rectArea(all);
-+        const qint64 multiCost = qint64(rects.size()) * kUploadCallOverheadPx + sliceAreaSum;
-+        const qint64 allCost = kUploadCallOverheadPx + allArea;
-+        if (allCost <= multiCost || sliceAreaSum * 100 >= allArea * 85)
++        const qint64 allWaste = allArea - sliceAreaSum;
++        if (sliceAreaSum * 100 >= allArea * 85
++            || (allWaste <= (qint64(rects.size()) - 1) * kUploadCallOverheadPx
++                && allWaste * 2 <= sliceAreaSum)) {
 +            return { all };
++        }
 +    }
 +    return rects;
 +}
