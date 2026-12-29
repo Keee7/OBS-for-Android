@@ -36,6 +36,9 @@
 #include <QCoreApplication>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QLayout>
+#include <QMoveEvent>
+#include <QResizeEvent>
 #include <QSpacerItem>
 #endif
 #include <utility/BaseLexer.hpp>
@@ -1068,34 +1071,43 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->advancedMsg->setVisible(false);
 	ui->advancedMsg2->setVisible(false);
 #ifdef __ANDROID__
-	/* Park unvisited settings pages outside OBSBasicSettings's QObject child tree
-	 * until first navigation. Otherwise QWidgetPrivate::prepareToRender() (called by
-	 * scroll-cache warmup) calls sendPendingMoveAndResizeEvents(true, true) over all
-	 * hidden pages, triggering bottom-up ensurePolished() and layout/resize work on
-	 * every hidden tab. */
-	{
-		const QSignalBlocker blocker(ui->settingsPages);
-		for (int i = 0; i < ui->settingsPages->count(); ++i) {
-			if (i == Pages::GENERAL) {
-				continue;
-			}
-			QWidget *page = ui->settingsPages->widget(i);
-			if (!page) {
-				continue;
-			}
-			ui->settingsPages->removeWidget(page);
-			page->setParent(nullptr);
-			QCoreApplication::removePostedEvents(page, QEvent::PolishRequest);
-			for (QWidget *child : page->findChildren<QWidget *>()) {
-				QCoreApplication::removePostedEvents(child, QEvent::PolishRequest);
-			}
-			androidParkedPages.insert(i, page);
-			auto *placeholder = new QWidget(ui->settingsPages);
-			ui->settingsPages->insertWidget(i, placeholder);
+	/* Defer pending move/resize and polish events on unvisited settings pages
+	 * until first navigation. Leaving pages in ui->settingsPages avoids the
+	 * synchronous StyleChange cascade of setParent(nullptr), while clearing
+	 * WA_PendingMoveEvent / WA_PendingResizeEvent stops
+	 * QWidgetPrivate::sendPendingMoveAndResizeEvents(true, true) (called by
+	 * scroll-cache warmup) from polishing and resizing hidden tabs. */
+	for (int i = 0; i < ui->settingsPages->count(); ++i) {
+		if (i == Pages::GENERAL) {
+			continue;
 		}
-		ui->settingsPages->setCurrentIndex(Pages::GENERAL);
+		QWidget *page = ui->settingsPages->widget(i);
+		if (!page) {
+			continue;
+		}
+		QVector<AndroidDeferredWidgetGeometry> deferred;
+		auto deferWidget = [&deferred](QWidget *w) {
+			QCoreApplication::removePostedEvents(w, QEvent::PolishRequest);
+			const bool pm = w->testAttribute(Qt::WA_PendingMoveEvent);
+			const bool pr = w->testAttribute(Qt::WA_PendingResizeEvent);
+			if (pm) {
+				w->setAttribute(Qt::WA_PendingMoveEvent, false);
+			}
+			if (pr) {
+				w->setAttribute(Qt::WA_PendingResizeEvent, false);
+			}
+			if (pm || pr) {
+				deferred.push_back({w, pm, pr});
+			}
+		};
+		deferWidget(page);
+		for (QWidget *child : page->findChildren<QWidget *>()) {
+			deferWidget(child);
+		}
+		androidDeferredPages.insert(i, std::move(deferred));
 	}
-	connect(ui->settingsPages, &QStackedWidget::currentChanged, this, &OBSBasicSettings::AttachAndroidParkedPage);
+	connect(ui->settingsPages, &QStackedWidget::currentChanged, this,
+		&OBSBasicSettings::RestoreAndroidDeferredPage);
 #endif
 }
 
@@ -1103,8 +1115,7 @@ OBSBasicSettings::~OBSBasicSettings()
 {
 	delete ui->filenameFormatting->completer();
 #ifdef __ANDROID__
-	qDeleteAll(androidParkedPages);
-	androidParkedPages.clear();
+	androidDeferredPages.clear();
 	FinishAndroidReuse();
 #else
 	main->EnableOutputs(true);
@@ -1116,23 +1127,61 @@ OBSBasicSettings::~OBSBasicSettings()
 }
 
 #ifdef __ANDROID__
-void OBSBasicSettings::AttachAndroidParkedPage(int row)
+void OBSBasicSettings::RestoreAndroidDeferredPage(int row)
 {
-	QWidget *parked = androidParkedPages.take(row);
-	if (!parked) {
+	if (!androidDeferredPages.contains(row)) {
 		return;
 	}
 
-	const bool wasCurrent = (ui->settingsPages->currentIndex() == row);
-	const QSignalBlocker blocker(ui->settingsPages);
-	QWidget *placeholder = ui->settingsPages->widget(row);
-	ui->settingsPages->insertWidget(row, parked);
-	if (wasCurrent) {
-		ui->settingsPages->setCurrentIndex(row);
+	const QVector<AndroidDeferredWidgetGeometry> deferred = androidDeferredPages.take(row);
+	QWidget *page = ui->settingsPages ? ui->settingsPages->widget(row) : nullptr;
+	if (!page) {
+		return;
 	}
-	if (placeholder) {
-		ui->settingsPages->removeWidget(placeholder);
-		placeholder->deleteLater();
+
+	if (page->isVisible()) {
+		page->ensurePolished();
+		for (const AndroidDeferredWidgetGeometry &entry : deferred) {
+			QWidget *w = entry.widget;
+			if (!w) {
+				continue;
+			}
+			if (w->isVisible()) {
+				w->ensurePolished();
+				if (entry.pendingMove) {
+					QMoveEvent me(w->pos(), w->pos());
+					QCoreApplication::sendEvent(w, &me);
+				}
+				if (entry.pendingResize && entry.widget) {
+					QResizeEvent re(w->size(), QSize());
+					QCoreApplication::sendEvent(w, &re);
+				}
+			} else {
+				if (entry.pendingMove) {
+					w->setAttribute(Qt::WA_PendingMoveEvent, true);
+				}
+				if (entry.pendingResize) {
+					w->setAttribute(Qt::WA_PendingResizeEvent, true);
+				}
+			}
+		}
+		if (QLayout *l = page->layout()) {
+			l->invalidate();
+			l->activate();
+		}
+	} else {
+		for (const AndroidDeferredWidgetGeometry &entry : deferred) {
+			QWidget *w = entry.widget;
+			if (!w) {
+				continue;
+			}
+			if (entry.pendingMove) {
+				w->setAttribute(Qt::WA_PendingMoveEvent, true);
+			}
+			if (entry.pendingResize) {
+				w->setAttribute(Qt::WA_PendingResizeEvent, true);
+			}
+		}
 	}
 }
 
@@ -1274,8 +1323,6 @@ void OBSBasicSettings::EnsureAndroidA11yLoaded()
 
 void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 {
-	AttachAndroidParkedPage(row);
-
 	struct UpdatesGuard {
 		QWidget *widget = nullptr;
 		bool prev = true;
@@ -1292,6 +1339,8 @@ void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 			}
 		}
 	} updatesGuard(ui->settingsPages ? ui->settingsPages->widget(row) : nullptr);
+
+	RestoreAndroidDeferredPage(row);
 
 	switch (row) {
 	case Pages::APPEARANCE:

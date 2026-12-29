@@ -28,6 +28,7 @@
 
 #include <QHash>
 #include <QPointer>
+#include <QVector>
 
 #define VOLUME_METER_DECAY_FAST 23.53
 #define VOLUME_METER_DECAY_MEDIUM 11.76
@@ -100,8 +101,13 @@ private:
 	QPointer<QLabel> advOutRecWarning;
 	QPointer<QLabel> simpleOutRecWarning;
 #ifdef __ANDROID__
+	struct AndroidDeferredWidgetGeometry {
+		QPointer<QWidget> widget;
+		bool pendingMove = false;
+		bool pendingResize = false;
+	};
 	QPointer<QLabel> simpleOutRecRateInfo;
-	QHash<int, QWidget *> androidParkedPages;
+	QHash<int, QVector<AndroidDeferredWidgetGeometry>> androidDeferredPages;
 	bool appearancePageInitialized = false;
 	bool appearancePageLoaded = false;
 	bool streamPageInitialized = false;
@@ -119,7 +125,7 @@ private:
 	bool reuseSessionActive = true;
 	bool sessionModified = false;
 
-	void AttachAndroidParkedPage(int row);
+	void RestoreAndroidDeferredPage(int row);
 	void EnsureAndroidAppearanceLoaded();
 	void EnsureAndroidVideoLoaded();
 	void EnsureAndroidStreamAndOutputLoaded();
