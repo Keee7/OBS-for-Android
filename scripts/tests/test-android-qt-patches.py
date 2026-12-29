@@ -800,6 +800,7 @@ def test_backingstore_patch_cpp(cxx: Path, qtbase_src: Path | None) -> None:
         raise RuntimeError("updateBackingStoreTexture() must gate raw dirty byte walk on collectDiag")
 
     for required_snippet in (
+        "kUploadCallOverheadPx",
         "emptyUploadFrames",
         "rawDirtyBytesSum",
         'win=%p(%dx%d,\\"%s\\")',
@@ -910,6 +911,7 @@ constexpr int kMaxPerRectUploadCount = 12;
 constexpr int kAdjacentMergeGap = 8;
 constexpr int kMaxPreCoalesceRawRects = 128;
 constexpr int kMaxPostAdjacentRects = 48;
+constexpr qint64 kUploadCallOverheadPx = 4096;
 
 // --- Exact coalesceDirtyRects() extracted from qt-6.12.1-backingstore.patch ---
 ''' + coalesce_cpp + r'''
@@ -1130,6 +1132,99 @@ int main() {
     check(bs.logs[0].frames == 5 && bs.logs[0].emptyUploadFrames == 3, "logged winMain frame/empty counts");
     check(bs.m_stats.frames == 1 && bs.m_stats.windowPtr == &winPopup, "new window starts clean");
     check(std::strcmp(bs.m_stats.windowName, "unnamed") == 0, "empty objectName falls back to unnamed");
+
+    // --- Cost-based coalesceDirtyRects() regression tests ---
+    const QRect screenBounds{0, 0, 2400, 1080};
+    auto sumPixels = [](const QList<QRect> &list) -> qint64 {
+        qint64 total = 0;
+        for (const QRect &r : list)
+            total += qint64(r.width()) * r.height();
+        return total;
+    };
+
+    // Coalesce 1: Hollow frame (4 border strips around a 2400x1080 preview) must stay 4 strips (amp == 1.0x)
+    {
+        QRegion hollow{{{0, 0, 2400, 40}, {0, 1040, 2400, 40}, {0, 40, 60, 1000}, {2340, 40, 60, 1000}}};
+        const QList<QRect> out = coalesceDirtyRects(hollow, screenBounds, kMaxPerRectUploadCount);
+        check(out.size() == 4, "hollow frame must stay 4 border strips, not collapse to full screen");
+        check(sumPixels(out) == 2400LL * 40 * 2 + 60LL * 1000 * 2,
+              "hollow frame must upload exact raw pixels (amp == 1.0x)");
+    }
+
+    // Coalesce 2: L-shape (right dock + bottom status bar touching/overlapping at corner) must stay 2 strips
+    {
+        QRegion lOverlap{{{2100, 0, 300, 1080}, {0, 1040, 2400, 40}}};
+        const QList<QRect> outOverlap = coalesceDirtyRects(lOverlap, screenBounds, kMaxPerRectUploadCount);
+        check(outOverlap.size() == 2, "overlapping L-shape must stay 2 strips");
+
+        QRegion lTouch{{{2100, 0, 300, 1040}, {0, 1040, 2400, 40}}};
+        const QList<QRect> outTouch = coalesceDirtyRects(lTouch, screenBounds, kMaxPerRectUploadCount);
+        check(outTouch.size() == 2, "touching L-shape must stay 2 strips");
+        check(sumPixels(outTouch) == 300LL * 1040 + 2400LL * 40,
+              "touching L-shape must have zero upload amplification");
+    }
+
+    // Coalesce 3: Distant diagonal dirty rects (top-left + bottom-right) must stay 2 separate rects
+    {
+        QRegion diag{{{0, 0, 100, 100}, {2300, 980, 100, 100}}};
+        const QList<QRect> out = coalesceDirtyRects(diag, screenBounds, kMaxPerRectUploadCount);
+        check(out.size() == 2, "distant diagonal dirty rects must stay separate");
+        check(sumPixels(out) == 20000, "distant diagonal dirty rects must have zero waste");
+    }
+
+    // Coalesce 4: Tight horizontal/vertical aligned fragments (low waste <= 4096 px) must merge into 1 rect
+    {
+        QRegion horiz{{{10, 10, 20, 20}, {34, 10, 20, 20}}};
+        const QList<QRect> outH = coalesceDirtyRects(horiz, screenBounds, kMaxPerRectUploadCount);
+        check(outH.size() == 1 && outH[0].width() == 44 && outH[0].height() == 20,
+              "tight horizontal fragments must merge cleanly into 1 rect");
+
+        QRegion vert{{{100, 100, 30, 20}, {100, 126, 30, 20}}};
+        const QList<QRect> outV = coalesceDirtyRects(vert, screenBounds, kMaxPerRectUploadCount);
+        check(outV.size() == 1 && outV[0].width() == 30 && outV[0].height() == 46,
+              "tight vertical fragments must merge cleanly into 1 rect");
+
+        QRegion modGap{{{100, 100, 20, 20}, {135, 100, 20, 20}}};
+        const QList<QRect> outM = coalesceDirtyRects(modGap, screenBounds, kMaxPerRectUploadCount);
+        check(outM.size() == 1 && outM[0].width() == 55 && outM[0].height() == 20,
+              "moderate-gap fragments with waste <= 4096 px must merge in greedy cost pass");
+    }
+
+    // Coalesce 5: High-coverage dirty rects (>= 85% of bounding box) must collapse to { all }
+    {
+        QRegion highCov{{{0, 0, 1000, 450}, {0, 550, 1000, 450}}};
+        const QList<QRect> out = coalesceDirtyRects(highCov, screenBounds, kMaxPerRectUploadCount);
+        check(out.size() == 1 && out[0].x() == 0 && out[0].y() == 0 && out[0].width() == 1000 && out[0].height() == 1000,
+              "high-coverage dirty rects (>= 85%) must collapse to bounding box");
+    }
+
+    // Coalesce 6: Many tiny rects (> 12) must cap cleanly at <= 12 without full-screen blowup
+    {
+        QRegion many;
+        for (int i = 0; i < 10; ++i) {
+            many.rects.push_back(QRect{i * 220, 0, 40, 40});
+            many.rects.push_back(QRect{i * 220, 1040, 40, 40});
+        }
+        const QList<QRect> out = coalesceDirtyRects(many, screenBounds, kMaxPerRectUploadCount);
+        check(out.size() >= 2 && out.size() <= kMaxPerRectUploadCount,
+              "20 tiny rects must cap cleanly at <= 12 rects");
+        const qint64 fullScreenPx = qint64(screenBounds.width()) * screenBounds.height();
+        check(sumPixels(out) < fullScreenPx / 4,
+              "capping 20 tiny top/bottom rects must not blow up to full screen");
+    }
+
+    // Coalesce 7: Contained & overlapping duplicate rects must collapse with zero waste
+    {
+        QRegion dup{{{50, 50, 100, 80}, {50, 50, 100, 80}}};
+        const QList<QRect> outDup = coalesceDirtyRects(dup, screenBounds, kMaxPerRectUploadCount);
+        check(outDup.size() == 1 && sumPixels(outDup) == 8000,
+              "exact duplicate rects must collapse with zero waste");
+
+        QRegion contained{{{50, 50, 200, 200}, {80, 90, 40, 40}}};
+        const QList<QRect> outCont = coalesceDirtyRects(contained, screenBounds, kMaxPerRectUploadCount);
+        check(outCont.size() == 1 && sumPixels(outCont) == 40000,
+              "contained rect must collapse with zero waste");
+    }
 
     std::printf("BACKINGSTORE_DIAG_CPP_TESTS_PASSED\n");
     return 0;
