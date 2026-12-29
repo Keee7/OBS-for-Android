@@ -101,6 +101,7 @@ private:
 	QPointer<QLabel> simpleOutRecWarning;
 #ifdef __ANDROID__
 	QPointer<QLabel> simpleOutRecRateInfo;
+	QHash<int, QWidget *> androidParkedPages;
 	bool appearancePageInitialized = false;
 	bool appearancePageLoaded = false;
 	bool streamPageInitialized = false;
@@ -118,6 +119,7 @@ private:
 	bool reuseSessionActive = true;
 	bool sessionModified = false;
 
+	void AttachAndroidParkedPage(int row);
 	void EnsureAndroidAppearanceLoaded();
 	void EnsureAndroidVideoLoaded();
 	void EnsureAndroidStreamAndOutputLoaded();
