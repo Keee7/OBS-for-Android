@@ -1,5 +1,5 @@
 diff --git a/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java b/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
-index 7ea324a..6576f7a 100644
+index 7ea324a..42cf09c 100644
 --- a/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
 +++ b/src/android/jar/src/org/qtproject/qt/android/QtWindowInsetsController.java
 @@ -5,11 +5,13 @@ package org.qtproject.qt.android;
@@ -16,16 +16,17 @@ index 7ea324a..6576f7a 100644
  import android.view.WindowManager;
  import android.view.WindowInsetsController;
  import android.view.Window;
-@@ -17,6 +19,8 @@ import android.view.Window;
+@@ -17,6 +19,9 @@ import android.view.Window;
  import android.graphics.Color;
  import android.util.TypedValue;
  import android.content.res.Resources.Theme;
++import java.lang.ref.WeakReference;
 +import java.util.List;
 +import java.util.WeakHashMap;
  
  class QtWindowInsetsController
  {
-@@ -62,6 +66,42 @@ class QtWindowInsetsController
+@@ -62,6 +67,42 @@ class QtWindowInsetsController
          }
      }
  
@@ -68,7 +69,7 @@ index 7ea324a..6576f7a 100644
      @UsedFromNativeCode
      static void showNormal(Activity activity)
      {
-@@ -70,18 +110,8 @@ class QtWindowInsetsController
+@@ -70,18 +111,8 @@ class QtWindowInsetsController
              return;
  
          final View decor = window.getDecorView();
@@ -89,7 +90,7 @@ index 7ea324a..6576f7a 100644
  
          setTransparentSystemBars(activity, false);
          useCutoutShortEdges(window, false);
-@@ -137,6 +167,7 @@ class QtWindowInsetsController
+@@ -137,6 +168,7 @@ class QtWindowInsetsController
          }
      }
  
@@ -97,7 +98,7 @@ index 7ea324a..6576f7a 100644
      @UsedFromNativeCode
      static void showExpanded(Activity activity)
      {
-@@ -145,20 +176,9 @@ class QtWindowInsetsController
+@@ -145,20 +177,9 @@ class QtWindowInsetsController
              return;
  
          final View decor = window.getDecorView();
@@ -121,7 +122,7 @@ index 7ea324a..6576f7a 100644
  
          setTransparentSystemBars(activity, true);
          useCutoutShortEdges(window, true);
-@@ -237,21 +257,17 @@ class QtWindowInsetsController
+@@ -237,21 +258,17 @@ class QtWindowInsetsController
              return false;
  
          final View decor = window.getDecorView();
@@ -148,7 +149,7 @@ index 7ea324a..6576f7a 100644
              return (flags & immersiveMask) == immersiveMask;
          }
  
-@@ -288,6 +304,102 @@ class QtWindowInsetsController
+@@ -288,6 +305,142 @@ class QtWindowInsetsController
              applySystemUiNative();
      }
  
@@ -173,8 +174,11 @@ index 7ea324a..6576f7a 100644
 +    }
 +
 +    private static final class Api30InsetsAnimation {
-+        private static final class Dispatcher extends WindowInsetsAnimation.Callback {
-+            private final View m_decor;
++        private static final class Dispatcher extends WindowInsetsAnimation.Callback
++                implements View.OnAttachStateChangeListener {
++            // Keep only a weak back-reference to decor so WeakHashMap entries and the
++            // owning Activity/DecorView can always be garbage-collected.
++            private final WeakReference<View> m_decorRef;
 +            private WindowInsets m_lastAnimatedInsets;
 +            private DecorSafeAreaAnimationListener m_safeAreaListener;
 +            private PendingImeAnimationEndListener m_pendingImeListener;
@@ -182,7 +186,7 @@ index 7ea324a..6576f7a 100644
 +            Dispatcher(View decor)
 +            {
 +                super(WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE);
-+                m_decor = decor;
++                m_decorRef = new WeakReference<>(decor);
 +            }
 +
 +            @Override
@@ -202,34 +206,71 @@ index 7ea324a..6576f7a 100644
 +
 +                DecorSafeAreaAnimationListener safeAreaListener = m_safeAreaListener;
 +                if (safeAreaListener != null) {
++                    View decor = m_decorRef.get();
 +                    WindowInsets insets = m_lastAnimatedInsets != null
-+                            ? m_lastAnimatedInsets : m_decor.getRootWindowInsets();
++                            ? m_lastAnimatedInsets
++                            : (decor != null ? decor.getRootWindowInsets() : null);
 +                    if (insets != null)
 +                        safeAreaListener.onSafeAreaAnimationEnd(insets);
 +                }
 +            }
++
++            @Override
++            public void onViewAttachedToWindow(View v)
++            {
++            }
++
++            @Override
++            public void onViewDetachedFromWindow(View v)
++            {
++                v.removeOnAttachStateChangeListener(this);
++                s_dispatchers.remove(v);
++                v.setWindowInsetsAnimationCallback(null);
++                m_lastAnimatedInsets = null;
++                m_safeAreaListener = null;
++                m_pendingImeListener = null;
++            }
 +        }
 +
-+        private static final WeakHashMap<View, Dispatcher> s_dispatchers = new WeakHashMap<>();
++        // DecorView strongly owns Dispatcher via setWindowInsetsAnimationCallback(); storing
++        // a WeakReference value here guarantees s_dispatchers never pins DecorView or Activity.
++        private static final WeakHashMap<View, WeakReference<Dispatcher>> s_dispatchers =
++                new WeakHashMap<>();
 +
 +        private static Dispatcher ensureDispatcher(View decor)
 +        {
-+            Dispatcher dispatcher = s_dispatchers.get(decor);
++            WeakReference<Dispatcher> ref = s_dispatchers.get(decor);
++            Dispatcher dispatcher = ref != null ? ref.get() : null;
 +            if (dispatcher == null) {
 +                dispatcher = new Dispatcher(decor);
-+                s_dispatchers.put(decor, dispatcher);
++                s_dispatchers.put(decor, new WeakReference<>(dispatcher));
 +                decor.setWindowInsetsAnimationCallback(dispatcher);
++                decor.addOnAttachStateChangeListener(dispatcher);
 +            }
 +            return dispatcher;
 +        }
 +
 +        static void setSafeAreaListener(View decor, DecorSafeAreaAnimationListener listener)
 +        {
++            if (listener == null) {
++                WeakReference<Dispatcher> ref = s_dispatchers.get(decor);
++                Dispatcher dispatcher = ref != null ? ref.get() : null;
++                if (dispatcher != null)
++                    dispatcher.m_safeAreaListener = null;
++                return;
++            }
 +            ensureDispatcher(decor).m_safeAreaListener = listener;
 +        }
 +
 +        static void setPendingImeListener(View decor, PendingImeAnimationEndListener listener)
 +        {
++            if (listener == null) {
++                WeakReference<Dispatcher> ref = s_dispatchers.get(decor);
++                Dispatcher dispatcher = ref != null ? ref.get() : null;
++                if (dispatcher != null)
++                    dispatcher.m_pendingImeListener = null;
++                return;
++            }
 +            ensureDispatcher(decor).m_pendingImeListener = listener;
 +        }
 +    }

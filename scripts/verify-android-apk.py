@@ -86,11 +86,15 @@ QT_DEX_PATCH_MARKERS = (
     b'hideLandscapeStatusBar',
     b'setDecorSafeAreaAnimationListener',
     b'setPendingImeAnimationEndListener',
+    b'm_decorRef',
     b'm_safeMarginsPreDrawListener',
     b'm_updatePosted',
     b'notifyFocusObjectChanged',
     b'safeMimePairCount',
     b'm_subscribedEventTypes',
+    b'm_pendingRootInvalidation',
+    b'm_pendingScrollViewIds',
+    b'm_touchExplorationListener',
 )
 
 

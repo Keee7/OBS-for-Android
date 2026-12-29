@@ -24,7 +24,7 @@ index 6dfc10c..93fd16e 100644
  
  QAndroidPlatformClipboard::QAndroidPlatformClipboard()
 diff --git a/src/plugins/platforms/android/qandroidplatformscreen.cpp b/src/plugins/platforms/android/qandroidplatformscreen.cpp
-index 561de52..76ea4e8 100644
+index 561de52..5a62bbf 100644
 --- a/src/plugins/platforms/android/qandroidplatformscreen.cpp
 +++ b/src/plugins/platforms/android/qandroidplatformscreen.cpp
 @@ -20,6 +20,7 @@
@@ -35,8 +35,8 @@ index 561de52..76ea4e8 100644
  #include <QtGui/QGuiApplication>
  #include <QtGui/QWindow>
  #include <QtGui/private/qwindow_p.h>
-@@ -188,11 +189,43 @@ void QAndroidPlatformScreen::removeWindow(QAndroidPlatformWindow *window)
-     topVisibleWindowChanged();
+@@ -156,6 +157,108 @@ QWindow *QAndroidPlatformScreen::topLevelAt(const QPoint &p) const
+     return 0;
  }
  
 +static bool isTransientDescendantOf(const QWindow *candidate, const QWindow *ancestor)
@@ -49,37 +49,158 @@ index 561de52..76ea4e8 100644
 +    return false;
 +}
 +
- void QAndroidPlatformScreen::raise(QAndroidPlatformWindow *window)
- {
-     int index = m_windowStack.indexOf(window);
-     if (index < 0)
-         return;
-+    QWindow *target = window->window();
-+    const bool targetIsPopup = (target->type() == Qt::Popup);
-+    const bool targetStaysOnTop = target->flags().testFlag(Qt::WindowStaysOnTopHint);
-+    const bool targetIsModal = (target->modality() != Qt::NonModal);
++static int windowZOrderTier(const QWindow *w)
++{
++    if (!w)
++        return 0;
++    if (w->type() == Qt::Popup)
++        return 4;
++    if (w->modality() != Qt::NonModal)
++        return 3;
++    if (w->flags().testFlag(Qt::WindowStaysOnTopHint))
++        return 2;
++    return 1;
++}
++
++// Strict partial order: true iff `above` must stay above `below` in Z-order.
++static bool mustStayAbove(const QWindow *above, const QWindow *below)
++{
++    if (!above || !below || above == below)
++        return false;
++    if (isTransientDescendantOf(above, below))
++        return true;
++    if (isTransientDescendantOf(below, above))
++        return false;
++    return windowZOrderTier(above) > windowZOrderTier(below);
++}
++
++int QAndroidPlatformScreen::highestAllowedIndexFor(QAndroidPlatformWindow *window) const
++{
++    const QWindow *target = window ? window->window() : nullptr;
++    if (!target)
++        return 0;
++    int minSlot = 0;
++    int slot = 0;
 +    for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
 +        if (w == window)
-+            break;
-+        QWindow *above = w ? w->window() : nullptr;
-+        if (!above || !above->isVisible())
 +            continue;
-+        // 1) Never raise a non-popup window above visible Qt::Popup menus.
-+        if (!targetIsPopup && above->type() == Qt::Popup)
-+            return;
-+        // 2) Never raise a parent window above its own visible transient child
-+        //    (e.g. main window above floating Multiview, Stats, or dialogs).
-+        if (isTransientDescendantOf(above, target))
-+            return;
-+        // 3) Never raise a non-modal normal window above a visible StaysOnTop window.
-+        if (!targetIsPopup && !targetIsModal && !targetStaysOnTop
-+                && above->flags().testFlag(Qt::WindowStaysOnTopHint))
-+            return;
++        const QWindow *other = w ? w->window() : nullptr;
++        if (other && other->isVisible() && mustStayAbove(other, target))
++            minSlot = slot + 1;
++        ++slot;
 +    }
-     if (index > 0) {
-         m_windowStack.move(index, 0);
++    return minSlot;
++}
++
++int QAndroidPlatformScreen::lowestAllowedIndexFor(QAndroidPlatformWindow *window) const
++{
++    const QWindow *target = window ? window->window() : nullptr;
++    const int maxSlot = m_windowStack.size() - 1;
++    if (!target || maxSlot <= 0)
++        return 0;
++    int slot = 0;
++    for (QAndroidPlatformWindow *w : std::as_const(m_windowStack)) {
++        if (w == window)
++            continue;
++        const QWindow *other = w ? w->window() : nullptr;
++        if (other && other->isVisible() && mustStayAbove(target, other))
++            return slot;
++        ++slot;
++    }
++    return maxSlot;
++}
++
++void QAndroidPlatformScreen::syncAndroidWindowOrder(int oldIndex, int newIndex)
++{
++    if (oldIndex == newIndex || m_windowStack.isEmpty())
++        return;
++    AndroidBackendRegister *reg = QtAndroid::backendRegister();
++    if (!reg)
++        return;
++    // m_windowStack[0] is topmost; Android QtRootLayout child index (size-1) is topmost.
++    // Re-bringing [0..limit] from bottom-up keeps Android View order an exact mirror of m_windowStack.
++    if (newIndex < oldIndex) {
++        for (int i = newIndex; i >= 0; --i) {
++            if (QAndroidPlatformWindow *w = m_windowStack.at(i)) {
++                reg->callInterface<QtJniTypes::QtWindowInterface, void>("bringChildToFront",
++                                                                        w->nativeViewId());
++            }
++        }
++    } else if (newIndex == m_windowStack.size() - 1) {
++        if (QAndroidPlatformWindow *w = m_windowStack.at(newIndex)) {
++            reg->callInterface<QtJniTypes::QtWindowInterface, void>("bringChildToBack",
++                                                                    w->nativeViewId());
++        }
++    } else {
++        for (int i = newIndex - 1; i >= 0; --i) {
++            if (QAndroidPlatformWindow *w = m_windowStack.at(i)) {
++                reg->callInterface<QtJniTypes::QtWindowInterface, void>("bringChildToFront",
++                                                                        w->nativeViewId());
++            }
++        }
++    }
++}
++
+ void QAndroidPlatformScreen::addWindow(QAndroidPlatformWindow *window)
+ {
+     if (window->parent() && window->isRaster())
+@@ -170,6 +273,12 @@ void QAndroidPlatformScreen::addWindow(QAndroidPlatformWindow *window)
+     reg->callInterface<QtJniTypes::QtWindowInterface, void>("addTopLevelWindow",
+                                                             window->nativeWindow());
  
-@@ -284,8 +317,19 @@ void QAndroidPlatformScreen::setAvailableGeometry(const QRect &rect)
++    const int targetIndex = highestAllowedIndexFor(window);
++    if (targetIndex > 0) {
++        m_windowStack.move(0, targetIndex);
++        syncAndroidWindowOrder(0, targetIndex);
++    }
++
+     if (window->window()->isVisible())
+         topVisibleWindowChanged();
+ }
+@@ -190,30 +299,27 @@ void QAndroidPlatformScreen::removeWindow(QAndroidPlatformWindow *window)
+ 
+ void QAndroidPlatformScreen::raise(QAndroidPlatformWindow *window)
+ {
+-    int index = m_windowStack.indexOf(window);
++    const int index = m_windowStack.indexOf(window);
+     if (index < 0)
+         return;
+-    if (index > 0) {
+-        m_windowStack.move(index, 0);
+-
+-        AndroidBackendRegister *reg = QtAndroid::backendRegister();
+-        reg->callInterface<QtJniTypes::QtWindowInterface, void>("bringChildToFront",
+-                                                                window->nativeViewId());
++    const int targetIndex = highestAllowedIndexFor(window);
++    if (targetIndex != index) {
++        m_windowStack.move(index, targetIndex);
++        syncAndroidWindowOrder(index, targetIndex);
+     }
+     topVisibleWindowChanged();
+ }
+ 
+ void QAndroidPlatformScreen::lower(QAndroidPlatformWindow *window)
+ {
+-    int index = m_windowStack.indexOf(window);
+-    if (index == -1 || index == (m_windowStack.size() - 1))
++    const int index = m_windowStack.indexOf(window);
++    if (index < 0)
+         return;
+-    m_windowStack.move(index, m_windowStack.size() - 1);
+-
+-    AndroidBackendRegister *reg = QtAndroid::backendRegister();
+-    reg->callInterface<QtJniTypes::QtWindowInterface, void>("bringChildToBack",
+-                                                            window->nativeViewId());
+-
++    const int targetIndex = lowestAllowedIndexFor(window);
++    if (targetIndex > index) {
++        m_windowStack.move(index, targetIndex);
++        syncAndroidWindowOrder(index, targetIndex);
++    }
+     topVisibleWindowChanged();
+ }
+ 
+@@ -284,8 +390,19 @@ void QAndroidPlatformScreen::setAvailableGeometry(const QRect &rect)
  
  void QAndroidPlatformScreen::applicationStateChanged(Qt::ApplicationState state)
  {
@@ -102,10 +223,10 @@ index 561de52..76ea4e8 100644
  
  void QAndroidPlatformScreen::topVisibleWindowChanged()
 diff --git a/src/plugins/platforms/android/qandroidplatformscreen.h b/src/plugins/platforms/android/qandroidplatformscreen.h
-index e0dc81d..5b5f592 100644
+index e0dc81d..697a740 100644
 --- a/src/plugins/platforms/android/qandroidplatformscreen.h
 +++ b/src/plugins/platforms/android/qandroidplatformscreen.h
-@@ -38,7 +38,7 @@ public:
+@@ -38,13 +38,16 @@ public:
      int currentMode() const override { return m_currentMode; }
      int preferredMode() const override { return m_currentMode; }
      qreal refreshRate() const override { return m_refreshRate; }
@@ -114,6 +235,15 @@ index e0dc81d..5b5f592 100644
      QWindow *topLevelAt(const QPoint & p) const override;
  
      void addWindow(QAndroidPlatformWindow *window);
+     void removeWindow(QAndroidPlatformWindow *window);
+     void raise(QAndroidPlatformWindow *window);
+     void lower(QAndroidPlatformWindow *window);
++    int highestAllowedIndexFor(QAndroidPlatformWindow *window) const;
++    int lowestAllowedIndexFor(QAndroidPlatformWindow *window) const;
++    void syncAndroidWindowOrder(int oldIndex, int newIndex);
+     void topVisibleWindowChanged();
+     int displayId() const override;
+ 
 diff --git a/src/plugins/platforms/android/qandroidplatformwindow.cpp b/src/plugins/platforms/android/qandroidplatformwindow.cpp
 index e3d699f..0e5498d 100644
 --- a/src/plugins/platforms/android/qandroidplatformwindow.cpp

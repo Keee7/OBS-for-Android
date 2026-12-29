@@ -2022,13 +2022,26 @@ private:
 			if (wTop && wTop->isVisible() && wTop != mainWin && !qobject_cast<QDockWidget *>(wTop))
 				return wTop;
 		} else if (auto *win = qobject_cast<QWindow *>(watched)) {
+			/* Pass 1: exact match on the watched QWindow itself so a non-modal parent
+			 * encountered earlier in QApplication::topLevelWidgets() cannot shadow its child. */
 			for (QWidget *tlw : QApplication::topLevelWidgets()) {
 				if (!tlw || !tlw->isVisible() || tlw == mainWin || qobject_cast<QDockWidget *>(tlw))
 					continue;
-				QWindow *tlwWin = tlw->windowHandle();
-				if (tlwWin &&
-				    (tlwWin == win || tlwWin->isAncestorOf(win, QWindow::IncludeTransients)))
+				if (tlw->windowHandle() == win)
 					return tlw;
+			}
+			/* Pass 2: walk up parent / transientParent chain to find the nearest owning
+			 * secondary top-level widget (e.g. native child OBSQTDisplay inside a projector). */
+			QWindow *cur = win->parent() ? win->parent() : win->transientParent();
+			for (int depth = 0; cur && depth < 16; ++depth) {
+				for (QWidget *tlw : QApplication::topLevelWidgets()) {
+					if (!tlw || !tlw->isVisible() || tlw == mainWin ||
+					    qobject_cast<QDockWidget *>(tlw))
+						continue;
+					if (tlw->windowHandle() == cur)
+						return tlw;
+				}
+				cur = cur->parent() ? cur->parent() : cur->transientParent();
 			}
 		}
 
