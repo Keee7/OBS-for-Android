@@ -42,10 +42,10 @@ index 71e8219..ccc21dc 100644
  #if QT_CONFIG(egl)
 diff --git a/src/plugins/platforms/android/qandroidrhibackingstore.cpp b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
 new file mode 100644
-index 0000000..f3eff2c
+index 0000000..fb6a006
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
-@@ -0,0 +1,1112 @@
+@@ -0,0 +1,1124 @@
 +// Copyright (C) 2021 The Qt Company Ltd.
 +// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -514,13 +514,15 @@ index 0000000..f3eff2c
 +        const qint64 n = m_stats.frames;
 +        __android_log_print(
 +            ANDROID_LOG_INFO, "OBS-rhi-bs",
-+            "BS stats (%s, win=%lldms): frames=%lld paint_us[avg=%lld max=%lld] gap_us[avg=%lld max=%lld] "
++            "BS stats (%s, win=%lldms): frames=%lld begin_us[avg=%lld max=%lld] paint_us[avg=%lld max=%lld] gap_us[avg=%lld max=%lld] "
 +            "prep_us[avg=%lld max=%lld] end_us[avg=%lld max=%lld] flush_us[avg=%lld max=%lld] "
 +            "dirty_pct=%lld%% rects=%.1f upload_kb=%lld zcopy=%lld/%lld scroll=%lld/%lld(nonint=%lld)",
 +            forceFlush ? "destroy" : (idleDone ? "burst" : "window"),
 +            static_cast<long long>((m_stats.lastFlushNs > m_stats.windowStartNs
 +                    ? (m_stats.lastFlushNs - m_stats.windowStartNs) : 0) / 1000000LL),
 +            static_cast<long long>(n),
++            static_cast<long long>(m_stats.beginUsSum / n),
++            static_cast<long long>(m_stats.beginUsMax),
 +            static_cast<long long>(m_stats.paintUsSum / n),
 +            static_cast<long long>(m_stats.paintUsMax),
 +            static_cast<long long>(m_stats.gapUsSum / n),
@@ -547,12 +549,16 @@ index 0000000..f3eff2c
 +{
 +    if (diagStatsEnabled()) {
 +        m_paintStartNs = monotonicNs();
++        m_beginEndNs = 0;
 +        m_paintEndNs = 0;
++        QRhiBackingStore::beginPaint(region);
++        m_beginEndNs = monotonicNs();
 +    } else {
 +        m_paintStartNs = 0;
++        m_beginEndNs = 0;
 +        m_paintEndNs = 0;
++        QRhiBackingStore::beginPaint(region);
 +    }
-+    QRhiBackingStore::beginPaint(region);
 +}
 +
 +void QAndroidRhiBackingStore::endPaint()
@@ -1122,17 +1128,23 @@ index 0000000..f3eff2c
 +        const qint64 doneNs = monotonicNs();
 +        const qint64 endUs = (doneNs - endStartNs) / 1000LL;
 +        const qint64 flushUs = (doneNs - flushStartNs) / 1000LL;
-+        const qint64 paintEnd = (m_paintEndNs > m_paintStartNs) ? m_paintEndNs : flushStartNs;
-+        const qint64 paintUs = (m_paintStartNs > 0 && paintEnd > m_paintStartNs)
-+                ? (paintEnd - m_paintStartNs) / 1000LL : 0;
++        const qint64 beginEnd = (m_beginEndNs > m_paintStartNs) ? m_beginEndNs : m_paintStartNs;
++        const qint64 beginUs = (m_paintStartNs > 0 && beginEnd > m_paintStartNs)
++                ? (beginEnd - m_paintStartNs) / 1000LL : 0;
++        const qint64 paintEnd = (m_paintEndNs > beginEnd) ? m_paintEndNs : flushStartNs;
++        const qint64 paintUs = (beginEnd > 0 && paintEnd > beginEnd)
++                ? (paintEnd - beginEnd) / 1000LL : 0;
 +        const qint64 gapUs = (m_paintEndNs > 0 && flushStartNs > m_paintEndNs)
 +                ? (flushStartNs - m_paintEndNs) / 1000LL : 0;
 +        m_paintStartNs = 0;
++        m_beginEndNs = 0;
 +        m_paintEndNs = 0;
 +        if (m_stats.frames == 0)
 +            m_stats.windowStartNs = doneNs;
 +        m_stats.lastFlushNs = doneNs;
 +        m_stats.frames++;
++        m_stats.beginUsSum += beginUs;
++        m_stats.beginUsMax = qMax(m_stats.beginUsMax, beginUs);
 +        m_stats.paintUsSum += paintUs;
 +        m_stats.paintUsMax = qMax(m_stats.paintUsMax, paintUs);
 +        m_stats.gapUsSum += gapUs;
@@ -1160,10 +1172,10 @@ index 0000000..f3eff2c
 +QT_END_NAMESPACE
 diff --git a/src/plugins/platforms/android/qandroidrhibackingstore.h b/src/plugins/platforms/android/qandroidrhibackingstore.h
 new file mode 100644
-index 0000000..0da2b37
+index 0000000..734c33b
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,133 @@
 +// Copyright (C) 2021 The Qt Company Ltd.
 +// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -1258,6 +1270,8 @@ index 0000000..0da2b37
 +        qint64 windowStartNs = 0;
 +        qint64 lastFlushNs = 0;
 +        qint64 frames = 0;
++        qint64 beginUsSum = 0;
++        qint64 beginUsMax = 0;
 +        qint64 paintUsSum = 0;
 +        qint64 paintUsMax = 0;
 +        qint64 gapUsSum = 0;
@@ -1283,6 +1297,7 @@ index 0000000..0da2b37
 +    QRegion m_pendingDirtyRegion;
 +    QImage::Format m_textureSourceFormat = QImage::Format_Invalid;
 +    qint64 m_paintStartNs = 0;
++    qint64 m_beginEndNs = 0;
 +    qint64 m_paintEndNs = 0;
 +    qint64 m_lastUploadBytes = 0;
 +    qint64 m_lastDirtyPct = 0;

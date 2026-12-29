@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "OBSAndroidInput.hpp"
+#include "OBSAndroidScrollCache.hpp"
 #include "OBSAndroidVSyncAnimationDriver.hpp"
 
 #include <OBSApp.hpp>
@@ -802,15 +803,22 @@ static QScroller *flickScrollerForArea(QAbstractScrollArea *area)
 	QWidget *vp = area->viewport();
 	if (!vp)
 		return nullptr;
-	if (QScroller::hasScroller(vp))
-		return QScroller::scroller(vp);
+	if (QScroller::hasScroller(vp)) {
+		QScroller *existing = QScroller::scroller(vp);
+		if (existing)
+			obsAndroidAttachScrollCache(area, existing);
+		return existing;
+	}
 
 	if (auto *itemView = qobject_cast<QAbstractItemView *>(area)) {
 		itemView->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
 		itemView->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
 	}
 
-	return configureFlickScroller(vp);
+	QScroller *scroller = configureFlickScroller(vp);
+	if (scroller)
+		obsAndroidAttachScrollCache(area, scroller);
+	return scroller;
 }
 
 static void fitPopupToSafeArea(QWidget *popup, const QWidget *anchor, int paddingPx, bool clampSize)
@@ -1548,18 +1556,21 @@ protected:
 			QWidget *pw = static_cast<QWidget *>(watched);
 			if (longPressMenuShown && ev->type() == QEvent::Show && qobject_cast<QMenu *>(pw))
 				*longPressMenuShown = true;
-			if (ev->type() == QEvent::Show && qobject_cast<QScrollArea *>(pw)) {
-				if (auto *dlg = qobject_cast<QDialog *>(pw->window());
-				    dlg && dlg->isVisible() && !dlg->property("_obsAndroidExpandScheduled").toBool()) {
-					dlg->setProperty("_obsAndroidExpandScheduled", true);
-					QPointer<QDialog> safeDlg(dlg);
-					QTimer::singleShot(0, dlg, [safeDlg] {
-						if (!safeDlg)
-							return;
-						safeDlg->setProperty("_obsAndroidExpandScheduled", false);
-						if (safeDlg->isVisible())
-							expandMasterDetailDialogIfClipped(safeDlg);
-					});
+			if (ev->type() == QEvent::Show) {
+				if (auto *scrollArea = qobject_cast<QScrollArea *>(pw)) {
+					obsAndroidScheduleScrollCacheWarmup(scrollArea);
+					if (auto *dlg = qobject_cast<QDialog *>(scrollArea->window());
+					    dlg && dlg->isVisible() && !dlg->property("_obsAndroidExpandScheduled").toBool()) {
+						dlg->setProperty("_obsAndroidExpandScheduled", true);
+						QPointer<QDialog> safeDlg(dlg);
+						QTimer::singleShot(0, dlg, [safeDlg] {
+							if (!safeDlg)
+								return;
+							safeDlg->setProperty("_obsAndroidExpandScheduled", false);
+							if (safeDlg->isVisible())
+								expandMasterDetailDialogIfClipped(safeDlg);
+						});
+					}
 				}
 			}
 			if (!pw->isWindow() || pw == static_cast<OBSApp *>(qApp)->GetMainWindow())
