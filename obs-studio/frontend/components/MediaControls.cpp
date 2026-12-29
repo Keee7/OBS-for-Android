@@ -1,5 +1,6 @@
 #include "MediaControls.hpp"
 
+#include <QEvent>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHideEvent>
@@ -325,7 +326,32 @@ void MediaControls::SetPausedState()
 namespace {
 constexpr char kLastSecProp[] = "_obs_last_sec";
 constexpr char kLastCountDownProp[] = "_obs_last_countdown";
+#ifdef __ANDROID__
+constexpr char kLastSizeKeyProp[] = "_obs_last_size_key";
+
+int ComputeLabelWidth(const QLabel *label, const QString &text)
+{
+	const QFontMetrics fm(label->font());
+	const QMargins cm = label->contentsMargins();
+	const int extra = cm.left() + cm.right() + 2 * label->margin() + 2 * label->frameWidth() + 4;
+	return fm.horizontalAdvance(text) + extra;
+}
+
+int ComputeLabelHeight(const QLabel *label)
+{
+	const QFontMetrics fm(label->font());
+	const QMargins cm = label->contentsMargins();
+	const int extra = cm.top() + cm.bottom() + 2 * label->margin() + 2 * label->frameWidth();
+	return std::max(fm.height() + extra, label->sizeHint().height());
+}
+
+void clearLabelSizeCache(QLabel *label)
+{
+	label->setProperty(kLastSizeKeyProp, QVariant());
+}
+#else
 constexpr char kLastFontKeyProp[] = "_obs_last_font_key";
+#endif
 
 void resetTimeLabelCache(QLabel *label)
 {
@@ -333,8 +359,44 @@ void resetTimeLabelCache(QLabel *label)
 	label->setProperty(kLastCountDownProp, QVariant());
 }
 
-void ensureStableLabelWidth(QLabel *label, const QString &sampleText)
+void setLabelTextIfChanged(QLabel *label, const QString &text)
 {
+	if (label->text() != text) {
+		label->setText(text);
+	}
+}
+
+void ensureStableLabelSize(QLabel *label, const QString &sampleText, const QString &currentText = QString())
+{
+#ifdef __ANDROID__
+	const QString sizeKey = QStringLiteral("%1|%2|%3")
+					.arg(label->font().key())
+					.arg(label->devicePixelRatioF(), 0, 'f', 3)
+					.arg(sampleText);
+	const bool isFixed = label->minimumWidth() == label->maximumWidth() &&
+			     label->minimumHeight() == label->maximumHeight() && label->minimumWidth() > 0 &&
+			     label->minimumHeight() > 0;
+	if (isFixed && label->property(kLastSizeKeyProp).toString() == sizeKey) {
+		if (!currentText.isEmpty()) {
+			const int neededW = ComputeLabelWidth(label, currentText);
+			if (neededW > label->minimumWidth()) {
+				label->setFixedSize(neededW, label->minimumHeight());
+			}
+		}
+		return;
+	}
+
+	label->ensurePolished();
+	const QString effectiveText = currentText.isEmpty() ? label->text() : currentText;
+	const int w = std::max(ComputeLabelWidth(label, sampleText), ComputeLabelWidth(label, effectiveText));
+	const int h = ComputeLabelHeight(label);
+	if (label->minimumWidth() != w || label->maximumWidth() != w || label->minimumHeight() != h ||
+	    label->maximumHeight() != h) {
+		label->setFixedSize(w, h);
+	}
+	label->setProperty(kLastSizeKeyProp, sizeKey);
+#else
+	Q_UNUSED(currentText);
 	const QString fontKey = label->font().key();
 	if (label->property(kLastFontKeyProp).toString() == fontKey) {
 		return;
@@ -345,6 +407,7 @@ void ensureStableLabelWidth(QLabel *label, const QString &sampleText)
 		label->setMinimumWidth(minW);
 	}
 	label->setProperty(kLastFontKeyProp, fontKey);
+#endif
 }
 
 void updateTimeLabelIfChanged(QLabel *label, int seconds, bool negativePrefix, const QString &formatted)
@@ -355,7 +418,18 @@ void updateTimeLabelIfChanged(QLabel *label, int seconds, bool negativePrefix, c
 		return;
 	}
 
-	label->setText(negativePrefix ? (QLatin1Char('-') + formatted) : formatted);
+	const QString newText = negativePrefix ? (QLatin1Char('-') + formatted) : formatted;
+#ifdef __ANDROID__
+	const int neededW = ComputeLabelWidth(label, newText);
+	const bool fixedW = label->minimumWidth() == label->maximumWidth() && label->minimumWidth() > 0;
+	const bool fixedH = label->minimumHeight() == label->maximumHeight() && label->minimumHeight() > 0;
+	if (!fixedW || !fixedH || neededW > label->minimumWidth()) {
+		const int targetW = fixedW ? std::max(neededW, label->minimumWidth()) : neededW;
+		const int targetH = fixedH ? label->minimumHeight() : ComputeLabelHeight(label);
+		label->setFixedSize(targetW, targetH);
+	}
+#endif
+	setLabelTextIfChanged(label, newText);
 	label->setProperty(kLastSecProp, seconds);
 	label->setProperty(kLastCountDownProp, negativePrefix);
 }
@@ -364,7 +438,7 @@ template<typename FormatFn>
 void syncMediaTimeLabels(QLabel *timerLabel, QLabel *durationLabel, bool compact, bool countDownTimer,
 			 int64_t timeMs, int64_t durationMs, FormatFn &&formatFn)
 {
-	ensureStableLabelWidth(timerLabel, QStringLiteral("88:88:88"));
+	ensureStableLabelSize(timerLabel, QStringLiteral("88:88:88"));
 	const int curSec = (int)(timeMs / 1000);
 	const QVariant prevTimer = timerLabel->property(kLastSecProp);
 	if (!prevTimer.isValid() || prevTimer.toInt() != curSec) {
@@ -375,7 +449,7 @@ void syncMediaTimeLabels(QLabel *timerLabel, QLabel *durationLabel, bool compact
 		return;
 	}
 
-	ensureStableLabelWidth(durationLabel, QStringLiteral("-88:88:88"));
+	ensureStableLabelSize(durationLabel, QStringLiteral("-88:88:88"));
 	const int64_t durMs = countDownTimer ? std::max<int64_t>(0, durationMs - timeMs) : durationMs;
 	const int durSec = (int)(durMs / 1000);
 	const QVariant prevDur = durationLabel->property(kLastSecProp);
@@ -386,6 +460,49 @@ void syncMediaTimeLabels(QLabel *timerLabel, QLabel *durationLabel, bool compact
 	}
 }
 } // namespace
+
+#ifdef __ANDROID__
+void MediaControls::changeEvent(QEvent *event)
+{
+	QWidget::changeEvent(event);
+	if (!event) {
+		return;
+	}
+
+	const QEvent::Type type = event->type();
+	if (type == QEvent::StyleChange || type == QEvent::FontChange
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+	    || type == QEvent::DevicePixelRatioChange
+#endif
+	) {
+		RefreshStableLabelSizes();
+	}
+}
+
+void MediaControls::RefreshStableLabelSizes()
+{
+	if (updatingLabelSizes || !ui || !ui->timerLabel || !ui->durationLabel) {
+		return;
+	}
+
+	updatingLabelSizes = true;
+	clearLabelSizeCache(ui->timerLabel);
+	clearLabelSizeCache(ui->durationLabel);
+	if (isSlideshow) {
+		ensureStableLabelSize(ui->timerLabel, QStringLiteral("999"), ui->timerLabel->text());
+		if (!compact) {
+			ensureStableLabelSize(ui->durationLabel, QStringLiteral("999"), ui->durationLabel->text());
+		}
+	} else {
+		ensureStableLabelSize(ui->timerLabel, QStringLiteral("88:88:88"), ui->timerLabel->text());
+		if (!compact) {
+			ensureStableLabelSize(ui->durationLabel, QStringLiteral("-88:88:88"),
+					      ui->durationLabel->text());
+		}
+	}
+	updatingLabelSizes = false;
+}
+#endif
 
 void MediaControls::SetRestartState()
 {
@@ -399,11 +516,21 @@ void MediaControls::SetRestartState()
 	resetTimeLabelCache(ui->timerLabel);
 	resetTimeLabelCache(ui->durationLabel);
 	if (!isSlideshow) {
-		ui->timerLabel->setText("--:--:--");
-		ui->durationLabel->setText("--:--:--");
+		const QString text = QStringLiteral("--:--:--");
+		ensureStableLabelSize(ui->timerLabel, QStringLiteral("88:88:88"), text);
+		setLabelTextIfChanged(ui->timerLabel, text);
+		if (!compact) {
+			ensureStableLabelSize(ui->durationLabel, QStringLiteral("-88:88:88"), text);
+			setLabelTextIfChanged(ui->durationLabel, text);
+		}
 	} else {
-		ui->timerLabel->setText("-");
-		ui->durationLabel->setText("-");
+		const QString text = QStringLiteral("-");
+		ensureStableLabelSize(ui->timerLabel, QStringLiteral("999"), text);
+		setLabelTextIfChanged(ui->timerLabel, text);
+		if (!compact) {
+			ensureStableLabelSize(ui->durationLabel, QStringLiteral("999"), text);
+			setLabelTextIfChanged(ui->durationLabel, text);
+		}
 	}
 
 	ui->slider->setEnabled(false);
@@ -699,12 +826,13 @@ void MediaControls::UpdateSlideCounter()
 
 	resetTimeLabelCache(ui->timerLabel);
 	resetTimeLabelCache(ui->durationLabel);
-	if (total > 0) {
-		ui->timerLabel->setText(QString::number(slide + 1));
-		ui->durationLabel->setText(QString::number(total));
-	} else {
-		ui->timerLabel->setText("-");
-		ui->durationLabel->setText("-");
+	const QString timerText = (total > 0) ? QString::number(slide + 1) : QStringLiteral("-");
+	const QString durationText = (total > 0) ? QString::number(total) : QStringLiteral("-");
+	ensureStableLabelSize(ui->timerLabel, QStringLiteral("999"), timerText);
+	setLabelTextIfChanged(ui->timerLabel, timerText);
+	if (!compact) {
+		ensureStableLabelSize(ui->durationLabel, QStringLiteral("999"), durationText);
+		setLabelTextIfChanged(ui->durationLabel, durationText);
 	}
 }
 
