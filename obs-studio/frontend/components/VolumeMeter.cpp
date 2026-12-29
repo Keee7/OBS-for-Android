@@ -1,26 +1,173 @@
 #include "VolumeMeter.hpp"
 
 #include <OBSApp.hpp>
+#include <QApplication>
 #include <QEvent>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QStyleOption>
 #include <QTimer>
 
-#include "moc_VolumeMeter.cpp"
+#include <vector>
 
-QPointer<QTimer> VolumeMeter::updateTimer = nullptr;
-int VolumeMeter::visibleMeterCount = 0;
+#include "moc_VolumeMeter.cpp"
 
 namespace {
 constexpr int INDICATOR_THICKNESS = 3;
 constexpr int CLIP_FLASH_DURATION_MS = 1000;
 constexpr int TICK_SIZE = 2;
 constexpr int TICK_DB_INTERVAL = 6;
+constexpr int IDLE_CHECK_INITIAL_MS = 600;
+constexpr int IDLE_CHECK_REPEAT_MS = 1000;
 
 constexpr const char *TICK_LABEL_TOKEN = "-88";
 constexpr float TICK_LABEL_HEIGHT_SCALE_FACTOR = 0.8f;
 } // namespace
+
+class VolumeMeterController : public QObject {
+public:
+	static VolumeMeterController *instance(bool create = false)
+	{
+		if (!s_instance && create && qApp) {
+			s_instance = new VolumeMeterController(qApp);
+		}
+		return s_instance;
+	}
+
+	void registerMeter(VolumeMeter *meter)
+	{
+		if (std::find(meters.begin(), meters.end(), meter) == meters.end()) {
+			meters.push_back(meter);
+		}
+	}
+
+	void unregisterMeter(VolumeMeter *meter)
+	{
+		auto it = std::find(meters.begin(), meters.end(), meter);
+		if (it != meters.end()) {
+			meters.erase(it);
+		}
+	}
+
+	void applyDelta(obs_volume_meter_state::RefDelta delta)
+	{
+		const bool hadSilent = pool.silentCount > 0;
+		pool.apply(delta);
+		syncTimers(!hadSilent && pool.silentCount > 0);
+	}
+
+private:
+	explicit VolumeMeterController(QObject *parent) : QObject(parent)
+	{
+#ifdef __ANDROID__
+		updateTimer.setTimerType(Qt::CoarseTimer);
+		updateTimer.setInterval(66);
+#else
+		updateTimer.setTimerType(Qt::PreciseTimer);
+		updateTimer.setInterval(16);
+#endif
+		idleCheckTimer.setSingleShot(true);
+		idleCheckTimer.setTimerType(Qt::CoarseTimer);
+
+		connect(&updateTimer, &QTimer::timeout, this, [this]() { onUpdateTimeout(); });
+		connect(&idleCheckTimer, &QTimer::timeout, this, [this]() { onIdleCheckTimeout(); });
+
+#ifdef __ANDROID__
+		if (qApp) {
+			const Qt::ApplicationState st = QGuiApplication::applicationState();
+			pool.appSuspended =
+				(st == Qt::ApplicationSuspended || st == Qt::ApplicationHidden);
+			connect(qApp, &QGuiApplication::applicationStateChanged, this,
+				[this](Qt::ApplicationState state) {
+					const bool suspended = (state == Qt::ApplicationSuspended ||
+								state == Qt::ApplicationHidden);
+					if (pool.appSuspended == suspended)
+						return;
+					pool.appSuspended = suspended;
+					if (!suspended) {
+						refreshModalOcclusionAll();
+					}
+					syncTimers(true);
+				});
+			connect(
+				qApp, &QGuiApplication::focusWindowChanged, this,
+				[this](QWindow *) { refreshModalOcclusionAll(); }, Qt::QueuedConnection);
+		}
+#endif
+	}
+
+	void syncTimers(bool initialIdleArm)
+	{
+		if (pool.shouldRunUpdateTimer()) {
+			if (!updateTimer.isActive())
+				updateTimer.start();
+		} else if (updateTimer.isActive()) {
+			updateTimer.stop();
+		}
+
+		if (pool.shouldRunIdleCheckTimer()) {
+			if (!idleCheckTimer.isActive())
+				idleCheckTimer.start(initialIdleArm ? IDLE_CHECK_INITIAL_MS : IDLE_CHECK_REPEAT_MS);
+		} else if (idleCheckTimer.isActive()) {
+			idleCheckTimer.stop();
+		}
+	}
+
+	void onUpdateTimeout()
+	{
+		if (pool.appSuspended) {
+			syncTimers(false);
+			return;
+		}
+		// Copy pointer list defensively in case a callback modifies visibility/registration.
+		const std::vector<VolumeMeter *> snapshot = meters;
+		for (VolumeMeter *meter : snapshot) {
+			if (std::find(meters.begin(), meters.end(), meter) == meters.end())
+				continue;
+			if (!meter->needsTimerTick())
+				continue;
+			meter->onUpdateTimerTick();
+		}
+	}
+
+	void onIdleCheckTimeout()
+	{
+		if (pool.appSuspended) {
+			syncTimers(false);
+			return;
+		}
+		const uint64_t nowNs = os_gettime_ns();
+		const std::vector<VolumeMeter *> snapshot = meters;
+		for (VolumeMeter *meter : snapshot) {
+			if (std::find(meters.begin(), meters.end(), meter) == meters.end())
+				continue;
+			meter->onIdleCheckTick(nowNs);
+		}
+		syncTimers(false);
+	}
+
+#ifdef __ANDROID__
+	void refreshModalOcclusionAll()
+	{
+		const std::vector<VolumeMeter *> snapshot = meters;
+		for (VolumeMeter *meter : snapshot) {
+			if (std::find(meters.begin(), meters.end(), meter) == meters.end())
+				continue;
+			meter->refreshModalOcclusion();
+		}
+	}
+#endif
+
+	static QPointer<VolumeMeterController> s_instance;
+	QTimer updateTimer;
+	QTimer idleCheckTimer;
+	obs_volume_meter_state::TimerPoolState pool;
+	std::vector<VolumeMeter *> meters;
+};
+
+QPointer<VolumeMeterController> VolumeMeterController::s_instance = nullptr;
 
 static inline QColor color_from_int(long long val)
 {
@@ -330,68 +477,15 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 	destroyedSignal =
 		OBSSignal(obs_source_get_signal_handler(source), "destroy", &VolumeMeter::obsSourceDestroyed, this);
 
-	if (!updateTimer) {
-		updateTimer = new QTimer(qApp);
-#ifdef __ANDROID__
-		updateTimer->setTimerType(Qt::CoarseTimer);
-		updateTimer->setInterval(66);
-#else
-		updateTimer->setTimerType(Qt::PreciseTimer);
-		updateTimer->setInterval(16);
-#endif
+	if (auto *ctrl = VolumeMeterController::instance(true)) {
+		ctrl->registerMeter(this);
 	}
-
-	connect(updateTimer, &QTimer::timeout, this, [this]() {
-		if (!isVisible() || size().isEmpty()) {
-			return;
-		}
-		if (needLayoutChange()) {
-			doLayout();
-			needsRedraw.store(false, std::memory_order_release);
-			update();
-			return;
-		}
-		bool dirty = needsRedraw.exchange(false, std::memory_order_acq_rel);
-		if (!dirty) {
-			if (!settledAtFloor.load(std::memory_order_acquire)) {
-				dirty = true;
-			} else if (!lastPaintedIdle) {
-				const uint64_t lastTs = lastUpdateTimeNs.load(std::memory_order_acquire);
-				if ((os_gettime_ns() - lastTs) > 500000000ULL) {
-					dirty = true;
-				}
-			}
-		}
-		if (!dirty) {
-			return;
-		}
-
-		const uint64_t ts = os_gettime_ns();
-		const bool idle = advanceBallistics(ts);
-		const PaintedSnapshot curSnap = captureSnapshot(idle);
-		lastPaintedIdle = idle;
-		settledAtFloor.store(curSnap.atFloor, std::memory_order_release);
-
-		const QRegion delta = computeDeltaRegion(lastSnapshot, curSnap);
-		if (delta.isEmpty()) {
-			if (hasPendingTimerSnapshot)
-				pendingTimerSnapshot = curSnap;
-			return;
-		}
-
-		if (hasPendingTimerSnapshot)
-			pendingTimerRegion += delta;
-		else
-			pendingTimerRegion = delta;
-		pendingTimerSnapshot = curSnap;
-		hasPendingTimerSnapshot = true;
-		update(delta);
-	});
 
 	connect(App(), &OBSApp::StyleChanged, this, [this]() {
 		updateTickLabelTokenSize();
 		updateBackgroundCache(true);
 		doLayout();
+		wakeForVisualChange();
 	});
 
 	style()->polish(this);
@@ -401,22 +495,188 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 
 VolumeMeter::~VolumeMeter()
 {
-	setTimerVisible(false);
 	obs_volmeter_remove_callback(obsVolumeMeter, obsVolMeterChanged, this);
 	obs_volmeter_detach_source(obsVolumeMeter);
+	if (auto *ctrl = VolumeMeterController::instance()) {
+		ctrl->applyDelta(activity.onHide());
+		ctrl->unregisterMeter(this);
+	} else {
+		activity.onHide();
+	}
 }
 
-void VolumeMeter::setTimerVisible(bool visible)
+bool VolumeMeter::needsTimerTick() const
 {
-	if (countedAsVisible == visible)
-		return;
-	countedAsVisible = visible;
-	if (visible) {
-		if (++visibleMeterCount == 1 && updateTimer)
-			updateTimer->start();
-	} else if (--visibleMeterCount == 0 && updateTimer) {
-		updateTimer->stop();
+	return activity.needsTimerTick();
+}
+
+bool VolumeMeter::isOccludedByModal() const
+{
+#ifdef __ANDROID__
+	QWidget *modal = QApplication::activeModalWidget();
+	QWidget *myWin = window();
+	if (!modal || !myWin)
+		return false;
+	QWidget *modalWin = modal->window();
+	if (!modalWin)
+		return false;
+	const QRect modalGeom = modalWin->geometry();
+	const QRect myGeom = myWin->geometry();
+	const QRect widgetGlobalGeom(mapToGlobal(QPoint(0, 0)), size());
+	return obs_volume_meter_state::isOccludedByModalWindow(
+		true, modalWin == myWin, modalWin->isVisible(),
+		obs_volume_meter_state::RectI{modalGeom.x(), modalGeom.y(), modalGeom.width(), modalGeom.height()},
+		obs_volume_meter_state::RectI{myGeom.x(), myGeom.y(), myGeom.width(), myGeom.height()},
+		obs_volume_meter_state::RectI{widgetGlobalGeom.x(), widgetGlobalGeom.y(), widgetGlobalGeom.width(),
+					      widgetGlobalGeom.height()});
+#else
+	return false;
+#endif
+}
+
+void VolumeMeter::setOccluded(bool occluded)
+{
+	if (auto *ctrl = VolumeMeterController::instance()) {
+		ctrl->applyDelta(activity.onOccluded(occluded, !size().isEmpty()));
+	} else {
+		activity.onOccluded(occluded, !size().isEmpty());
 	}
+}
+
+void VolumeMeter::refreshModalOcclusion()
+{
+#ifdef __ANDROID__
+	if (!activity.visible)
+		return;
+	const bool occluded = isOccludedByModal();
+	if (activity.occluded != occluded) {
+		setOccluded(occluded);
+	}
+#endif
+}
+
+void VolumeMeter::wakeForVisualChange()
+{
+#ifdef __ANDROID__
+	if (activity.visible && isOccludedByModal()) {
+		setOccluded(true);
+		return;
+	}
+#endif
+	if (auto *ctrl = VolumeMeterController::instance(true)) {
+		ctrl->applyDelta(activity.onVisualWake(!size().isEmpty()));
+	} else {
+		activity.onVisualWake(!size().isEmpty());
+	}
+}
+
+void VolumeMeter::wakeFromAudioThread()
+{
+#ifdef __ANDROID__
+	if (activity.visible && isOccludedByModal()) {
+		activity.wakePosted.store(false, std::memory_order_release);
+		setOccluded(true);
+		return;
+	}
+#endif
+	if (auto *ctrl = VolumeMeterController::instance(true)) {
+		ctrl->applyDelta(activity.onWakeFromAudio(!size().isEmpty()));
+	} else {
+		activity.onWakeFromAudio(!size().isEmpty());
+	}
+}
+
+void VolumeMeter::onIdleCheckTick(uint64_t nowNs)
+{
+#ifdef __ANDROID__
+	if (activity.visible && isOccludedByModal()) {
+		setOccluded(true);
+		return;
+	}
+#endif
+	if (auto *ctrl = VolumeMeterController::instance()) {
+		ctrl->applyDelta(activity.onIdleCheckTick(nowNs, !size().isEmpty()));
+	}
+}
+
+void VolumeMeter::onUpdateTimerTick()
+{
+	if (!isVisible()) {
+		if (auto *ctrl = VolumeMeterController::instance())
+			ctrl->applyDelta(activity.onHide());
+		return;
+	}
+	if (size().isEmpty()) {
+		if (auto *ctrl = VolumeMeterController::instance())
+			ctrl->applyDelta(activity.onShow(false));
+		return;
+	}
+#ifdef __ANDROID__
+	if (isOccludedByModal()) {
+		setOccluded(true);
+		return;
+	}
+#endif
+	if (needLayoutChange()) {
+		doLayout();
+		activity.needsRedraw.store(false, std::memory_order_release);
+		update();
+		return;
+	}
+
+	const uint64_t ts = os_gettime_ns();
+	const uint64_t observedLastUpdateTs = activity.lastUpdateTimeNs.load(std::memory_order_acquire);
+	bool dirty = activity.needsRedraw.exchange(false, std::memory_order_acq_rel);
+	if (!dirty) {
+		if (!activity.settledAtFloor.load(std::memory_order_acquire) || clipping) {
+			dirty = true;
+		} else if (!lastPaintedIdle) {
+			if (observedLastUpdateTs == 0 ||
+			    (ts > observedLastUpdateTs &&
+			     (ts - observedLastUpdateTs) > obs_volume_meter_state::kIdleTimeoutNs)) {
+				dirty = true;
+			}
+		}
+	}
+
+	if (!dirty) {
+		if (auto *ctrl = VolumeMeterController::instance()) {
+			ctrl->applyDelta(activity.onTickResult(
+				/*atFloor=*/true, /*deltaEmpty=*/true, /*paintedIdle=*/lastPaintedIdle,
+				/*clipping=*/clipping, /*hasPendingSnapshot=*/hasPendingTimerSnapshot,
+				observedLastUpdateTs));
+		}
+		return;
+	}
+
+	const bool idle = advanceBallistics(ts);
+	const PaintedSnapshot curSnap = captureSnapshot(idle);
+	lastPaintedIdle = idle;
+
+	const QRegion delta = computeDeltaRegion(lastSnapshot, curSnap);
+	if (delta.isEmpty()) {
+		if (hasPendingTimerSnapshot)
+			pendingTimerSnapshot = curSnap;
+		if (auto *ctrl = VolumeMeterController::instance()) {
+			ctrl->applyDelta(activity.onTickResult(
+				curSnap.atFloor, /*deltaEmpty=*/true, /*paintedIdle=*/idle, /*clipping=*/clipping,
+				/*hasPendingSnapshot=*/hasPendingTimerSnapshot, observedLastUpdateTs));
+		}
+		return;
+	}
+
+	if (hasPendingTimerSnapshot)
+		pendingTimerRegion += delta;
+	else
+		pendingTimerRegion = delta;
+	pendingTimerSnapshot = curSnap;
+	hasPendingTimerSnapshot = true;
+	if (auto *ctrl = VolumeMeterController::instance()) {
+		ctrl->applyDelta(activity.onTickResult(
+			curSnap.atFloor, /*deltaEmpty=*/false, /*paintedIdle=*/idle, /*clipping=*/clipping,
+			/*hasPendingSnapshot=*/true, observedLastUpdateTs));
+	}
+	update(delta);
 }
 
 void VolumeMeter::obsSourceDestroyed(void *data, calldata_t *)
@@ -442,14 +702,12 @@ void VolumeMeter::setLevels(const float magnitude[MAX_AUDIO_CHANNELS], const flo
 			anySignal = true;
 		}
 	}
-	lastUpdateTimeNs.store(ts, std::memory_order_release);
-
 	// In case there are more updates then redraws we must make sure
 	// that the ballistics of peak and hold are recalculated.
 	locker.unlock();
 	calculateBallistics(ts);
-	if (anySignal || !settledAtFloor.load(std::memory_order_acquire)) {
-		needsRedraw.store(true, std::memory_order_release);
+	if (activity.onAudioLevels(ts, anySignal)) {
+		QMetaObject::invokeMethod(this, &VolumeMeter::wakeFromAudioThread, Qt::QueuedConnection);
 	}
 }
 
@@ -504,7 +762,7 @@ void VolumeMeter::setVertical(bool vertical_)
 
 	vertical = vertical_;
 	doLayout();
-	needsRedraw.store(true, std::memory_order_release);
+	wakeForVisualChange();
 	update();
 }
 
@@ -745,7 +1003,7 @@ void VolumeMeter::updateBackgroundCache(bool force)
 
 	if (size().isEmpty()) {
 		if (force) {
-			needsRedraw.store(true, std::memory_order_release);
+			activity.needsRedraw.store(true, std::memory_order_release);
 		}
 		return;
 	}
@@ -813,7 +1071,7 @@ void VolumeMeter::updateBackgroundCache(bool force)
 	}
 
 	if (force) {
-		needsRedraw.store(true, std::memory_order_release);
+		wakeForVisualChange();
 		update();
 	}
 }
@@ -915,7 +1173,7 @@ VolumeMeter::PaintedSnapshot VolumeMeter::captureSnapshot(bool idle)
 	if (triggeredClip && !clipping) {
 		QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [this]() {
 			clipping = false;
-			needsRedraw.store(true, std::memory_order_release);
+			wakeForVisualChange();
 		});
 		clipping = true;
 		atFloor = false;
@@ -1001,9 +1259,15 @@ QRegion VolumeMeter::computeDeltaRegion(const PaintedSnapshot &prev, const Paint
 void VolumeMeter::paintEvent(QPaintEvent *event)
 {
 	const QRegion paintedRegion = event ? event->region() : QRegion(rect());
-	const bool fullBarPaint = paintedRegion.contains(getBarRect()) || paintedRegion.contains(rect());
-	const bool usePending = !fullBarPaint && hasPendingTimerSnapshot &&
-				pendingTimerRegion.subtracted(paintedRegion).isEmpty();
+	const QRect barRect = getBarRect();
+	const bool barRectCovered = !paintedRegion.isEmpty() && !barRect.isEmpty() &&
+				    QRegion(barRect).subtracted(paintedRegion).isEmpty();
+	const bool pendingCovered = hasPendingTimerSnapshot && !paintedRegion.isEmpty() &&
+				    pendingTimerRegion.subtracted(paintedRegion).isEmpty();
+	const auto paintMode = obs_volume_meter_state::selectPaintMode(
+		paintedRegion.isEmpty(), barRectCovered, hasPendingTimerSnapshot, pendingCovered);
+	const bool usePending = (paintMode == obs_volume_meter_state::PaintMode::UsePending);
+	const bool fullBarPaint = (paintMode == obs_volume_meter_state::PaintMode::FullBar);
 
 	const uint64_t ts = os_gettime_ns();
 	PaintedSnapshot drawSnap;
@@ -1013,7 +1277,7 @@ void VolumeMeter::paintEvent(QPaintEvent *event)
 		const bool idle = advanceBallistics(ts);
 		drawSnap = captureSnapshot(idle);
 		lastPaintedIdle = idle;
-		settledAtFloor.store(drawSnap.atFloor, std::memory_order_release);
+		activity.settledAtFloor.store(drawSnap.atFloor, std::memory_order_release);
 	}
 
 	QPainter painter(this);
@@ -1116,7 +1380,7 @@ void VolumeMeter::resizeEvent(QResizeEvent *event)
 	lastSnapshot.valid = false;
 	hasPendingTimerSnapshot = false;
 	pendingTimerRegion = QRegion();
-	needsRedraw.store(true, std::memory_order_release);
+	wakeForVisualChange();
 	return QWidget::resizeEvent(event);
 }
 
@@ -1125,14 +1389,26 @@ void VolumeMeter::showEvent(QShowEvent *event)
 	lastSnapshot.valid = false;
 	hasPendingTimerSnapshot = false;
 	pendingTimerRegion = QRegion();
-	needsRedraw.store(true, std::memory_order_release);
-	setTimerVisible(true);
+	if (auto *ctrl = VolumeMeterController::instance(true)) {
+		ctrl->applyDelta(activity.onShow(!size().isEmpty()));
+	} else {
+		activity.onShow(!size().isEmpty());
+	}
+#ifdef __ANDROID__
+	if (isOccludedByModal()) {
+		setOccluded(true);
+	}
+#endif
 	QWidget::showEvent(event);
 }
 
 void VolumeMeter::hideEvent(QHideEvent *event)
 {
-	setTimerVisible(false);
+	if (auto *ctrl = VolumeMeterController::instance()) {
+		ctrl->applyDelta(activity.onHide());
+	} else {
+		activity.onHide();
+	}
 	QWidget::hideEvent(event);
 }
 
