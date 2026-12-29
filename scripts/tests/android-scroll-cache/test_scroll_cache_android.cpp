@@ -2482,6 +2482,72 @@ static void testPostFlushDeferredPrerenderAndCancel()
 	std::printf("PASS: testPostFlushDeferredPrerenderAndCancel\n");
 }
 
+// Test 53: Fast QScrollBar with Yami-style `margin-left: 9px` and handle `margin: 2px` MUST NOT
+// widen into the left margin gutter during active scrolling (idle vs active pixel width match).
+static void testFastScrollBarMatchesNativeMarginAndWidth()
+{
+	QWidget *content = nullptr;
+	QScroller *scroller = nullptr;
+	QScrollArea *area = makeBasicArea(&content, &scroller);
+	QScrollBar *vbar = area->verticalScrollBar();
+	CHECK(vbar != nullptr, "Test53: vbar exists");
+
+	// Exact Yami Settings QScrollBar QSS pattern: left margin gutter + 1px border + 2px handle margin.
+	vbar->setStyleSheet(QStringLiteral(
+		"QScrollBar { background-color: #1d2028; margin: 0px; border-radius: 4px; border: 1px solid #3c404b; }"
+		"QScrollBar:vertical { width: 21px; margin-left: 9px; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { border: none; background: none; height: 0px; }"
+		"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { border: none; background: none; }"
+		"QScrollBar::handle:vertical { background-color: #70788c; min-height: 32px; margin: 2px; border-radius: 2px; border: 1px solid #70788c; }"));
+	QCoreApplication::processEvents();
+
+	vbar->setValue(vbar->minimum());
+	QCoreApplication::processEvents();
+	const QImage idleImg = renderOverlayImage(vbar);
+
+	activateDrag(area, scroller);
+	QWidget *overlay = findOverlay(area);
+	CHECK(overlay && overlay->isVisible(), "Test53: overlay active");
+
+	const QImage activeImg = renderOverlayImage(vbar);
+	CHECK(idleImg.size() == activeImg.size(), "Test53: image dimensions identical");
+
+	// The 9px left margin gutter (x = 0..7) MUST remain free of groove (#1d2028) and handle (#70788c)
+	// pixels during active scrolling, matching the idle QStyle rendering!
+	const QRect leftMarginStrip(0, 8, 8, activeImg.height() - 16);
+	CHECK(!hasColorInRect(activeImg, leftMarginStrip, QColor(0x1d, 0x20, 0x28), 10),
+	      "Test53: active fast scrollbar must NOT paint groove into margin-left gutter");
+	CHECK(!hasColorInRect(activeImg, leftMarginStrip, QColor(0x70, 0x78, 0x8c), 10),
+	      "Test53: active fast scrollbar must NOT widen handle into margin-left gutter");
+
+	// Count handle-colored pixels on a middle row of the handle in both idle and active renders:
+	// width must match within +/-1px (previously widened by 2x-3x!).
+	auto countHandlePixels = [](const QImage &img) -> int {
+		int bestRowCount = 0;
+		for (int y = 0; y < img.height() / 2; ++y) {
+			int rowCount = 0;
+			for (int x = 0; x < img.width(); ++x) {
+				const QColor c = img.pixelColor(x, y);
+				if (std::abs(c.red() - 0x70) <= 12 && std::abs(c.green() - 0x78) <= 12 &&
+				    std::abs(c.blue() - 0x8c) <= 12)
+					++rowCount;
+			}
+			bestRowCount = std::max(bestRowCount, rowCount);
+		}
+		return bestRowCount;
+	};
+	const int idleHandleW = countHandlePixels(idleImg);
+	const int activeHandleW = countHandlePixels(activeImg);
+	CHECK(idleHandleW >= 4, "Test53: idle handle width detected");
+	CHECK(std::abs(activeHandleW - idleHandleW) <= 1,
+	      "Test53: active fast scrollbar handle width must match idle QStyle width (zero widening)");
+
+	stopScroller(scroller);
+	delete area;
+	std::printf("PASS: testFastScrollBarMatchesNativeMarginAndWidth (idleW=%d activeW=%d)\n", idleHandleW,
+		    activeHandleW);
+}
+
 static int runAllTests()
 {
 	qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -2544,8 +2610,9 @@ static int runAllTests()
 	testFastScrollBarSkipsWhenSliderDown();
 	testFastScrollBarThemeContrastAndThumbMovement();
 	testPostFlushDeferredPrerenderAndCancel();
+	testFastScrollBarMatchesNativeMarginAndWidth();
 
-	std::printf("PASS: 52/52 ScrollCache tests (48 core + 3 Phase 4A fast-scrollbar + 1 post-flush prerender)\n");
+	std::printf("PASS: 53/53 ScrollCache tests (48 core + 4 fast-scrollbar + 1 post-flush prerender)\n");
 	std::printf("ALL_48_SCROLL_CACHE_TESTS_PASSED\n");
 	std::fflush(stdout);
 	return 0;

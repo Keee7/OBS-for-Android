@@ -1281,23 +1281,22 @@ private:
 		bool cacheValid = false;
 		QSize cachedSize;
 		qreal cachedDpr = 0.0;
-		QRect grooveRect;
-		QColor outerBgColor;
-		QColor grooveColor;
-		QColor handleColor;
-		int handleInset = 2;
-		int minHandleLen = 28;
-		qreal grooveRadius = 4.0;
-		qreal handleRadius = 2.0;
-		QImage grooveBgImg;   // dpr=1.0 physical-pixel cached bar background + rounded groove
-		QImage handlePillImg; // dpr=1.0 physical-pixel cached rounded handle pill over grooveColor
-		QSize cachedHandlePhysSize;
+		int cachedMin = 0;
+		int cachedMax = 0;
+		int cachedPageStep = 0;
+		bool cachedInverted = false;
+		int handleCropX = 0;
+		int handleCropY = 0;
+		int sampleOriginLogical = 0;
+		int travelStart = 0;
+		int travelSpan = 0;
+		QImage grooveBgImg;   // dpr=1.0 physical-pixel QStyle-rendered track (without slider)
+		QImage handlePillImg; // dpr=1.0 physical-pixel QStyle-rendered slider (transparent outside handle)
 
 		void clearImages()
 		{
 			grooveBgImg = QImage();
 			handlePillImg = QImage();
-			cachedHandlePhysSize = QSize();
 		}
 
 		void invalidateCache()
@@ -2084,141 +2083,166 @@ private:
 		const QSize sz = bar->size();
 		if (sz.isEmpty())
 			return false;
+		const int minVal = bar->minimum();
+		const int maxVal = bar->maximum();
+		if (maxVal <= minVal)
+			return false;
+		const int pageStep = std::max(1, bar->pageStep());
+		const bool inverted = bar->invertedAppearance();
 		const qreal dpr = std::max(bar->devicePixelRatioF(), 1.0);
-		if (st.cacheValid && st.cachedSize == sz && qFuzzyCompare(st.cachedDpr, dpr))
+		if (st.cacheValid && !st.grooveBgImg.isNull() && !st.handlePillImg.isNull() && st.cachedSize == sz &&
+		    qFuzzyCompare(st.cachedDpr, dpr) && st.cachedMin == minVal && st.cachedMax == maxVal &&
+		    st.cachedPageStep == pageStep && st.cachedInverted == inverted)
 			return true;
 
 		QStyle *style = bar->style();
 		if (!style)
 			return false;
 
+		const QRect barRect = bar->rect();
+		const int barPhysW = std::max(1, static_cast<int>(std::ceil(barRect.width() * dpr)) + 1);
+		const int barPhysH = std::max(1, static_cast<int>(std::ceil(barRect.height() * dpr)) + 1);
+		const qint64 physArea = static_cast<qint64>(barPhysW) * static_cast<qint64>(barPhysH);
+		if (physArea <= 0 || physArea > 524288)
+			return false;
+
 		QStyleOptionSlider opt;
 		opt.initFrom(bar);
+		opt.state &= ~(QStyle::State_MouseOver | QStyle::State_Sunken);
 		opt.orientation = bar->orientation();
-		opt.minimum = bar->minimum();
-		opt.maximum = bar->maximum();
-		opt.sliderPosition = bar->sliderPosition();
-		opt.sliderValue = bar->value();
+		opt.minimum = minVal;
+		opt.maximum = maxVal;
 		opt.singleStep = bar->singleStep();
-		opt.pageStep = bar->pageStep();
-		opt.upsideDown = bar->invertedAppearance();
+		opt.pageStep = pageStep;
+		opt.upsideDown = false;
 		opt.subControls = QStyle::SC_All;
 		opt.activeSubControls = QStyle::SC_None;
 		if (opt.orientation == Qt::Horizontal)
 			opt.state |= QStyle::State_Horizontal;
 
-		const QRect barRect = bar->rect();
-		QRect grooveRect = style->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarGroove, bar);
-		grooveRect = grooveRect.intersected(barRect);
-		if (grooveRect.isEmpty())
-			grooveRect = barRect;
+		QStyleOptionSlider optMin = opt;
+		optMin.sliderPosition = minVal;
+		optMin.sliderValue = minVal;
+		const QRect sliderAtMin =
+			style->subControlRect(QStyle::CC_ScrollBar, &optMin, QStyle::SC_ScrollBarSlider, bar)
+				.intersected(barRect);
+		if (sliderAtMin.isEmpty())
+			return false;
 
-		QRect sliderRect = style->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSlider, bar);
-		sliderRect = sliderRect.intersected(grooveRect);
+		QStyleOptionSlider optMax = opt;
+		optMax.sliderPosition = maxVal;
+		optMax.sliderValue = maxVal;
+		const QRect sliderAtMax =
+			style->subControlRect(QStyle::CC_ScrollBar, &optMax, QStyle::SC_ScrollBarSlider, bar)
+				.intersected(barRect);
+		if (sliderAtMax.isEmpty())
+			return false;
+
+		const bool vertical = (bar->orientation() == Qt::Vertical);
+		const int travelStart = vertical ? sliderAtMin.top() : sliderAtMin.left();
+		const int travelEnd = vertical ? sliderAtMax.top() : sliderAtMax.left();
+		const int travelSpan = std::max(0, travelEnd - travelStart);
+
+		// Sample handle in the middle of the track when possible so it sits away from
+		// rounded track ends and cleanly separates from the track background.
+		const int samplePos = (travelSpan >= 8) ? (minVal + (maxVal - minVal) / 2) : minVal;
+		QStyleOptionSlider fullOpt = opt;
+		fullOpt.sliderPosition = samplePos;
+		fullOpt.sliderValue = samplePos;
+		fullOpt.subControls = QStyle::SC_All;
+		const QRect sampleSliderRect =
+			style->subControlRect(QStyle::CC_ScrollBar, &fullOpt, QStyle::SC_ScrollBarSlider, bar)
+				.intersected(barRect);
+		if (sampleSliderRect.isEmpty())
+			return false;
+
+		QStyleOptionSlider grooveOpt = fullOpt;
+		grooveOpt.subControls.setFlag(QStyle::SC_ScrollBarSlider, false);
 
 		const QColor outerBg = resolvedScrollBarOuterBgColor(bar);
-		QColor grooveColor;
-		QColor handleColor;
+		QImage grooveImg(barPhysW, barPhysH, QImage::Format_ARGB32_Premultiplied);
+		QImage fullImg(barPhysW, barPhysH, QImage::Format_ARGB32_Premultiplied);
+		if (grooveImg.isNull() || fullImg.isNull())
+			return false;
+		grooveImg.fill(outerBg);
+		fullImg.fill(outerBg);
 
-		// Sample the active QStyle/QSS once into a small 1x image so groove and handle colors
-		// match any OBS theme (Yami Dark/Light/Acri/Rachni/Classic/System) accurately.
-		const qint64 areaPx = static_cast<qint64>(sz.width()) * static_cast<qint64>(sz.height());
-		if (areaPx > 0 && areaPx <= 65536) {
-			QImage sample(sz, QImage::Format_ARGB32_Premultiplied);
-			if (!sample.isNull()) {
-				sample.fill(outerBg);
-				QPointer<AndroidScrollCacheController> self(this);
-				QPointer<QScrollBar> safeBar(bar);
-				samplingScrollBar = true;
-				{
-					QPainter sp(&sample);
-					style->drawComplexControl(QStyle::CC_ScrollBar, &opt, &sp, bar);
-				}
-				if (!self)
-					return false;
-				samplingScrollBar = false;
-				if (!safeBar || !active)
-					return false;
+		// Render exact QStyle/QSS track (preserving margin-left, borders, radii, arrows)
+		// and exact track+handle once at physical DPR so active fast-paint is pixel-identical
+		// to idle QScrollBar across every OBS theme.
+		{
+			QPointer<AndroidScrollCacheController> self(this);
+			QPointer<QScrollBar> safeBar(bar);
+			samplingScrollBar = true;
+			{
+				QPainter gp(&grooveImg);
+				gp.scale(dpr, dpr);
+				style->drawComplexControl(QStyle::CC_ScrollBar, &grooveOpt, &gp, bar);
+			}
+			if (!self)
+				return false;
+			if (safeBar && active) {
+				QPainter fp(&fullImg);
+				fp.scale(dpr, dpr);
+				style->drawComplexControl(QStyle::CC_ScrollBar, &fullOpt, &fp, bar);
+			}
+			if (!self)
+				return false;
+			samplingScrollBar = false;
+			if (!safeBar || !active)
+				return false;
+		}
 
-				if (!sliderRect.isEmpty() && sample.rect().contains(sliderRect.center())) {
-					const QColor c = sample.pixelColor(sliderRect.center());
-					if (c.isValid() && c.alpha() == 255)
-						handleColor = c;
-				}
+		const int cropX = std::clamp(static_cast<int>(std::floor(sampleSliderRect.left() * dpr)) - 1, 0,
+					     barPhysW - 1);
+		const int cropY =
+			std::clamp(static_cast<int>(std::floor(sampleSliderRect.top() * dpr)) - 1, 0, barPhysH - 1);
+		const int cropRight = std::clamp(
+			static_cast<int>(std::ceil((sampleSliderRect.left() + sampleSliderRect.width()) * dpr)) + 1,
+			cropX + 1, barPhysW);
+		const int cropBottom = std::clamp(
+			static_cast<int>(std::ceil((sampleSliderRect.top() + sampleSliderRect.height()) * dpr)) + 1,
+			cropY + 1, barPhysH);
+		const int pillW = cropRight - cropX;
+		const int pillH = cropBottom - cropY;
 
-				QPoint grooveSamplePt(-1, -1);
-				if (bar->orientation() == Qt::Vertical) {
-					if (!sliderRect.isEmpty() && grooveRect.bottom() - sliderRect.bottom() >= 4) {
-						grooveSamplePt = QPoint(grooveRect.center().x(),
-									(sliderRect.bottom() + grooveRect.bottom()) / 2);
-					} else if (!sliderRect.isEmpty() && sliderRect.top() - grooveRect.top() >= 4) {
-						grooveSamplePt = QPoint(grooveRect.center().x(),
-									(grooveRect.top() + sliderRect.top()) / 2);
-					} else {
-						grooveSamplePt = QPoint(grooveRect.center().x(), grooveRect.top() + 1);
-					}
+		QImage pillImg(pillW, pillH, QImage::Format_ARGB32_Premultiplied);
+		if (pillImg.isNull())
+			return false;
+
+		int changedPixels = 0;
+		for (int py = 0; py < pillH; ++py) {
+			const auto *fullRow = reinterpret_cast<const QRgb *>(fullImg.constScanLine(cropY + py));
+			const auto *grooveRow = reinterpret_cast<const QRgb *>(grooveImg.constScanLine(cropY + py));
+			auto *pillRow = reinterpret_cast<QRgb *>(pillImg.scanLine(py));
+			for (int px = 0; px < pillW; ++px) {
+				const QRgb fp = fullRow[cropX + px];
+				if (fp != grooveRow[cropX + px]) {
+					pillRow[px] = fp;
+					++changedPixels;
 				} else {
-					if (!sliderRect.isEmpty() && grooveRect.right() - sliderRect.right() >= 4) {
-						grooveSamplePt = QPoint((sliderRect.right() + grooveRect.right()) / 2,
-									grooveRect.center().y());
-					} else if (!sliderRect.isEmpty() && sliderRect.left() - grooveRect.left() >= 4) {
-						grooveSamplePt = QPoint((grooveRect.left() + sliderRect.left()) / 2,
-									grooveRect.center().y());
-					} else {
-						grooveSamplePt = QPoint(grooveRect.left() + 1, grooveRect.center().y());
-					}
-				}
-				if (sample.rect().contains(grooveSamplePt)) {
-					const QColor c = sample.pixelColor(grooveSamplePt);
-					if (c.isValid() && c.alpha() == 255)
-						grooveColor = c;
+					pillRow[px] = 0u;
 				}
 			}
 		}
-
-		if (!grooveColor.isValid() || grooveColor.alpha() < 255)
-			grooveColor = outerBg;
-
-		if (!handleColor.isValid() || handleColor.alpha() < 255 || handleColor == grooveColor) {
-			const QColor palMid = bar->palette().color(QPalette::Midlight);
-			const QColor palBtn = bar->palette().color(QPalette::Button);
-			if (palMid.isValid() && palMid.alpha() == 255 && palMid != grooveColor)
-				handleColor = palMid;
-			else if (palBtn.isValid() && palBtn.alpha() == 255 && palBtn != grooveColor)
-				handleColor = palBtn;
-			else
-				handleColor = (grooveColor.lightness() < 128) ? grooveColor.lighter(155)
-									      : grooveColor.darker(135);
-		}
-
-		const bool vertical = (bar->orientation() == Qt::Vertical);
-		int insetCross = 2;
-		if (!sliderRect.isEmpty()) {
-			const int d0 = vertical ? (sliderRect.left() - grooveRect.left())
-						: (sliderRect.top() - grooveRect.top());
-			const int d1 = vertical ? (grooveRect.right() - sliderRect.right())
-						: (grooveRect.bottom() - sliderRect.bottom());
-			insetCross = std::clamp(std::min(d0, d1), 0, 4);
-		}
-		const int crossDim = vertical ? grooveRect.width() : grooveRect.height();
-		if (crossDim - 2 * insetCross < 4)
-			insetCross = std::max(0, (crossDim - 4) / 2);
-
-		const int styleMinLen = style->pixelMetric(QStyle::PM_ScrollBarSliderMin, &opt, bar);
-		const int minLen = std::clamp(styleMinLen > 0 ? styleMinLen : 28, 24, 48);
+		if (changedPixels == 0)
+			return false;
 
 		st.cachedSize = sz;
 		st.cachedDpr = dpr;
-		st.grooveRect = grooveRect;
-		st.outerBgColor = outerBg;
-		st.grooveColor = grooveColor;
-		st.handleColor = handleColor;
-		st.handleInset = insetCross;
-		st.minHandleLen = minLen;
-		st.grooveRadius = std::min(4.0, std::min(grooveRect.width(), grooveRect.height()) * 0.5);
-		st.handleRadius = std::min(3.0, std::max(1.0, (crossDim - 2 * insetCross) * 0.5));
-		st.clearImages();
+		st.cachedMin = minVal;
+		st.cachedMax = maxVal;
+		st.cachedPageStep = pageStep;
+		st.cachedInverted = inverted;
+		st.handleCropX = cropX;
+		st.handleCropY = cropY;
+		st.sampleOriginLogical = vertical ? sampleSliderRect.top() : sampleSliderRect.left();
+		st.travelStart = travelStart;
+		st.travelSpan = travelSpan;
+		st.grooveBgImg = std::move(grooveImg);
+		st.handlePillImg = std::move(pillImg);
 		st.cacheValid = true;
+		updatePeakMemoryStats(0);
 		return true;
 	}
 
@@ -2230,160 +2254,63 @@ private:
 			return false;
 		const int minVal = bar->minimum();
 		const int maxVal = bar->maximum();
-		const int range = maxVal - minVal;
-		if (range <= 0)
+		if (maxVal <= minVal)
 			return false;
 
 		if (!ensureScrollBarCache(bar, st))
 			return false;
 
-		const int pageStep = std::max(1, bar->pageStep());
 		const bool vertical = (bar->orientation() == Qt::Vertical);
-		const int grooveLen = vertical ? st.grooveRect.height() : st.grooveRect.width();
-		const int inset = st.handleInset;
-		const int usableLen = std::max(1, grooveLen - 2 * inset);
-		const qint64 totalSpan = static_cast<qint64>(range) + static_cast<qint64>(pageStep);
-		int handleLen = static_cast<int>((static_cast<qint64>(usableLen) * pageStep) / totalSpan);
-		handleLen = std::clamp(handleLen, std::min(st.minHandleLen, usableLen), usableLen);
-		const int travel = std::max(0, usableLen - handleLen);
 		const int clampedVal = std::clamp(bar->value(), minVal, maxVal);
-		const int rawOffset = static_cast<int>((static_cast<qint64>(clampedVal - minVal) * travel) / range);
-		const int offset = bar->invertedAppearance() ? (travel - rawOffset) : rawOffset;
-
-		QRectF handleRect;
-		if (vertical) {
-			const int x = st.grooveRect.left() + inset;
-			const int w = std::max(2, st.grooveRect.width() - 2 * inset);
-			const int y = st.grooveRect.top() + inset + offset;
-			handleRect = QRectF(x, y, w, handleLen);
-		} else {
-			const int y = st.grooveRect.top() + inset;
-			const int h = std::max(2, st.grooveRect.height() - 2 * inset);
-			const int x = st.grooveRect.left() + inset + offset;
-			handleRect = QRectF(x, y, handleLen, h);
-		}
+		const int offsetDip = QStyle::sliderPositionFromValue(minVal, maxVal, clampedVal, st.travelSpan,
+								      bar->invertedAppearance());
+		const int logicalPos = st.travelStart + offsetDip;
 
 		QPainter painter(bar);
 		if (!painter.isActive())
 			return false;
 
-		const QRect barRect = bar->rect();
 		const qreal dpr = st.cachedDpr;
+		const int barPhysW = st.grooveBgImg.width();
+		const int barPhysH = st.grooveBgImg.height();
+		const int maxPhysX = std::max(0, barPhysW - st.handlePillImg.width());
+		const int maxPhysY = std::max(0, barPhysH - st.handlePillImg.height());
+		const int handlePhysX =
+			vertical ? st.handleCropX
+				 : std::clamp(st.handleCropX + static_cast<int>(std::llround(
+								       (logicalPos - st.sampleOriginLogical) * dpr)),
+					      0, maxPhysX);
+		const int handlePhysY =
+			vertical ? std::clamp(st.handleCropY + static_cast<int>(std::llround(
+								       (logicalPos - st.sampleOriginLogical) * dpr)),
+					      0, maxPhysY)
+				 : st.handleCropY;
+
 		const QTransform devT = painter.deviceTransform();
 		const bool canPixelBlit = (devT.type() <= QTransform::TxScale) && qFuzzyCompare(devT.m11(), dpr) &&
 					  qFuzzyCompare(devT.m22(), dpr) && painter.worldTransform().isIdentity();
 
-		bool blitted = false;
+		painter.save();
 		if (canPixelBlit) {
-			const int barPhysW = std::max(1, static_cast<int>(std::ceil(barRect.width() * dpr)) + 1);
-			const int barPhysH = std::max(1, static_cast<int>(std::ceil(barRect.height() * dpr)) + 1);
-
-			if (st.grooveBgImg.isNull() || st.grooveBgImg.width() != barPhysW ||
-			    st.grooveBgImg.height() != barPhysH) {
-				QImage bgImg(barPhysW, barPhysH, QImage::Format_ARGB32_Premultiplied);
-				if (!bgImg.isNull()) {
-					bgImg.fill(st.outerBgColor);
-					if (st.grooveColor != st.outerBgColor) {
-						QPainter gp(&bgImg);
-						gp.setPen(Qt::NoPen);
-						const QRectF groovePhys(st.grooveRect.x() * dpr,
-									st.grooveRect.y() * dpr,
-									st.grooveRect.width() * dpr,
-									st.grooveRect.height() * dpr);
-						if (st.grooveRadius > 0.5) {
-							gp.setRenderHint(QPainter::Antialiasing, true);
-							gp.setBrush(st.grooveColor);
-							gp.drawRoundedRect(groovePhys, st.grooveRadius * dpr,
-									   st.grooveRadius * dpr);
-						} else {
-							gp.fillRect(groovePhys.toAlignedRect(), st.grooveColor);
-						}
-					}
-					st.grooveBgImg = std::move(bgImg);
-				}
-			}
-
-			const int handlePhysW = std::max(1, static_cast<int>(std::llround(handleRect.width() * dpr)));
-			const int handlePhysH = std::max(1, static_cast<int>(std::llround(handleRect.height() * dpr)));
-			const QSize handlePhysSize(handlePhysW, handlePhysH);
-
-			if (st.handlePillImg.isNull() || st.cachedHandlePhysSize != handlePhysSize) {
-				QImage pillImg(handlePhysW, handlePhysH, QImage::Format_ARGB32_Premultiplied);
-				if (!pillImg.isNull()) {
-					pillImg.fill(Qt::transparent);
-					{
-						QPainter hp(&pillImg);
-						hp.setPen(Qt::NoPen);
-						hp.setRenderHint(QPainter::Antialiasing, true);
-						hp.setBrush(st.handleColor);
-						const qreal hr = std::min(st.handleRadius * dpr,
-									  std::min(handlePhysW, handlePhysH) * 0.5);
-						hp.drawRoundedRect(QRectF(0.0, 0.0, handlePhysW, handlePhysH), hr, hr);
-					}
-					st.handlePillImg = std::move(pillImg);
-					st.cachedHandlePhysSize = handlePhysSize;
-				}
-			}
-
-			if (!st.grooveBgImg.isNull() && !st.handlePillImg.isNull()) {
-				const int groovePhysLeft =
-					std::max(0, static_cast<int>(std::llround(st.grooveRect.left() * dpr)));
-				const int groovePhysTop =
-					std::max(0, static_cast<int>(std::llround(st.grooveRect.top() * dpr)));
-				const int groovePhysRight = std::min(
-					barPhysW,
-					static_cast<int>(std::llround((st.grooveRect.left() + st.grooveRect.width()) *
-								      dpr)));
-				const int groovePhysBottom = std::min(
-					barPhysH,
-					static_cast<int>(std::llround((st.grooveRect.top() + st.grooveRect.height()) *
-								      dpr)));
-				const int maxPhysX = std::max(groovePhysLeft, groovePhysRight - handlePhysW);
-				const int maxPhysY = std::max(groovePhysTop, groovePhysBottom - handlePhysH);
-				const int handlePhysX = std::clamp(
-					static_cast<int>(std::llround(handleRect.x() * dpr)), groovePhysLeft,
-					maxPhysX);
-				const int handlePhysY = std::clamp(
-					static_cast<int>(std::llround(handleRect.y() * dpr)), groovePhysTop,
-					maxPhysY);
-				// Floor-snap so x_phys=0 lands at floor(devT.dx()) <= devT.dx() and
-				// barPhysW = ceil(w*dpr)+1 covers 100% of the widget's physical clip rect.
-				const qreal snapDx = std::floor(devT.dx()) - devT.dx();
-				const qreal snapDy = std::floor(devT.dy()) - devT.dy();
-
-				painter.save();
-				painter.setCompositionMode(QPainter::CompositionMode_Source);
-				painter.setWorldTransform(
-					QTransform(1.0 / dpr, 0.0, 0.0, 1.0 / dpr, snapDx / dpr, snapDy / dpr));
-				painter.drawImage(QPoint(0, 0), st.grooveBgImg);
-				painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-				painter.drawImage(QPoint(handlePhysX, handlePhysY), st.handlePillImg);
-				painter.restore();
-				blitted = true;
-			}
-		}
-
-		if (!blitted) {
+			// Floor-snap so x_phys=0 lands at floor(devT.dx()) <= devT.dx() and
+			// barPhysW = ceil(w*dpr)+1 covers 100% of the widget's physical clip rect.
+			const qreal snapDx = std::floor(devT.dx()) - devT.dx();
+			const qreal snapDy = std::floor(devT.dy()) - devT.dy();
 			painter.setCompositionMode(QPainter::CompositionMode_Source);
-			painter.fillRect(barRect, st.outerBgColor);
-
+			painter.setWorldTransform(
+				QTransform(1.0 / dpr, 0.0, 0.0, 1.0 / dpr, snapDx / dpr, snapDy / dpr));
+			painter.drawImage(QPoint(0, 0), st.grooveBgImg);
 			painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-			painter.setPen(Qt::NoPen);
-			if (st.grooveColor != st.outerBgColor) {
-				if (st.grooveRadius > 0.5) {
-					painter.setRenderHint(QPainter::Antialiasing, true);
-					painter.setBrush(st.grooveColor);
-					painter.drawRoundedRect(QRectF(st.grooveRect), st.grooveRadius,
-								st.grooveRadius);
-				} else {
-					painter.fillRect(st.grooveRect, st.grooveColor);
-				}
-			}
-
-			painter.setRenderHint(QPainter::Antialiasing, true);
-			painter.setBrush(st.handleColor);
-			painter.drawRoundedRect(handleRect, st.handleRadius, st.handleRadius);
+			painter.drawImage(QPoint(handlePhysX, handlePhysY), st.handlePillImg);
+		} else {
+			painter.setCompositionMode(QPainter::CompositionMode_Source);
+			painter.drawImage(QRectF(0.0, 0.0, barPhysW / dpr, barPhysH / dpr), st.grooveBgImg);
+			painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+			painter.drawImage(QRectF(handlePhysX / dpr, handlePhysY / dpr,
+						 st.handlePillImg.width() / dpr, st.handlePillImg.height() / dpr),
+					  st.handlePillImg);
 		}
+		painter.restore();
 
 		if (scrollCacheDiagEnabled())
 			stats.fastScrollBarPaints++;
@@ -2530,8 +2457,8 @@ private:
 			overlay->hide();
 		restoreFastScrollBar(connectedVBar, vbarFastState, wasActive);
 		restoreFastScrollBar(connectedHBar, hbarFastState, wasActive);
-		vbarFastState.clearImages();
-		hbarFastState.clearImages();
+		vbarFastState.invalidateCache();
+		hbarFastState.invalidateCache();
 		clearTilesAndPool();
 		lastScrollY = -1;
 		if (wasActive && scrollCacheDiagEnabled()) {
