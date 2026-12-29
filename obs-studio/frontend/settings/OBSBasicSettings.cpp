@@ -1327,9 +1327,18 @@ void OBSBasicSettings::EnsureAndroidAdvancedLoaded()
 			ui->ipFamily->addItem(QT_UTF8(name), val);
 		}
 	}
+	if (!audioMonitoringFilled && obs_audio_monitoring_available()) {
+		audioMonitoringFilled = true;
+		FillAudioMonitoringDevices();
+	}
 	advancedPageLoaded = true;
 	LoadAdvancedSettings();
 	loading = true;
+	if (!streamPageLoaded && protocol.isEmpty()) {
+		if (obs_service_t *svc = main->GetService()) {
+			protocol = QT_UTF8(obs_service_get_protocol(svc));
+		}
+	}
 	UpdateAdvNetworkGroup();
 	loading = prevLoading;
 }
@@ -1426,11 +1435,9 @@ void OBSBasicSettings::EnsureAndroidAdvOutputLoaded()
 
 	LoadAdvOutputAudioSettings();
 
-	if (!advancedPageLoaded) {
-		ui->advReplayBuf->setChecked(config_get_bool(main->Config(), "AdvOut", "RecRB"));
-		ui->advRBSecMax->setValue(config_get_int(main->Config(), "AdvOut", "RecRBTime"));
-		ui->advRBMegsMax->setValue(config_get_int(main->Config(), "AdvOut", "RecRBSize"));
-	}
+	ui->advReplayBuf->setChecked(config_get_bool(main->Config(), "AdvOut", "RecRB"));
+	ui->advRBSecMax->setValue(static_cast<int>(config_get_int(main->Config(), "AdvOut", "RecRBTime")));
+	ui->advRBMegsMax->setValue(static_cast<int>(config_get_int(main->Config(), "AdvOut", "RecRBSize")));
 
 	if (ui->advOutRecType->currentIndex() == 1) {
 		EnsureAndroidAdvFfmpegLoaded();
@@ -1474,20 +1481,7 @@ void OBSBasicSettings::EnsureAndroidOutputLoaded()
 	}
 	outputPageLoaded = true;
 	LoadOutputSettings();
-	loading = true;
-	UpdateAndroidHevcMain10Options();
-	if (advOutputLoaded) {
-		AdvOutSplitFileChanged();
-		AdvOutRecCheckCodecs();
-		AdvOutRecCheckWarnings();
-	}
 	loading = prevLoading;
-	SimpleRecordingQualityChanged();
-	UpdateStreamDelayEstimate();
-	if (advOutputLoaded) {
-		AdvReplayBufferChanged();
-	}
-	UpdateAutomaticReplayBufferCheckboxes();
 }
 
 void OBSBasicSettings::EnsureAndroidAudioLoaded()
@@ -1497,10 +1491,6 @@ void OBSBasicSettings::EnsureAndroidAudioLoaded()
 	}
 	const bool prevLoading = loading;
 	loading = true;
-	if (!audioMonitoringFilled && obs_audio_monitoring_available()) {
-		audioMonitoringFilled = true;
-		FillAudioMonitoringDevices();
-	}
 	audioPageLoaded = true;
 	audioSourcesLoaded = true;
 	LoadAudioSettings();
@@ -1589,6 +1579,16 @@ void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 	}
 }
 
+void OBSBasicSettings::ResetAndroidDirtyWidgetProperties()
+{
+	const QList<QWidget *> widgets = findChildren<QWidget *>();
+	for (QWidget *w : widgets) {
+		if (w->property("changed").toBool()) {
+			w->setProperty("changed", QVariant(false));
+		}
+	}
+}
+
 void OBSBasicSettings::PrepareForAndroidReuse()
 {
 	if (!reuseSessionActive) {
@@ -1623,9 +1623,14 @@ void OBSBasicSettings::PrepareForAndroidReuse()
 	streamEncoderProps = nullptr;
 	delete recordEncoderProps;
 	recordEncoderProps = nullptr;
+	delete simpleVodTrack;
+	delete vodTrackCheckbox;
+	delete vodTrackContainer;
+	protocol.clear();
 
 	LoadGeneralSettings();
 	ClearChanged();
+	ResetAndroidDirtyWidgetProperties();
 	UpdateAutomaticReplayBufferCheckboxes();
 }
 
@@ -2323,11 +2328,19 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 		ui->outputResolution->blockSignals(true);
 		ui->outputResolution->clear();
 	}
+#ifdef __ANDROID__
+	const bool blockAdvOut = ignoreAllSignals || !advOutputLoaded;
+	const bool blockAdvFF = ignoreAllSignals || !advFfmpegLoaded;
+	const bool prevAdvRescaleBlocked = blockAdvOut ? ui->advOutRescale->blockSignals(true) : false;
+	const bool prevAdvRecRescaleBlocked = blockAdvOut ? ui->advOutRecRescale->blockSignals(true) : false;
+	const bool prevAdvFFRescaleBlocked = blockAdvFF ? ui->advOutFFRescale->blockSignals(true) : false;
+#else
 	if (ignoreAllSignals) {
 		ui->advOutRescale->blockSignals(true);
 		ui->advOutRecRescale->blockSignals(true);
 		ui->advOutFFRescale->blockSignals(true);
 	}
+#endif
 	ui->advOutRescale->clear();
 	ui->advOutRecRescale->clear();
 	ui->advOutFFRescale->clear();
@@ -2409,11 +2422,21 @@ void OBSBasicSettings::ResetDownscales(uint32_t cx, uint32_t cy, bool ignoreAllS
 	ui->advOutRecRescale->lineEdit()->setText(advRecRescale);
 	ui->advOutFFRescale->lineEdit()->setText(advFFRescale);
 
+#ifdef __ANDROID__
+	if (blockAdvOut) {
+		ui->advOutRescale->blockSignals(prevAdvRescaleBlocked);
+		ui->advOutRecRescale->blockSignals(prevAdvRecRescaleBlocked);
+	}
+	if (blockAdvFF) {
+		ui->advOutFFRescale->blockSignals(prevAdvFFRescaleBlocked);
+	}
+#else
 	if (ignoreAllSignals) {
 		ui->advOutRescale->blockSignals(false);
 		ui->advOutRecRescale->blockSignals(false);
 		ui->advOutFFRescale->blockSignals(false);
 	}
+#endif
 }
 
 void OBSBasicSettings::LoadDownscaleFilters()
@@ -2572,6 +2595,18 @@ static inline bool IsSurround(const char *speakers)
 	return false;
 }
 
+#ifdef __ANDROID__
+static inline QByteArray SelectedSettingsSpeakerLayout(const QComboBox *channelSetup, bool audioPageLoaded,
+						       config_t *config)
+{
+	if (audioPageLoaded && channelSetup) {
+		return channelSetup->currentText().toUtf8();
+	}
+	const char *speakers = config_get_string(config, "Audio", "ChannelSetup");
+	return speakers ? QByteArray(speakers) : QByteArray();
+}
+#endif
+
 static constexpr int UnavailableEncoderRole = Qt::UserRole + 1;
 static constexpr int UnsupportedProfileRole = Qt::UserRole + 2;
 
@@ -2654,7 +2689,13 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 
 	PopulateSimpleBitrates(ui->simpleOutputABitrate, isOpus);
 
+#ifdef __ANDROID__
+	const QByteArray speakerLayout =
+		SelectedSettingsSpeakerLayout(ui->channelSetup, audioPageLoaded, main->Config());
+	const char *speakers = speakerLayout.constData();
+#else
 	const char *speakers = config_get_string(main->Config(), "Audio", "ChannelSetup");
+#endif
 
 	// restrict list of bitrates when multichannel is OFF
 	if (!IsSurround(speakers)) {
@@ -3080,7 +3121,13 @@ void OBSBasicSettings::LoadAdvOutputAudioSettings()
 	track6Bitrate = FindClosestAvailableAudioBitrate(ui->advOutTrack6Bitrate, track6Bitrate);
 
 	// restrict list of bitrates when multichannel is OFF
+#ifdef __ANDROID__
+	const QByteArray speakerLayout =
+		SelectedSettingsSpeakerLayout(ui->channelSetup, audioPageLoaded, main->Config());
+	const char *speakers = speakerLayout.constData();
+#else
 	const char *speakers = config_get_string(main->Config(), "Audio", "ChannelSetup");
+#endif
 
 	// restrict list of bitrates when multichannel is OFF
 	if (!IsSurround(speakers)) {
@@ -3165,9 +3212,9 @@ void OBSBasicSettings::LoadOutputSettings()
 
 	loading = false;
 #ifdef __ANDROID__
+	SimpleRecordingQualityChanged();
+	UpdateMultitrackVideo();
 	UpdateStreamDelayEstimate();
-	SimpleRecordingEncoderChanged();
-	SimpleReplayBufferChanged();
 	if (advOutputLoaded) {
 		AdvReplayBufferChanged();
 	}
@@ -3522,9 +3569,11 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	const char *bindIP = config_get_string(main->Config(), "Output", "BindIP");
 	const char *rbPrefix = config_get_string(main->Config(), "SimpleOutput", "RecRBPrefix");
 	const char *rbSuffix = config_get_string(main->Config(), "SimpleOutput", "RecRBSuffix");
+#ifndef __ANDROID__
 	bool replayBuf = config_get_bool(main->Config(), "AdvOut", "RecRB");
 	int rbTime = config_get_int(main->Config(), "AdvOut", "RecRBTime");
 	int rbSize = config_get_int(main->Config(), "AdvOut", "RecRBSize");
+#endif
 	bool autoRemux = config_get_bool(main->Config(), "Video", "AutoRemux");
 	const char *hotkeyFocusType = config_get_string(App()->GetUserConfig(), "General", "HotkeyFocusType");
 	bool dynBitrate = config_get_bool(main->Config(), "Output", "DynamicBitrate");
@@ -3546,9 +3595,11 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	ui->simpleRBPrefix->setText(rbPrefix);
 	ui->simpleRBSuffix->setText(rbSuffix);
 
+#ifndef __ANDROID__
 	ui->advReplayBuf->setChecked(replayBuf);
 	ui->advRBSecMax->setValue(rbTime);
 	ui->advRBMegsMax->setValue(rbSize);
+#endif
 
 	ui->reconnectEnable->setChecked(reconnect);
 	ui->reconnectRetryDelay->setValue(retryDelay);
@@ -3573,6 +3624,9 @@ void OBSBasicSettings::LoadAdvancedSettings()
 
 	if (obs_video_active()) {
 		ui->advancedVideoContainer->setEnabled(false);
+#ifdef __ANDROID__
+		ui->advNetworkGroupBox->setEnabled(false);
+#endif
 	}
 
 #ifdef __APPLE__
@@ -3931,6 +3985,29 @@ void OBSBasicSettings::LoadSettings(bool changedOnly)
 	if (!changedOnly || generalChanged) {
 		LoadGeneralSettings();
 	}
+#ifdef __ANDROID__
+	if (!changedOnly || (stream1Changed && streamPageLoaded)) {
+		LoadStream1Settings();
+	}
+	if (!changedOnly || (outputsChanged && outputPageLoaded)) {
+		LoadOutputSettings();
+	}
+	if (!changedOnly || (audioChanged && audioPageLoaded)) {
+		LoadAudioSettings();
+	}
+	if (!changedOnly || (videoChanged && videoPageLoaded)) {
+		LoadVideoSettings();
+	}
+	if (!changedOnly || (a11yChanged && a11yPageLoaded)) {
+		LoadA11ySettings();
+	}
+	if (!changedOnly || (appearanceChanged && appearancePageLoaded)) {
+		LoadAppearanceSettings();
+	}
+	if (!changedOnly || (advancedChanged && advancedPageLoaded)) {
+		LoadAdvancedSettings();
+	}
+#else
 	if (!changedOnly || stream1Changed) {
 		LoadStream1Settings();
 	}
@@ -3952,6 +4029,7 @@ void OBSBasicSettings::LoadSettings(bool changedOnly)
 	if (!changedOnly || advancedChanged) {
 		LoadAdvancedSettings();
 	}
+#endif
 }
 
 void OBSBasicSettings::SaveGeneralSettings()
@@ -4751,43 +4829,61 @@ static void AddChangedVal(std::string &changed, const char *str)
 
 void OBSBasicSettings::SaveSettings()
 {
-	bool resetOutputs = outputsChanged;
 #ifdef __ANDROID__
+	const bool saveStream1 = stream1Changed && streamPageLoaded;
+	const bool saveOutputs = outputsChanged && outputPageLoaded;
+	const bool saveAudio = audioChanged && audioPageLoaded;
+	const bool saveVideo = videoChanged && videoPageLoaded;
+	const bool saveHotkeys = hotkeysChanged && hotkeysLoaded;
+	const bool saveA11y = a11yChanged && a11yPageLoaded;
+	const bool saveAdvanced = advancedChanged && advancedPageLoaded;
+	const bool saveAppearance = appearanceChanged && appearancePageLoaded;
+	bool resetOutputs = saveOutputs;
 	if (Changed()) {
 		sessionModified = true;
 	}
 	const auto oldColorSpace = OBSAndroidVideoColorSpace();
 	const auto oldColorRange = OBSAndroidVideoColorRange();
 	const auto oldVideoFormat = OBSAndroidVideoFormat();
+#else
+	const bool saveStream1 = stream1Changed;
+	const bool saveOutputs = outputsChanged;
+	const bool saveAudio = audioChanged;
+	const bool saveVideo = videoChanged;
+	const bool saveHotkeys = hotkeysChanged;
+	const bool saveA11y = a11yChanged;
+	const bool saveAdvanced = advancedChanged;
+	const bool saveAppearance = appearanceChanged;
+	bool resetOutputs = outputsChanged;
 #endif
 	if (generalChanged) {
 		SaveGeneralSettings();
 	}
-	if (stream1Changed) {
+	if (saveStream1) {
 		SaveStream1Settings();
 	}
-	if (outputsChanged) {
+	if (saveOutputs) {
 		SaveOutputSettings();
 	}
-	if (audioChanged) {
+	if (saveAudio) {
 		SaveAudioSettings();
 	}
-	if (videoChanged) {
+	if (saveVideo) {
 		SaveVideoSettings();
 	}
-	if (hotkeysChanged) {
+	if (saveHotkeys) {
 		SaveHotkeySettings();
 	}
-	if (a11yChanged) {
+	if (saveA11y) {
 		SaveA11ySettings();
 	}
-	if (advancedChanged) {
+	if (saveAdvanced) {
 		SaveAdvancedSettings();
 	}
-	if (appearanceChanged) {
+	if (saveAppearance) {
 		SaveAppearanceSettings();
 	}
-	if (videoChanged || advancedChanged) {
+	if (saveVideo || saveAdvanced) {
 		/* 返回值原先没人看：obs_reset_video 失败（典型是选了设备/后端不支持的色彩格式或分辨率）
 		 * 只往日志里写一行，设置页照常关掉、配置照常保存，用户看到的是"设了没生效"而没有任何提示。
 		 * 注意 OBS_VIDEO_CURRENTLY_ACTIVE 不是失败 —— 那是"正在推流/录制、这轮不重组视频"，
@@ -4810,7 +4906,7 @@ void OBSBasicSettings::SaveSettings()
 		main->ResetOutputs();
 
 #ifdef __ANDROID__
-	if (resetOutputs || videoChanged || outputsChanged) {
+	if (resetOutputs || saveVideo || saveOutputs) {
 		QMetaObject::invokeMethod(
 			main, [m = main] { m->NotifyAndroidSoftwareEncoderFallback(true, true, true); },
 			Qt::QueuedConnection);
@@ -4899,6 +4995,9 @@ bool OBSBasicSettings::QueryChanges()
 	}
 
 	ClearChanged();
+#ifdef __ANDROID__
+	ResetAndroidDirtyWidgetProperties();
+#endif
 	return true;
 }
 
@@ -5052,6 +5151,9 @@ void OBSBasicSettings::on_buttonBox_clicked(QAbstractButton *button)
 
 		UpdateYouTubeAppDockSettings();
 		ClearChanged();
+#ifdef __ANDROID__
+		ResetAndroidDirtyWidgetProperties();
+#endif
 	}
 
 	if (val == QDialogButtonBox::AcceptRole || val == QDialogButtonBox::RejectRole) {
@@ -5066,6 +5168,9 @@ void OBSBasicSettings::on_buttonBox_clicked(QAbstractButton *button)
 			}
 		}
 		ClearChanged();
+#ifdef __ANDROID__
+		ResetAndroidDirtyWidgetProperties();
+#endif
 		close();
 	}
 }
@@ -5516,6 +5621,41 @@ void OBSBasicSettings::SpeakerLayoutChanged(int idx)
 {
 	QByteArray speakerLayout = ui->channelSetup->itemText(idx).toUtf8();
 	bool surround = IsSurround(speakerLayout.constData());
+#ifdef __ANDROID__
+	if (surround) {
+		if (outputPageLoaded) {
+			bool isOpus = ui->simpleOutStrAEncoder->currentData().toString() == "opus";
+			PopulateSimpleBitrates(ui->simpleOutputABitrate, isOpus);
+		}
+		if (advOutputLoaded) {
+			string stream_encoder_id = ui->advOutAEncoder->currentData().toString().toStdString();
+			string record_encoder_id = ui->advOutRecAEncoder->currentData().toString().toStdString();
+			PopulateAdvancedBitrates({ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate,
+						  ui->advOutTrack3Bitrate, ui->advOutTrack4Bitrate,
+						  ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate},
+						 stream_encoder_id.c_str(),
+						 record_encoder_id == "none" ? stream_encoder_id.c_str()
+									     : record_encoder_id.c_str());
+		}
+	} else {
+		if (outputPageLoaded) {
+			RestrictResetBitrates({ui->simpleOutputABitrate}, 320);
+			SaveCombo(ui->simpleOutputABitrate, "SimpleOutput", "ABitrate");
+		}
+		if (advOutputLoaded) {
+			RestrictResetBitrates({ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate,
+					       ui->advOutTrack3Bitrate, ui->advOutTrack4Bitrate,
+					       ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate},
+					      320);
+			SaveCombo(ui->advOutTrack1Bitrate, "AdvOut", "Track1Bitrate");
+			SaveCombo(ui->advOutTrack2Bitrate, "AdvOut", "Track2Bitrate");
+			SaveCombo(ui->advOutTrack3Bitrate, "AdvOut", "Track3Bitrate");
+			SaveCombo(ui->advOutTrack4Bitrate, "AdvOut", "Track4Bitrate");
+			SaveCombo(ui->advOutTrack5Bitrate, "AdvOut", "Track5Bitrate");
+			SaveCombo(ui->advOutTrack6Bitrate, "AdvOut", "Track6Bitrate");
+		}
+	}
+#else
 	bool isOpus = ui->simpleOutStrAEncoder->currentData().toString() == "opus";
 
 	if (surround) {
@@ -5549,6 +5689,7 @@ void OBSBasicSettings::SpeakerLayoutChanged(int idx)
 		SaveCombo(ui->advOutTrack5Bitrate, "AdvOut", "Track5Bitrate");
 		SaveCombo(ui->advOutTrack6Bitrate, "AdvOut", "Track6Bitrate");
 	}
+#endif
 
 	UpdateAudioWarnings();
 }
@@ -6078,10 +6219,20 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 void OBSBasicSettings::UpdateStreamDelayEstimate()
 {
 #ifdef __ANDROID__
-	if (loading || !outputPageLoaded || !advancedPageLoaded) {
+	if (loading || !advancedPageLoaded) {
 		return;
 	}
-	if (ui->outputMode->currentIndex() != 0 && !advOutputLoaded) {
+	if (!outputPageLoaded || (ui->outputMode->currentIndex() != 0 && !advOutputLoaded)) {
+		const char *mode = config_get_string(main->Config(), "Output", "Mode");
+		if (astrcmpi(mode, "Advanced") != 0) {
+			const int seconds = ui->streamDelaySec->value();
+			const int vBitrate =
+				static_cast<int>(config_get_uint(main->Config(), "SimpleOutput", "VBitrate"));
+			const int aBitrate =
+				static_cast<int>(config_get_uint(main->Config(), "SimpleOutput", "ABitrate"));
+			ui->streamDelayInfo->setText(MakeMemorySizeString(vBitrate + aBitrate, seconds));
+		}
+		UpdateAutomaticReplayBufferCheckboxes();
 		return;
 	}
 #endif
@@ -7519,15 +7670,35 @@ void OBSBasicSettings::UpdateMultitrackVideo()
 		auto mtv_enabled = ui->enableMultitrackVideo->isChecked();
 		ui->multitrackVideoNoticeBox->setVisible(mtv_enabled);
 
+#ifdef __ANDROID__
+		if (outputPageLoaded) {
+			update_simple_output_settings(mtv_enabled);
+		}
+		if (advOutputLoaded) {
+			update_advanced_output_settings(mtv_enabled);
+			update_advanced_output_audio_tracks(mtv_enabled);
+		}
+#else
 		update_simple_output_settings(mtv_enabled);
 		update_advanced_output_settings(mtv_enabled);
 		update_advanced_output_audio_tracks(mtv_enabled);
+#endif
 	} else {
 		ui->multitrackVideoNoticeBox->setVisible(false);
 
+#ifdef __ANDROID__
+		if (outputPageLoaded) {
+			update_simple_output_settings(false);
+		}
+		if (advOutputLoaded) {
+			update_advanced_output_settings(false);
+			update_advanced_output_audio_tracks(false);
+		}
+#else
 		update_simple_output_settings(false);
 		update_advanced_output_settings(false);
 		update_advanced_output_audio_tracks(false);
+#endif
 	}
 }
 
@@ -7535,9 +7706,17 @@ void OBSBasicSettings::SimpleStreamAudioEncoderChanged()
 {
 	PopulateSimpleBitrates(ui->simpleOutputABitrate, ui->simpleOutStrAEncoder->currentData().toString() == "opus");
 
+#ifdef __ANDROID__
+	const QByteArray speakerLayout =
+		SelectedSettingsSpeakerLayout(ui->channelSetup, audioPageLoaded, main->Config());
+	if (IsSurround(speakerLayout.constData())) {
+		return;
+	}
+#else
 	if (IsSurround(QT_TO_UTF8(ui->channelSetup->currentText()))) {
 		return;
 	}
+#endif
 
 	RestrictResetBitrates({ui->simpleOutputABitrate}, 320);
 }
@@ -7555,9 +7734,17 @@ void OBSBasicSettings::AdvAudioEncodersChanged()
 				  ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate},
 				 QT_TO_UTF8(streamEncoder), QT_TO_UTF8(recEncoder));
 
+#ifdef __ANDROID__
+	const QByteArray speakerLayout =
+		SelectedSettingsSpeakerLayout(ui->channelSetup, audioPageLoaded, main->Config());
+	if (IsSurround(speakerLayout.constData())) {
+		return;
+	}
+#else
 	if (IsSurround(QT_TO_UTF8(ui->channelSetup->currentText()))) {
 		return;
 	}
+#endif
 
 	RestrictResetBitrates({ui->advOutTrack1Bitrate, ui->advOutTrack2Bitrate, ui->advOutTrack3Bitrate,
 			       ui->advOutTrack4Bitrate, ui->advOutTrack5Bitrate, ui->advOutTrack6Bitrate},

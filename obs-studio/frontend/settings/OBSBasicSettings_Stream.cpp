@@ -1876,7 +1876,11 @@ void OBSBasicSettings::ResetEncoders(bool streamOnly)
 	/* ------------------------------------------------- */
 	/* Find fallback encoders                            */
 
+#ifdef __ANDROID__
+	if (advOutputLoaded && !lastAdvVideoEnc.isEmpty()) {
+#else
 	if (!lastAdvVideoEnc.isEmpty()) {
+#endif
 		int idx = ui->advOutEncoder->findData(lastAdvVideoEnc);
 		if (idx == -1) {
 			lastAdvVideoEnc = get_adv_fallback(lastAdvVideoEnc);
@@ -1889,7 +1893,11 @@ void OBSBasicSettings::ResetEncoders(bool streamOnly)
 		ui->advOutEncoder->setCurrentIndex(idx);
 	}
 
+#ifdef __ANDROID__
+	if (advOutputLoaded && !lastAdvAudioEnc.isEmpty()) {
+#else
 	if (!lastAdvAudioEnc.isEmpty()) {
+#endif
 		int idx = ui->advOutAEncoder->findData(lastAdvAudioEnc);
 		if (idx == -1) {
 			lastAdvAudioEnc = get_adv_audio_fallback(lastAdvAudioEnc);
@@ -1902,7 +1910,11 @@ void OBSBasicSettings::ResetEncoders(bool streamOnly)
 		ui->advOutAEncoder->setCurrentIndex(idx);
 	}
 
+#ifdef __ANDROID__
+	if (outputPageLoaded && !lastVideoEnc.isEmpty()) {
+#else
 	if (!lastVideoEnc.isEmpty()) {
+#endif
 		int idx = ui->simpleOutStrEncoder->findData(lastVideoEnc);
 		if (idx == -1) {
 			lastVideoEnc = get_simple_fallback(lastVideoEnc);
@@ -1915,7 +1927,11 @@ void OBSBasicSettings::ResetEncoders(bool streamOnly)
 		ui->simpleOutStrEncoder->setCurrentIndex(idx);
 	}
 
+#ifdef __ANDROID__
+	if (outputPageLoaded && !lastAudioEnc.isEmpty()) {
+#else
 	if (!lastAudioEnc.isEmpty()) {
+#endif
 		int idx = ui->simpleOutStrAEncoder->findData(lastAudioEnc);
 		if (idx == -1) {
 			lastAudioEnc = (lastAudioEnc == "opus") ? "aac" : "opus";

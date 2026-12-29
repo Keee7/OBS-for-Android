@@ -141,6 +141,7 @@ private:
 	void EnsureAndroidA11yLoaded();
 	void EnsureAndroidAdvancedLoaded();
 	void EnsureAndroidPageLoaded(int row);
+	void ResetAndroidDirtyWidgetProperties();
 	void LoadRecFormats();
 	void LoadAdvFFmpegFormats();
 #endif
