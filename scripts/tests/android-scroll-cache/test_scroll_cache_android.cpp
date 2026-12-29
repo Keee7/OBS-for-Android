@@ -2400,6 +2400,88 @@ static void testFastScrollBarThemeContrastAndThumbMovement()
 	std::printf("PASS: testFastScrollBarThemeContrastAndThumbMovement\n");
 }
 
+// Test 52 (P1 #4): Post-flush deferred lookahead prerender must NOT run synchronously inside
+// paintOverlay() on a 100%-hit frame, must populate the ahead band on processEvents(), and
+// must be cleanly cancelled if deactivateAndRelease() runs before processEvents().
+static void testPostFlushDeferredPrerenderAndCancel()
+{
+	// Part A: 100%-hit paintOverlay() defers ahead-band prerender to post-flush processEvents().
+	{
+		QWidget *content = nullptr;
+		QScroller *scroller = nullptr;
+		QScrollArea *area = makeBasicArea(&content, &scroller);
+
+		// Place frame strictly in lookahead band 3 (y=400..460; viewport height 320 -> visible bands 0..2).
+		QFrame *aheadFrame = makeColorFrame(QColor(0x20, 0xb0, 0x40), content);
+		aheadFrame->setGeometry(20, 400, 120, 60);
+		aheadFrame->show();
+		auto *aheadPaints = new PaintCountFilter(aheadFrame);
+		aheadFrame->installEventFilter(aheadPaints);
+		QCoreApplication::processEvents();
+		aheadPaints->count = 0;
+
+		activateDrag(area, scroller);
+		QWidget *overlay = findOverlay(area);
+		CHECK(overlay && overlay->isVisible(), "Test52a: overlay active");
+
+		// Two synchronous overlay renders without processEvents(): first ensures visible bands 0..2
+		// are cached, second is guaranteed 100%-hit and queues deferred prerender for band 3.
+		(void)renderOverlayImage(overlay);
+		(void)renderOverlayImage(overlay);
+		CHECK(aheadPaints->count == 0,
+		      "Test52a: 100%-hit paintOverlay() must NOT synchronously render ahead band 3");
+
+		// Draining the event queue executes the queued post-flush prerender for band 3.
+		QCoreApplication::processEvents();
+		CHECK(aheadPaints->count == 1,
+		      "Test52a: processEvents() must execute queued post-flush prerender for ahead band 3");
+
+		// Scrolling down into band 3 must hit the prerendered tile with zero extra paints.
+		area->verticalScrollBar()->setValue(180);
+		(void)renderOverlayImage(overlay);
+		CHECK(aheadPaints->count == 1,
+		      "Test52a: scrolling into prerendered band 3 must be a cache hit (0 extra paints)");
+
+		stopScroller(scroller);
+		delete area;
+	}
+
+	// Part B: deactivateAndRelease() before processEvents() cleanly cancels the queued prerender.
+	{
+		QWidget *content = nullptr;
+		QScroller *scroller = nullptr;
+		QScrollArea *area = makeBasicArea(&content, &scroller);
+
+		QFrame *aheadFrame = makeColorFrame(QColor(0x20, 0x60, 0xd0), content);
+		aheadFrame->setGeometry(20, 400, 120, 60);
+		aheadFrame->show();
+		auto *aheadPaints = new PaintCountFilter(aheadFrame);
+		aheadFrame->installEventFilter(aheadPaints);
+		QCoreApplication::processEvents();
+		aheadPaints->count = 0;
+
+		activateDrag(area, scroller);
+		QWidget *overlay = findOverlay(area);
+		CHECK(overlay && overlay->isVisible(), "Test52b: overlay active");
+
+		(void)renderOverlayImage(overlay);
+		(void)renderOverlayImage(overlay);
+		CHECK(aheadPaints->count == 0, "Test52b: ahead band not rendered synchronously");
+
+		// Synchronously deactivate BEFORE processEvents() drains the queued prerender.
+		scroller->stop();
+		CHECK(!overlay->isVisible(), "Test52b: overlay hidden immediately on stop");
+
+		QCoreApplication::processEvents();
+		CHECK(aheadPaints->count == 0,
+		      "Test52b: deactivateAndRelease() before processEvents() must cancel pending prerender");
+
+		delete area;
+	}
+
+	std::printf("PASS: testPostFlushDeferredPrerenderAndCancel\n");
+}
+
 static int runAllTests()
 {
 	qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -2461,8 +2543,9 @@ static int runAllTests()
 	testFastScrollBarOpaqueLifecycleAndRestore();
 	testFastScrollBarSkipsWhenSliderDown();
 	testFastScrollBarThemeContrastAndThumbMovement();
+	testPostFlushDeferredPrerenderAndCancel();
 
-	std::printf("PASS: 51/51 ScrollCache tests (48 core + 3 Phase 4A fast-scrollbar)\n");
+	std::printf("PASS: 52/52 ScrollCache tests (48 core + 3 Phase 4A fast-scrollbar + 1 post-flush prerender)\n");
 	std::printf("ALL_48_SCROLL_CACHE_TESTS_PASSED\n");
 	std::fflush(stdout);
 	return 0;

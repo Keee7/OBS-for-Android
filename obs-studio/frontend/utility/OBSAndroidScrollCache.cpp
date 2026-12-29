@@ -79,7 +79,7 @@ namespace {
 // are coalesced into one renderBandStrip() call to eliminate multi-band startup spikes.
 constexpr int kTileHeightDip = 128;
 constexpr int kPrerenderMarginBands = 1; // 128 dip lookahead above & below
-constexpr int kMaxPooledTileBuffers = 2;
+constexpr int kMaxPooledTileBuffers = 3;
 constexpr qint64 kDiagPropRefreshNs = 1000000000LL;
 constexpr qint64 kInitialBandEmaUs = 2600;
 constexpr qint64 kMinBandEmaSampleUs = 400;
@@ -686,6 +686,7 @@ public:
 
 		const bool diag = scrollCacheDiagEnabled();
 		const qint64 t0 = monotonicNs();
+		lastPaintOverlayStartNs = t0;
 
 		const QSize vpSize = viewport->size();
 		const qreal dpr = std::max(viewport->devicePixelRatioF(), 1.0);
@@ -893,8 +894,10 @@ public:
 			}
 		}
 
-		// Frame-budgeted pre-rendering: only pre-render 1 ahead band on 100%-hit frames when
-		// remaining paint budget comfortably accommodates an estimated single-band render.
+		// Post-flush deferred lookahead pre-rendering: never run renderSingleBand()
+		// synchronously inside paintOverlay() before rhiFlush()/eglSwapBuffers().
+		// Schedule a coalesced queued task so the current frame presents early, then
+		// pre-render 1 ahead band in the remaining idle window before the next VSync.
 		if (renderedVisibleNow == 0) {
 			int aheadBand = -1;
 			for (int step = 1; step <= kPrerenderMarginBands; ++step) {
@@ -904,17 +907,8 @@ public:
 					break;
 				}
 			}
-			if (aheadBand >= 0) {
-				const qint64 elapsedUs = (monotonicNs() - t0) / 1000LL;
-				const qint64 paintBudgetUs = computePaintBudgetUs();
-				if (elapsedUs + emaSingleBandUs <= paintBudgetUs) {
-					renderSingleBand(aheadBand, dpr, true);
-					if (!self)
-						return;
-				} else if (diag) {
-					stats.prerenderSkippedBudget++;
-				}
-			}
+			if (aheadBand >= 0)
+				scheduleDeferredPrerender(aheadBand, dpr);
 		}
 
 		// If partial paint, offscreen grab(), or lookahead prerender left visible bands with
@@ -1295,8 +1289,22 @@ private:
 		int minHandleLen = 28;
 		qreal grooveRadius = 4.0;
 		qreal handleRadius = 2.0;
+		QImage grooveBgImg;   // dpr=1.0 physical-pixel cached bar background + rounded groove
+		QImage handlePillImg; // dpr=1.0 physical-pixel cached rounded handle pill over grooveColor
+		QSize cachedHandlePhysSize;
 
-		void invalidateCache() { cacheValid = false; }
+		void clearImages()
+		{
+			grooveBgImg = QImage();
+			handlePillImg = QImage();
+			cachedHandlePhysSize = QSize();
+		}
+
+		void invalidateCache()
+		{
+			cacheValid = false;
+			clearImages();
+		}
 	};
 
 	QRect computeContentRect(const QWidget *w) const
@@ -1438,6 +1446,8 @@ private:
 			bytesNow += img.sizeInBytes();
 		for (const QImage &img : std::as_const(tilePool))
 			bytesNow += img.sizeInBytes();
+		bytesNow += vbarFastState.grooveBgImg.sizeInBytes() + vbarFastState.handlePillImg.sizeInBytes() +
+			    hbarFastState.grooveBgImg.sizeInBytes() + hbarFastState.handlePillImg.sizeInBytes();
 		stats.maxTiles = std::max<qint64>(stats.maxTiles, tiles.size());
 		stats.maxBytes = std::max(stats.maxBytes, bytesNow);
 	}
@@ -1874,7 +1884,7 @@ private:
 		invalidateBandRange(curB0, curB1, maxBand);
 	}
 
-	qint64 computePaintBudgetUs() const
+	qint64 currentFramePeriodUs() const
 	{
 		qreal hz = 60.0;
 		if (viewport) {
@@ -1884,14 +1894,100 @@ private:
 					hz = r;
 			}
 		}
-		const qint64 framePeriodUs = static_cast<qint64>(std::llround(1000000.0 / hz));
-		// Reserve time for BackingStore beginPaint + RHI texture upload/swap + scheduling margin.
-		// With fast opaque QScrollBar painting (~25us vs ~1100us + ancestor repaints), 2.7ms
-		// reserve leaves ~5.6ms at 120Hz so lookahead prerender succeeds instead of stalling later.
-		const qint64 maxReserveUs = std::max<qint64>(1200, (framePeriodUs * 36) / 100);
-		const qint64 minReserveUs = std::min<qint64>(2000, maxReserveUs);
-		const qint64 reserveUs = std::clamp<qint64>(2700, minReserveUs, maxReserveUs);
-		return std::max<qint64>(1500, framePeriodUs - reserveUs);
+		return static_cast<qint64>(std::llround(1000000.0 / hz));
+	}
+
+	void scheduleDeferredPrerender(int band, qreal dpr)
+	{
+		if (!active || renderingBand || band < 0)
+			return;
+		deferredPrerenderBand = band;
+		deferredPrerenderDpr = dpr;
+		deferredPrerenderEpoch = cacheEpoch;
+		if (deferredPrerenderScheduled)
+			return;
+		deferredPrerenderScheduled = true;
+		QPointer<AndroidScrollCacheController> self(this);
+		QMetaObject::invokeMethod(
+			this,
+			[self]() {
+				if (!self)
+					return;
+				self->runDeferredPrerender();
+			},
+			Qt::QueuedConnection);
+	}
+
+	void runDeferredPrerender()
+	{
+		if (!deferredPrerenderScheduled)
+			return;
+		deferredPrerenderScheduled = false;
+		const int aheadBand = deferredPrerenderBand;
+		const qreal dpr = deferredPrerenderDpr;
+		const quint64 scheduledEpoch = deferredPrerenderEpoch;
+		deferredPrerenderBand = -1;
+
+		if (!active || renderingBand || fingerprinting || aheadBand < 0 || scheduledEpoch != cacheEpoch)
+			return;
+		if (!content || !viewport || !overlay || !overlay->isVisible())
+			return;
+
+		QPointer<AndroidScrollCacheController> self(this);
+		if (!validateActiveState()) {
+			if (self && active)
+				deactivateAndRelease("prerender_invalid");
+			return;
+		}
+		if (!self || !active || scheduledEpoch != cacheEpoch || tiles.contains(aheadBand))
+			return;
+
+		const int contentH = content->height();
+		const QSize vpSize = viewport->size();
+		if (contentH <= 0 || vpSize.isEmpty())
+			return;
+		if (cachedVpSize != vpSize || !qFuzzyCompare(cachedDpr, dpr) || cachedContentSize != content->size())
+			return;
+
+		const int scrollY = std::max(0, -content->y());
+		const int maxBand = (contentH - 1) / kTileHeightDip;
+		const int firstVis = std::clamp(scrollY / kTileHeightDip, 0, maxBand);
+		const int lastVis = std::clamp((scrollY + vpSize.height() - 1) / kTileHeightDip, 0, maxBand);
+		const int keepMin = std::max(0, firstVis - kPrerenderMarginBands);
+		const int keepMax = std::min(maxBand, lastVis + kPrerenderMarginBands);
+		if (aheadBand < keepMin || aheadBand > keepMax)
+			return;
+
+		// Budget check: rhiFlush() has already presented the current frame; allow the
+		// deferred band prerender to use the idle window up to slightly past the next
+		// VSync (the next 100%-hit frame only needs ~3ms to blit + swap, well inside
+		// its own 8.33ms deadline) while skipping pathological multi-frame stalls.
+		const qint64 framePeriodUs = currentFramePeriodUs();
+		const qint64 postFlushBudgetUs = std::max<qint64>(2000, framePeriodUs + framePeriodUs / 5);
+		const qint64 sincePaintStartUs =
+			(lastPaintOverlayStartNs > 0)
+				? std::max<qint64>(0, (monotonicNs() - lastPaintOverlayStartNs) / 1000LL)
+				: 0;
+		const bool withinCurrentFrame = (lastPaintOverlayStartNs > 0 && sincePaintStartUs < framePeriodUs);
+		const qint64 effectiveElapsedUs = withinCurrentFrame ? sincePaintStartUs : 0;
+		if (effectiveElapsedUs + emaSingleBandUs > postFlushBudgetUs) {
+			if (scrollCacheDiagEnabled())
+				stats.prerenderSkippedBudget++;
+			return;
+		}
+
+		renderSingleBand(aheadBand, dpr, true);
+		if (!self || !active)
+			return;
+
+		// If rendering the ahead band invalidated any currently visible band, schedule an
+		// overlay repaint so the visible band updates promptly.
+		for (int b = firstVis; b <= lastVis; ++b) {
+			if (pendingOnscreenDirtyBands.contains(b) || !tiles.contains(b)) {
+				scheduleDeferredOverlayUpdate();
+				break;
+			}
+		}
 	}
 
 	QImage acquireTileBuffer(int physW, int physH, qreal dpr)
@@ -2121,6 +2217,7 @@ private:
 		st.minHandleLen = minLen;
 		st.grooveRadius = std::min(4.0, std::min(grooveRect.width(), grooveRect.height()) * 0.5);
 		st.handleRadius = std::min(3.0, std::max(1.0, (crossDim - 2 * insetCross) * 0.5));
+		st.clearImages();
 		st.cacheValid = true;
 		return true;
 	}
@@ -2171,24 +2268,122 @@ private:
 			return false;
 
 		const QRect barRect = bar->rect();
-		painter.setCompositionMode(QPainter::CompositionMode_Source);
-		painter.fillRect(barRect, st.outerBgColor);
+		const qreal dpr = st.cachedDpr;
+		const QTransform devT = painter.deviceTransform();
+		const bool canPixelBlit = (devT.type() <= QTransform::TxScale) && qFuzzyCompare(devT.m11(), dpr) &&
+					  qFuzzyCompare(devT.m22(), dpr) && painter.worldTransform().isIdentity();
 
-		painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-		painter.setPen(Qt::NoPen);
-		if (st.grooveColor != st.outerBgColor) {
-			if (st.grooveRadius > 0.5) {
-				painter.setRenderHint(QPainter::Antialiasing, true);
-				painter.setBrush(st.grooveColor);
-				painter.drawRoundedRect(QRectF(st.grooveRect), st.grooveRadius, st.grooveRadius);
-			} else {
-				painter.fillRect(st.grooveRect, st.grooveColor);
+		bool blitted = false;
+		if (canPixelBlit) {
+			const int barPhysW = std::max(1, static_cast<int>(std::ceil(barRect.width() * dpr)) + 1);
+			const int barPhysH = std::max(1, static_cast<int>(std::ceil(barRect.height() * dpr)) + 1);
+
+			if (st.grooveBgImg.isNull() || st.grooveBgImg.width() != barPhysW ||
+			    st.grooveBgImg.height() != barPhysH) {
+				QImage bgImg(barPhysW, barPhysH, QImage::Format_ARGB32_Premultiplied);
+				if (!bgImg.isNull()) {
+					bgImg.fill(st.outerBgColor);
+					if (st.grooveColor != st.outerBgColor) {
+						QPainter gp(&bgImg);
+						gp.setPen(Qt::NoPen);
+						const QRectF groovePhys(st.grooveRect.x() * dpr,
+									st.grooveRect.y() * dpr,
+									st.grooveRect.width() * dpr,
+									st.grooveRect.height() * dpr);
+						if (st.grooveRadius > 0.5) {
+							gp.setRenderHint(QPainter::Antialiasing, true);
+							gp.setBrush(st.grooveColor);
+							gp.drawRoundedRect(groovePhys, st.grooveRadius * dpr,
+									   st.grooveRadius * dpr);
+						} else {
+							gp.fillRect(groovePhys.toAlignedRect(), st.grooveColor);
+						}
+					}
+					st.grooveBgImg = std::move(bgImg);
+				}
+			}
+
+			const int handlePhysW = std::max(1, static_cast<int>(std::llround(handleRect.width() * dpr)));
+			const int handlePhysH = std::max(1, static_cast<int>(std::llround(handleRect.height() * dpr)));
+			const QSize handlePhysSize(handlePhysW, handlePhysH);
+
+			if (st.handlePillImg.isNull() || st.cachedHandlePhysSize != handlePhysSize) {
+				QImage pillImg(handlePhysW, handlePhysH, QImage::Format_ARGB32_Premultiplied);
+				if (!pillImg.isNull()) {
+					pillImg.fill(Qt::transparent);
+					{
+						QPainter hp(&pillImg);
+						hp.setPen(Qt::NoPen);
+						hp.setRenderHint(QPainter::Antialiasing, true);
+						hp.setBrush(st.handleColor);
+						const qreal hr = std::min(st.handleRadius * dpr,
+									  std::min(handlePhysW, handlePhysH) * 0.5);
+						hp.drawRoundedRect(QRectF(0.0, 0.0, handlePhysW, handlePhysH), hr, hr);
+					}
+					st.handlePillImg = std::move(pillImg);
+					st.cachedHandlePhysSize = handlePhysSize;
+				}
+			}
+
+			if (!st.grooveBgImg.isNull() && !st.handlePillImg.isNull()) {
+				const int groovePhysLeft =
+					std::max(0, static_cast<int>(std::llround(st.grooveRect.left() * dpr)));
+				const int groovePhysTop =
+					std::max(0, static_cast<int>(std::llround(st.grooveRect.top() * dpr)));
+				const int groovePhysRight = std::min(
+					barPhysW,
+					static_cast<int>(std::llround((st.grooveRect.left() + st.grooveRect.width()) *
+								      dpr)));
+				const int groovePhysBottom = std::min(
+					barPhysH,
+					static_cast<int>(std::llround((st.grooveRect.top() + st.grooveRect.height()) *
+								      dpr)));
+				const int maxPhysX = std::max(groovePhysLeft, groovePhysRight - handlePhysW);
+				const int maxPhysY = std::max(groovePhysTop, groovePhysBottom - handlePhysH);
+				const int handlePhysX = std::clamp(
+					static_cast<int>(std::llround(handleRect.x() * dpr)), groovePhysLeft,
+					maxPhysX);
+				const int handlePhysY = std::clamp(
+					static_cast<int>(std::llround(handleRect.y() * dpr)), groovePhysTop,
+					maxPhysY);
+				// Floor-snap so x_phys=0 lands at floor(devT.dx()) <= devT.dx() and
+				// barPhysW = ceil(w*dpr)+1 covers 100% of the widget's physical clip rect.
+				const qreal snapDx = std::floor(devT.dx()) - devT.dx();
+				const qreal snapDy = std::floor(devT.dy()) - devT.dy();
+
+				painter.save();
+				painter.setCompositionMode(QPainter::CompositionMode_Source);
+				painter.setWorldTransform(
+					QTransform(1.0 / dpr, 0.0, 0.0, 1.0 / dpr, snapDx / dpr, snapDy / dpr));
+				painter.drawImage(QPoint(0, 0), st.grooveBgImg);
+				painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+				painter.drawImage(QPoint(handlePhysX, handlePhysY), st.handlePillImg);
+				painter.restore();
+				blitted = true;
 			}
 		}
 
-		painter.setRenderHint(QPainter::Antialiasing, true);
-		painter.setBrush(st.handleColor);
-		painter.drawRoundedRect(handleRect, st.handleRadius, st.handleRadius);
+		if (!blitted) {
+			painter.setCompositionMode(QPainter::CompositionMode_Source);
+			painter.fillRect(barRect, st.outerBgColor);
+
+			painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+			painter.setPen(Qt::NoPen);
+			if (st.grooveColor != st.outerBgColor) {
+				if (st.grooveRadius > 0.5) {
+					painter.setRenderHint(QPainter::Antialiasing, true);
+					painter.setBrush(st.grooveColor);
+					painter.drawRoundedRect(QRectF(st.grooveRect), st.grooveRadius,
+								st.grooveRadius);
+				} else {
+					painter.fillRect(st.grooveRect, st.grooveColor);
+				}
+			}
+
+			painter.setRenderHint(QPainter::Antialiasing, true);
+			painter.setBrush(st.handleColor);
+			painter.drawRoundedRect(handleRect, st.handleRadius, st.handleRadius);
+		}
 
 		if (scrollCacheDiagEnabled())
 			stats.fastScrollBarPaints++;
@@ -2282,6 +2477,9 @@ private:
 		stats.reset();
 		clearTilesAndPool();
 		emaSingleBandUs = kInitialBandEmaUs;
+		lastPaintOverlayStartNs = 0;
+		deferredPrerenderScheduled = false;
+		deferredPrerenderBand = -1;
 		cachedVpSize = viewport->size();
 		cachedDpr = std::max(viewport->devicePixelRatioF(), 1.0);
 		cachedContentSize = content->size();
@@ -2320,6 +2518,9 @@ private:
 	{
 		stationaryCheckTimer.stop();
 		deferredUpdateScheduled = false;
+		deferredPrerenderScheduled = false;
+		deferredPrerenderBand = -1;
+		lastPaintOverlayStartNs = 0;
 		const bool wasActive = active;
 		active = false;
 		cacheEpoch++;
@@ -2329,6 +2530,8 @@ private:
 			overlay->hide();
 		restoreFastScrollBar(connectedVBar, vbarFastState, wasActive);
 		restoreFastScrollBar(connectedHBar, hbarFastState, wasActive);
+		vbarFastState.clearImages();
+		hbarFastState.clearImages();
 		clearTilesAndPool();
 		lastScrollY = -1;
 		if (wasActive && scrollCacheDiagEnabled()) {
@@ -2610,6 +2813,10 @@ private:
 	qreal cachedDpr = 1.0;
 	quint64 cacheEpoch = 0;
 	qint64 emaSingleBandUs = kInitialBandEmaUs;
+	qint64 lastPaintOverlayStartNs = 0;
+	int deferredPrerenderBand = -1;
+	qreal deferredPrerenderDpr = 1.0;
+	quint64 deferredPrerenderEpoch = 0;
 	int lastScrollY = -1;
 	int scrollDirection = 1;
 	bool active = false;
@@ -2618,6 +2825,7 @@ private:
 	bool samplingScrollBar = false;
 	bool fingerprinting = false;
 	bool deferredUpdateScheduled = false;
+	bool deferredPrerenderScheduled = false;
 	bool eligibilityChecked = false;
 	bool eligibleContent = false;
 	Stats stats;
