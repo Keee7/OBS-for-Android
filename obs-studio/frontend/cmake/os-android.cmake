@@ -17,6 +17,7 @@ target_sources(
     utility/NativeEventFilter.cpp
     utility/OBSAndroidInput.cpp
     utility/OBSAndroidScrollCache.cpp
+    utility/OBSAndroidUiProfiler.cpp
     utility/OBSAndroidVSyncAnimationDriver.cpp
     utility/OBSAndroidMultitrack.cpp
     utility/OBSAndroidPluginStore.cpp

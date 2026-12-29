@@ -27,6 +27,7 @@
 #include <utility/AndroidRuntimeBootstrap.hpp> /* EnsureAndroidPluginBinaries()：装载前解插件 .so */
 #include <utility/OBSAndroidPluginStore.hpp>
 #include <utility/OBSAndroidInput.hpp>
+#include <utility/OBSAndroidUiProfiler.hpp>
 #endif
 #if defined(_WIN32) || defined(ENABLE_SPARKLE_UPDATER)
 #include <utility/models/branches.hpp>
@@ -1660,7 +1661,9 @@ bool OBSApp::notify(QObject *receiver, QEvent *e)
 
 skip:
 #ifdef __ANDROID__
+	OBSAndroidUiProfilerScope uiProfilerScope(receiver, e);
 	const bool notified = QApplication::notify(receiver, e);
+	uiProfilerScope.finish();
 	AndroidAfterAppNotify(e);
 	return notified;
 #else
@@ -2198,6 +2201,7 @@ void OBSApp::applicationShutdown() noexcept
 	if (libobs_initialized) {
 		obs_shutdown();
 #ifdef __ANDROID__
+		OBSAndroidUiProfilerFlush("shutdown");
 		OBSAndroidAudioShutdown();
 #endif
 		libobs_initialized = false;
