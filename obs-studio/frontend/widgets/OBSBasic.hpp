@@ -56,6 +56,9 @@ extern volatile bool recording_paused;
 
 class ColorSelect;
 class OBSAbout;
+#ifdef __ANDROID__
+class OBSAndroidUpdateCoalescer;
+#endif
 class OBSBasicAdvAudio;
 class OBSBasicFilters;
 class OBSBasicInteraction;
@@ -549,6 +552,9 @@ private:
 	QPointer<QDockWidget> androidDraggedDock;
 	QPoint androidDockDragStart;
 	QRubberBand *androidDockDropIndicator = nullptr;
+	OBSAndroidUpdateCoalescer *androidDockIndicatorCoalescer = nullptr;
+	bool androidDockDropIndicatorPendingVisible = false;
+	QRect androidDockDropIndicatorPendingRect;
 #endif
 
 private slots:

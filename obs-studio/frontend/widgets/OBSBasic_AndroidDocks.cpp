@@ -6,6 +6,7 @@
 #include "AudioMixer.hpp"
 #include "OBSAndroidDisplay.hpp"
 #include "OBSBasicControls.hpp"
+#include <utility/OBSAndroidUpdateCoalescer.hpp>
 #include <utility/android-layout-policy.hpp>
 #include <utility/android-window-fit.hpp>
 #include <QApplication>
@@ -114,6 +115,26 @@ void OBSBasic::InitAndroidResponsiveLayout()
 		if (ResizeAndroidDocks() && isVisible())
 			update();
 	});
+	androidDockIndicatorCoalescer = new OBSAndroidUpdateCoalescer(
+		OBSAndroidUpdateCoalescer::Policy::FrameAligned, 0,
+		[this]() {
+			if (!androidDraggedDock)
+				return;
+			if (androidDockDropIndicatorPendingVisible) {
+				if (!androidDockDropIndicator)
+					androidDockDropIndicator = new QRubberBand(QRubberBand::Rectangle, this);
+				if (androidDockDropIndicator->geometry() != androidDockDropIndicatorPendingRect)
+					androidDockDropIndicator->setGeometry(androidDockDropIndicatorPendingRect);
+				if (androidDockDropIndicator->isHidden()) {
+					androidDockDropIndicator->show();
+					androidDockDropIndicator->raise();
+				}
+			} else if (androidDockDropIndicator && !androidDockDropIndicator->isHidden()) {
+				androidDockDropIndicator->hide();
+			}
+		},
+		this);
+	androidDockIndicatorCoalescer->setTarget(this);
 	ConnectAndroidScreenSignals(screen());
 	androidMainDocks = {ui->scenesDock, ui->sourcesDock, ui->mixerDock, ui->transitionsDock, controlsDock};
 	for (QDockWidget *dock : androidMainDocks) {
@@ -459,6 +480,10 @@ void OBSBasic::ApplyDefaultAndroidPhoneDockLayout()
 
 void OBSBasic::CancelAndroidDockDrag()
 {
+	if (androidDockIndicatorCoalescer)
+		androidDockIndicatorCoalescer->cancel();
+	androidDockDropIndicatorPendingVisible = false;
+	androidDockDropIndicatorPendingRect = QRect();
 	androidDraggedDock.clear();
 	if (androidDockDropIndicator)
 		androidDockDropIndicator->hide();
@@ -583,10 +608,9 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 	}
 
 	if (type == QEvent::MouseMove) {
+		QRect indicator;
 		if (dropMode != DropMode::None) {
-			if (!androidDockDropIndicator)
-				androidDockDropIndicator = new QRubberBand(QRubberBand::Rectangle, this);
-			QRect indicator = target ? target->geometry() : viewport;
+			indicator = target ? target->geometry() : viewport;
 			switch (dropMode) {
 			case DropMode::Tabify:
 				// Highlight the full target dock to indicate merging into a tab group.
@@ -624,14 +648,32 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 			case DropMode::None:
 				break;
 			}
-			if (androidDockDropIndicator->geometry() != indicator)
-				androidDockDropIndicator->setGeometry(indicator);
-			if (androidDockDropIndicator->isHidden()) {
-				androidDockDropIndicator->show();
-				androidDockDropIndicator->raise();
+		}
+		const bool wantVisible = (dropMode != DropMode::None);
+		const bool currentlyVisible = androidDockDropIndicator && !androidDockDropIndicator->isHidden();
+		const bool alreadyMatches = wantVisible
+						    ? (currentlyVisible &&
+						       androidDockDropIndicator->geometry() == indicator)
+						    : !currentlyVisible;
+		androidDockDropIndicatorPendingVisible = wantVisible;
+		if (wantVisible)
+			androidDockDropIndicatorPendingRect = indicator;
+		if (androidDockIndicatorCoalescer) {
+			if (!alreadyMatches || androidDockIndicatorCoalescer->isPending())
+				androidDockIndicatorCoalescer->request();
+		} else if (!alreadyMatches) {
+			if (wantVisible) {
+				if (!androidDockDropIndicator)
+					androidDockDropIndicator = new QRubberBand(QRubberBand::Rectangle, this);
+				if (androidDockDropIndicator->geometry() != indicator)
+					androidDockDropIndicator->setGeometry(indicator);
+				if (androidDockDropIndicator->isHidden()) {
+					androidDockDropIndicator->show();
+					androidDockDropIndicator->raise();
+				}
+			} else if (androidDockDropIndicator && !androidDockDropIndicator->isHidden()) {
+				androidDockDropIndicator->hide();
 			}
-		} else if (androidDockDropIndicator && !androidDockDropIndicator->isHidden()) {
-			androidDockDropIndicator->hide();
 		}
 		return true;
 	}

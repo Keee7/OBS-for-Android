@@ -33,6 +33,7 @@
 #include <widgets/OBSAndroidDisplay.hpp>
 #include <widgets/OBSAndroidKeepAlive.hpp>
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QSpacerItem>
@@ -51,6 +52,7 @@
 #include <qt-wrappers.hpp>
 
 #include <QCompleter>
+#include <QFont>
 #include <QStandardItemModel>
 
 #include <sstream>
@@ -311,7 +313,7 @@ static inline void HighlightGroupBoxLabel(QGroupBox *gb, QWidget *widget, QStrin
 
 	QLabel *label = qobject_cast<QLabel *>(layout->labelForField(widget));
 
-	if (label) {
+	if (label && label->objectName() != objectName) {
 		label->setObjectName(objectName);
 
 		label->style()->unpolish(label);
@@ -1065,6 +1067,25 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->audioMsg->setVisible(false);
 	ui->advancedMsg->setVisible(false);
 	ui->advancedMsg2->setVisible(false);
+#ifdef __ANDROID__
+	/* Defer QStyleSheetStyle::polish() for widgets on hidden settings pages until
+	 * the user navigates to those pages. QWidgetPrivate::show_helper() calls
+	 * ensurePolished() recursively on visible descendants when QStackedWidget
+	 * switches pages. */
+	for (int i = 0; i < ui->settingsPages->count(); ++i) {
+		if (i == Pages::GENERAL) {
+			continue;
+		}
+		QWidget *page = ui->settingsPages->widget(i);
+		if (!page) {
+			continue;
+		}
+		QCoreApplication::removePostedEvents(page, QEvent::PolishRequest);
+		for (QWidget *child : page->findChildren<QWidget *>()) {
+			QCoreApplication::removePostedEvents(child, QEvent::PolishRequest);
+		}
+	}
+#endif
 }
 
 OBSBasicSettings::~OBSBasicSettings()
@@ -1220,6 +1241,23 @@ void OBSBasicSettings::EnsureAndroidA11yLoaded()
 
 void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 {
+	struct UpdatesGuard {
+		QWidget *widget = nullptr;
+		bool prev = true;
+		explicit UpdatesGuard(QWidget *w) : widget(w), prev(w ? w->updatesEnabled() : true)
+		{
+			if (widget && prev) {
+				widget->setUpdatesEnabled(false);
+			}
+		}
+		~UpdatesGuard()
+		{
+			if (widget && prev) {
+				widget->setUpdatesEnabled(true);
+			}
+		}
+	} updatesGuard(ui->settingsPages ? ui->settingsPages->widget(row) : nullptr);
+
 	switch (row) {
 	case Pages::APPEARANCE:
 		EnsureAndroidAppearanceLoaded();
@@ -3252,14 +3290,18 @@ static inline void LayoutHotkey(OBSBasicSettings *settings, obs_hotkey_id id, ob
 template<typename Func, typename T> static QLabel *makeLabel(T &t, Func &&getName)
 {
 	QLabel *label = new QLabel(getName(t));
-	label->setStyleSheet("font-weight: bold;");
+	QFont font = label->font();
+	font.setBold(true);
+	label->setFont(font);
 	return label;
 }
 
 template<typename Func> static QLabel *makeLabel(const OBSSource &source, Func &&)
 {
 	OBSSourceLabel *label = new OBSSourceLabel(source);
-	label->setStyleSheet("font-weight: bold;");
+	QFont font = label->font();
+	font.setBold(true);
+	label->setFont(font);
 	QString name = QT_UTF8(obs_source_get_name(source));
 	TruncateLabel(label, name);
 
@@ -3333,8 +3375,8 @@ void OBSBasicSettings::LoadHotkeySettings(obs_hotkey_id ignoreKey)
 	hotkeysLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 	hotkeysLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignTrailing | Qt::AlignVCenter);
 	auto hotkeyChildWidget = new QWidget();
+	hotkeyChildWidget->setUpdatesEnabled(false);
 	hotkeyChildWidget->setLayout(hotkeysLayout);
-	ui->hotkeyFormLayout->addRow(hotkeyChildWidget);
 
 	using namespace std;
 	using encoders_elem_t = tuple<OBSEncoder, QPointer<QLabel>, QPointer<QWidget>>;
@@ -3517,6 +3559,9 @@ void OBSBasicSettings::LoadHotkeySettings(obs_hotkey_id ignoreKey)
 	AddHotkeys(*hotkeysLayout, obs_source_get_name, sources);
 	AddHotkeys(*hotkeysLayout, obs_encoder_get_name, encoders);
 	AddHotkeys(*hotkeysLayout, obs_service_get_name, services);
+
+	ui->hotkeyFormLayout->addRow(hotkeyChildWidget);
+	hotkeyChildWidget->setUpdatesEnabled(true);
 
 	ScanDuplicateHotkeys(hotkeysLayout);
 
@@ -6034,7 +6079,11 @@ void OBSBasicSettings::SimpleReplayBufferChanged()
 		memMB = 1;
 	}
 
-	ui->simpleRBEstimate->setObjectName("");
+	bool needsPolish = false;
+	if (!ui->simpleRBEstimate->objectName().isEmpty()) {
+		ui->simpleRBEstimate->setObjectName("");
+		needsPolish = true;
+	}
 	if (streamQuality) {
 		if (memMB <= memMaxMB) {
 			ui->simpleRBEstimate->setText(QTStr(ESTIMATE_STR).arg(QString::number(int(memMB))));
@@ -6042,14 +6091,19 @@ void OBSBasicSettings::SimpleReplayBufferChanged()
 			ui->simpleRBEstimate->setText(
 				QTStr(ESTIMATE_TOO_LARGE_STR)
 					.arg(QString::number(int(memMB)), QString::number(int(memMaxMB))));
-			ui->simpleRBEstimate->setProperty("class", "text-warning");
+			if (ui->simpleRBEstimate->property("class").toString() != QLatin1String("text-warning")) {
+				ui->simpleRBEstimate->setProperty("class", "text-warning");
+				needsPolish = true;
+			}
 		}
 	} else {
 		ui->simpleRBEstimate->setText(QTStr(ESTIMATE_UNKNOWN_STR));
 		ui->simpleRBMegsMax->setMaximum(memMaxMB);
 	}
 
-	ui->simpleRBEstimate->style()->polish(ui->simpleRBEstimate);
+	if (needsPolish) {
+		ui->simpleRBEstimate->style()->polish(ui->simpleRBEstimate);
+	}
 
 	UpdateAutomaticReplayBufferCheckboxes();
 }
@@ -6149,7 +6203,11 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 		varRateControl = false;
 	}
 
-	ui->advRBEstimate->setObjectName("");
+	bool needsPolish = false;
+	if (!ui->advRBEstimate->objectName().isEmpty()) {
+		ui->advRBEstimate->setObjectName("");
+		needsPolish = true;
+	}
 	if (varRateControl) {
 		ui->advRBMegsMax->setVisible(false);
 		ui->advRBMegsMaxLabel->setVisible(false);
@@ -6160,7 +6218,10 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 			ui->advRBEstimate->setText(
 				QTStr(ESTIMATE_TOO_LARGE_STR)
 					.arg(QString::number(int(memMB)), QString::number(int(memMaxMB))));
-			ui->advRBEstimate->setProperty("class", "text-warning");
+			if (ui->advRBEstimate->property("class").toString() != QLatin1String("text-warning")) {
+				ui->advRBEstimate->setProperty("class", "text-warning");
+				needsPolish = true;
+			}
 		}
 	} else {
 		ui->advRBMegsMax->setVisible(true);
@@ -6170,7 +6231,9 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 	}
 
 	ui->advReplayBufferFrame->setEnabled(!lossless && replayBufferEnabled);
-	ui->advRBEstimate->style()->polish(ui->advRBEstimate);
+	if (needsPolish) {
+		ui->advRBEstimate->style()->polish(ui->advRBEstimate);
+	}
 	ui->advReplayBuf->setEnabled(!lossless);
 
 	UpdateAutomaticReplayBufferCheckboxes();
@@ -6529,9 +6592,12 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 			}
 		}
 
-		simpleOutRecRateInfo->setProperty("class", isWarning ? "text-warning" : "");
-		simpleOutRecRateInfo->style()->unpolish(simpleOutRecRateInfo);
-		simpleOutRecRateInfo->style()->polish(simpleOutRecRateInfo);
+		const char *targetClass = isWarning ? "text-warning" : "";
+		if (simpleOutRecRateInfo->property("class").toString() != QLatin1String(targetClass)) {
+			simpleOutRecRateInfo->setProperty("class", targetClass);
+			simpleOutRecRateInfo->style()->unpolish(simpleOutRecRateInfo);
+			simpleOutRecRateInfo->style()->polish(simpleOutRecRateInfo);
+		}
 		simpleOutRecRateInfo->setText(detail);
 		simpleOutRecRateInfo->setVisible(!detail.isEmpty());
 	}
