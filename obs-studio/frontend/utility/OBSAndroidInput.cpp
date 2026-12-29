@@ -2,6 +2,7 @@
 
 #include "OBSAndroidInput.hpp"
 #include "OBSAndroidScrollCache.hpp"
+#include "OBSAndroidScrollFilter.hpp"
 #include "OBSAndroidVSyncAnimationDriver.hpp"
 
 #include <OBSApp.hpp>
@@ -927,8 +928,39 @@ public:
 		const QEvent::Type type = e->type();
 		if (type == QEvent::ApplicationStateChange) {
 			const auto state = QGuiApplication::applicationState();
-			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden)
+			if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
+				touchMousePointId = -1;
+				inTouchEndSynthesis = false;
 				reset();
+			}
+			return false;
+		}
+		if (type == QEvent::TouchBegin || type == QEvent::TouchUpdate || type == QEvent::TouchEnd) {
+			if (qobject_cast<QWindow *>(receiver) != nullptr) {
+				if (type == QEvent::TouchBegin) {
+					inTouchEndSynthesis = false;
+					auto *te = static_cast<QTouchEvent *>(e);
+					touchMousePointId = te->points().isEmpty() ? -1 : te->points().first().id();
+				} else if (type == QEvent::TouchUpdate) {
+					inTouchEndSynthesis = false;
+					auto *te = static_cast<QTouchEvent *>(e);
+					if (touchMousePointId < 0 && !te->points().isEmpty())
+						touchMousePointId = te->points().first().id();
+					if (touchMousePointId >= 0) {
+						for (const auto &pt : te->points()) {
+							if (pt.id() == touchMousePointId &&
+							    pt.state() == QEventPoint::State::Released) {
+								inTouchEndSynthesis = true;
+								touchMousePointId = -1;
+								break;
+							}
+						}
+					}
+				} else {
+					inTouchEndSynthesis = true;
+					touchMousePointId = -1;
+				}
+			}
 			return false;
 		}
 		if (type == QEvent::TouchCancel) {
@@ -976,6 +1008,7 @@ public:
 		if (replayingEvent == e)
 			return;
 		if (e->type() == QEvent::MouseButtonRelease) {
+			inTouchEndSynthesis = false;
 			activeHoldTarget.clear();
 			postHoldTarget.clear();
 			postHoldArea.clear();
@@ -1096,6 +1129,8 @@ private:
 
 	void handleTouchCancel(QApplication *app)
 	{
+		touchMousePointId = -1;
+		inTouchEndSynthesis = false;
 		const bool hadPending = (pendingTarget != nullptr);
 		const bool hadScroller = (scrollerTarget != nullptr);
 		QPointer<QWidget> cancelTarget =
@@ -1112,6 +1147,27 @@ private:
 		if (cancelTarget && !cancelTarget->inherits("OBSBasicPreview") &&
 		    !cancelTarget->inherits("OBSProjector") && !isInsideDragEnabledItemView(cancelTarget))
 			sendCancelRelease(app, cancelTarget);
+	}
+
+	static void detectScrollableAxes(QWidget *vp, bool &allowX, bool &allowY)
+	{
+		allowX = true;
+		allowY = true;
+		if (!vp)
+			return;
+		if (qobject_cast<QTabBar *>(vp)) {
+			allowX = true;
+			allowY = false;
+			return;
+		}
+		if (auto *area = qobject_cast<QAbstractScrollArea *>(vp->parentWidget())) {
+			const bool canX = canScrollAxis(area->horizontalScrollBar());
+			const bool canY = canScrollAxis(area->verticalScrollBar());
+			if (canX || canY) {
+				allowX = canX;
+				allowY = canY;
+			}
+		}
 	}
 
 	bool handlePress(const QMouseEvent *me, QObject *receiver, bool &outResult)
@@ -1135,13 +1191,22 @@ private:
 		if (!vp || (!area && !tabBar))
 			return false;
 
+		const qint64 nowMs = monotonicClock.elapsed();
+		const bool useEvtTs = (me->timestamp() > 0);
+		const qint64 inputTs = obs_android_scroll_filter::TouchScrollInputFilter::pickEventTimestampMs(
+			me->timestamp(), nowMs);
+
 		QScroller *scroller = QScroller::hasScroller(vp) ? QScroller::scroller(vp) : nullptr;
 		if (scroller && scroller->state() != QScroller::Inactive) {
-			const bool consumed = scroller->handleInput(QScroller::InputPress,
-								    vp->mapFromGlobal(me->globalPosition()),
-								    monotonicClock.elapsed());
+			const QPointF pressLocal = vp->mapFromGlobal(me->globalPosition());
+			const bool consumed = scroller->handleInput(QScroller::InputPress, pressLocal, inputTs);
 			if (consumed && scroller->state() != QScroller::Inactive) {
 				scrollerTarget = vp;
+				bool allowX = true;
+				bool allowY = true;
+				detectScrollableAxes(vp, allowX, allowY);
+				scrollFilter.beginDrag(pressLocal.x(), pressLocal.y(), inputTs, useEvtTs, allowX,
+						       allowY);
 				outResult = true;
 				return true;
 			}
@@ -1168,7 +1233,9 @@ private:
 		pendingViewport = vp;
 		pressGlobal = me->globalPosition().toPoint();
 		pressGlobalF = me->globalPosition();
-		pressElapsedMs = monotonicClock.elapsed();
+		pressElapsedMs = nowMs;
+		pressInputTimestampMs = inputTs;
+		pressUseEventTimestamp = useEvtTs;
 		heldPress = cloneMouseEvent(me);
 		// Keep the press pending in dropdowns so a slow drag cannot start item selection.
 		if (!area || !comboBoxForPopup(area->window()))
@@ -1182,10 +1249,14 @@ private:
 		if (activeHoldTarget)
 			return false;
 		if (scrollerTarget) {
-			QScroller::scroller(scrollerTarget)
-				->handleInput(QScroller::InputMove,
-					      scrollerTarget->mapFromGlobal(me->globalPosition()),
-					      monotonicClock.elapsed());
+			const bool fromTouchEnd = inTouchEndSynthesis && (me->source() != Qt::MouseEventNotSynthesized);
+			const QPointF localPos = scrollerTarget->mapFromGlobal(me->globalPosition());
+			const auto step = scrollFilter.filterMove(localPos.x(), localPos.y(), me->timestamp(),
+								  monotonicClock.elapsed(), fromTouchEnd);
+			if (step.deliver) {
+				QScroller::scroller(scrollerTarget)
+					->handleInput(QScroller::InputMove, QPointF(step.x, step.y), step.tsMs);
+			}
 			outResult = true;
 			return true;
 		}
@@ -1248,6 +1319,8 @@ private:
 
 	bool handleRelease(QApplication *app, QObject *receiver, const QMouseEvent *me, bool &outResult)
 	{
+		const bool fromTouchEnd = inTouchEndSynthesis && (me->source() != Qt::MouseEventNotSynthesized);
+		inTouchEndSynthesis = false;
 		// Qt 6.12 synthesizes MouseButtonRelease after TouchCancel with MouseEventNotSynthesized,
 		// so suppressNextRelease must not filter on me->source().
 		if (suppressNextRelease && me->button() == Qt::LeftButton) {
@@ -1259,9 +1332,13 @@ private:
 			QPointer<QWidget> vp = scrollerTarget;
 			scrollerTarget.clear();
 			if (vp) {
-				QScroller::scroller(vp)->handleInput(QScroller::InputRelease,
-								     vp->mapFromGlobal(me->globalPosition()),
-								     monotonicClock.elapsed());
+				const QPointF localPos = vp->mapFromGlobal(me->globalPosition());
+				const auto rel = scrollFilter.filterRelease(localPos.x(), localPos.y(), me->timestamp(),
+									    monotonicClock.elapsed(), fromTouchEnd);
+				QScroller::scroller(vp)->handleInput(QScroller::InputRelease, QPointF(rel.x, rel.y),
+								     rel.tsMs);
+			} else {
+				scrollFilter.reset();
 			}
 			outResult = true;
 			return true;
@@ -1302,9 +1379,9 @@ private:
 			dispatchReplayedEvent(app, target, press.get());
 	}
 
-	bool startScrollerDrag(QWidget *vp, QAbstractSlider *slider, const QPointF &moveGlobalPos)
+	bool startScrollerDrag(QWidget *vp, QAbstractSlider *slider, const QMouseEvent *moveEvent)
 	{
-		if (!vp)
+		if (!vp || !moveEvent)
 			return false;
 		// Hidden pages and untouched controls do not need a scroller.
 		QScroller *scroller = nullptr;
@@ -1328,20 +1405,29 @@ private:
 		// QAbstractScrollAreaPrivate::canStartScrollingAt rejects ScrollPrepare over a QAbstractSlider.
 		if (slider && !wasTransparent)
 			slider->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-		scroller->handleInput(QScroller::InputPress, vp->mapFromGlobal(pressGlobalF), pressElapsedMs);
+		const QPointF pressLocal = vp->mapFromGlobal(pressGlobalF);
+		scroller->handleInput(QScroller::InputPress, pressLocal, pressInputTimestampMs);
 		if (sliderGuard && !wasTransparent)
 			sliderGuard->setAttribute(Qt::WA_TransparentForMouseEvents, false);
 		if (scroller->state() == QScroller::Inactive)
 			return false;
 		scrollerTarget = vp;
-		scroller->handleInput(QScroller::InputMove, vp->mapFromGlobal(moveGlobalPos),
-				      monotonicClock.elapsed());
+		bool allowX = true;
+		bool allowY = true;
+		detectScrollableAxes(vp, allowX, allowY);
+		scrollFilter.beginDrag(pressLocal.x(), pressLocal.y(), pressInputTimestampMs, pressUseEventTimestamp,
+				       allowX, allowY);
+		const QPointF moveLocal = vp->mapFromGlobal(moveEvent->globalPosition());
+		const auto step = scrollFilter.filterMove(moveLocal.x(), moveLocal.y(), moveEvent->timestamp(),
+							  monotonicClock.elapsed(), false);
+		if (step.deliver)
+			scroller->handleInput(QScroller::InputMove, QPointF(step.x, step.y), step.tsMs);
 		return true;
 	}
 
 	bool promotePendingToScroller(const QMouseEvent *moveEvent)
 	{
-		if (!startScrollerDrag(pendingViewport, pendingSlider, moveEvent->globalPosition()))
+		if (!startScrollerDrag(pendingViewport, pendingSlider, moveEvent))
 			return false;
 		clearPending();
 		return true;
@@ -1358,11 +1444,13 @@ private:
 			// Cancel button highlight and long-press timer without triggering clicked() or context menus.
 			sendCancelRelease(app, target, moveEvent);
 		}
-		return startScrollerDrag(vp, nullptr, moveEvent->globalPosition());
+		return startScrollerDrag(vp, nullptr, moveEvent);
 	}
 
 	void reset()
 	{
+		scrollFilter.reset();
+		inTouchEndSynthesis = false;
 		clearPending();
 		activeHoldTarget.clear();
 		postHoldTarget.clear();
@@ -1379,6 +1467,7 @@ private:
 
 	QTimer holdTimer;
 	QElapsedTimer monotonicClock;
+	obs_android_scroll_filter::TouchScrollInputFilter scrollFilter;
 	QPointer<QWidget> pendingTarget;
 	QPointer<QSlider> pendingSlider;
 	QPointer<QAbstractScrollArea> pendingArea;
@@ -1392,6 +1481,10 @@ private:
 	QPoint pressGlobal;
 	QPointF pressGlobalF;
 	qint64 pressElapsedMs = 0;
+	qint64 pressInputTimestampMs = 0;
+	bool pressUseEventTimestamp = false;
+	int touchMousePointId = -1;
+	bool inTouchEndSynthesis = false;
 	std::unique_ptr<QMouseEvent> heldPress;
 	QEvent *replayingEvent = nullptr;
 	bool cancelingScroll = false;
