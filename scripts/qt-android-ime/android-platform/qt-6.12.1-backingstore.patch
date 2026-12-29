@@ -45,7 +45,7 @@ new file mode 100644
 index 0000000..fb6a006
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.cpp
-@@ -0,0 +1,1124 @@
+@@ -0,0 +1,1195 @@
 +// Copyright (C) 2021 The Qt Company Ltd.
 +// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -502,7 +502,7 @@ index 0000000..fb6a006
 +    resetCompositor();
 +}
 +
-+void QAndroidRhiBackingStore::maybeLogDiag(qint64 nowNs, bool forceFlush)
++void QAndroidRhiBackingStore::maybeLogDiag(qint64 nowNs, bool forceFlush, const char *reasonOverride)
 +{
 +    if (m_stats.frames <= 0)
 +        return;
@@ -512,15 +512,28 @@ index 0000000..fb6a006
 +        return;
 +    if (diagStatsEnabled()) {
 +        const qint64 n = m_stats.frames;
++        const char *reason = reasonOverride
++                ? reasonOverride
++                : (forceFlush ? "destroy" : (idleDone ? "burst" : "window"));
++        const char *winName = m_stats.windowName[0] != '\0' ? m_stats.windowName : "unnamed";
++        const double amp = m_stats.rawDirtyBytesSum > 0
++                ? double(m_stats.uploadBytesSum) / double(m_stats.rawDirtyBytesSum)
++                : 0.0;
 +        __android_log_print(
 +            ANDROID_LOG_INFO, "OBS-rhi-bs",
-+            "BS stats (%s, win=%lldms): frames=%lld begin_us[avg=%lld max=%lld] paint_us[avg=%lld max=%lld] gap_us[avg=%lld max=%lld] "
++            "BS stats (%s, span=%lldms) win=%p(%dx%d,\"%s\"): frames=%lld empty=%lld "
++            "begin_us[avg=%lld max=%lld] paint_us[avg=%lld max=%lld] gap_us[avg=%lld max=%lld] "
 +            "prep_us[avg=%lld max=%lld] end_us[avg=%lld max=%lld] flush_us[avg=%lld max=%lld] "
-+            "dirty_pct=%lld%% rects=%.1f upload_kb=%lld zcopy=%lld/%lld scroll=%lld/%lld(nonint=%lld)",
-+            forceFlush ? "destroy" : (idleDone ? "burst" : "window"),
++            "dirty_pct=%lld%% rects=%.1f upload_kb=%lld raw_kb=%lld amp=%.2fx zcopy=%lld/%lld scroll=%lld/%lld(nonint=%lld)",
++            reason,
 +            static_cast<long long>((m_stats.lastFlushNs > m_stats.windowStartNs
 +                    ? (m_stats.lastFlushNs - m_stats.windowStartNs) : 0) / 1000000LL),
++            m_stats.windowPtr,
++            m_stats.windowWidth,
++            m_stats.windowHeight,
++            winName,
 +            static_cast<long long>(n),
++            static_cast<long long>(m_stats.emptyUploadFrames),
 +            static_cast<long long>(m_stats.beginUsSum / n),
 +            static_cast<long long>(m_stats.beginUsMax),
 +            static_cast<long long>(m_stats.paintUsSum / n),
@@ -536,6 +549,8 @@ index 0000000..fb6a006
 +            static_cast<long long>(m_stats.dirtyPctSum / n),
 +            double(m_stats.rectCountSum) / double(n),
 +            static_cast<long long>(m_stats.uploadBytesSum / 1024LL),
++            static_cast<long long>(m_stats.rawDirtyBytesSum / 1024LL),
++            amp,
 +            static_cast<long long>(m_stats.zeroCopyFrames),
 +            static_cast<long long>(m_stats.zeroCopyFrames + m_stats.copyFallbackFrames),
 +            static_cast<long long>(m_stats.scrollHits),
@@ -573,7 +588,9 @@ index 0000000..fb6a006
 +    if (!window() || window()->surfaceType() != QSurface::OpenGLSurface)
 +        return QRhiBackingStore::scroll(area, dx, dy);
 +
-+    m_stats.scrollCalls++;
++    const bool diag = diagStatsEnabled();
++    if (diag)
++        m_stats.scrollCalls++;
 +    if (m_image.isNull() || (dx == 0 && dy == 0) || area.rectCount() != 1 || graphicsBuffer() != nullptr)
 +        return false;
 +
@@ -583,7 +600,8 @@ index 0000000..fb6a006
 +    const int iDx = qRound(pxDx);
 +    const int iDy = qRound(pxDy);
 +    if (!qFuzzyCompare(pxDx, qreal(iDx)) || !qFuzzyCompare(pxDy, qreal(iDy))) {
-+        m_stats.scrollMissNonInt++;
++        if (diag)
++            m_stats.scrollMissNonInt++;
 +        return false;
 +    }
 +
@@ -594,7 +612,8 @@ index 0000000..fb6a006
 +
 +    if (!movedDest.isEmpty())
 +        m_pendingDirtyRegion += movedDest;
-+    m_stats.scrollHits++;
++    if (diag)
++        m_stats.scrollHits++;
 +    return true;
 +}
 +
@@ -675,8 +694,16 @@ index 0000000..fb6a006
 +QRhiTexture *QAndroidRhiBackingStore::updateBackingStoreTexture(QRhi *rhi,
 +                                                                QRhiResourceUpdateBatch *resourceUpdates,
 +                                                                const QRegion &dirtyRegion,
-+                                                                TextureFlags *flags)
++                                                                TextureFlags *flags,
++                                                                bool collectDiag)
 +{
++    m_lastUploadBytes = 0;
++    m_lastDirtyPct = 0;
++    m_lastRectCount = 0;
++    m_lastUsedZeroCopy = false;
++    m_lastRawDirtyBytes = 0;
++    m_lastEmptyUpload = false;
++
 +    QImage sourceImage;
 +    bool unlockedNeeded = false;
 +    QPlatformGraphicsBuffer *gb = graphicsBuffer();
@@ -694,6 +721,7 @@ index 0000000..fb6a006
 +        *flags |= TextureFlip;
 +
 +    if (sourceImage.size().isEmpty()) {
++        m_lastEmptyUpload = true;
 +        if (unlockedNeeded)
 +            gb->unlock();
 +        return nullptr;
@@ -702,15 +730,12 @@ index 0000000..fb6a006
 +    const bool resized = !m_texture || m_texture->pixelSize() != sourceImage.size();
 +    const bool formatChanged = m_texture && m_textureSourceFormat != sourceImage.format();
 +    if (dirtyRegion.isEmpty() && !resized && !formatChanged) {
++        m_lastEmptyUpload = true;
 +        if (unlockedNeeded)
 +            gb->unlock();
 +        return m_texture.get();
 +    }
 +
-+    m_lastUploadBytes = 0;
-+    m_lastDirtyPct = 0;
-+    m_lastRectCount = 0;
-+    m_lastUsedZeroCopy = false;
 +    // Use a non-owning QImage wrapper for compatible m_image uploads: QRhiGles2 consumes the
 +    // pixels synchronously inside endFrame() via GL_UNPACK_ROW_LENGTH before rhiFlush() returns,
 +    // while keeping m_image refcount == 1 so the next beginPaint() never triggers a COW detach.
@@ -726,6 +751,7 @@ index 0000000..fb6a006
 +            if (!m_texture->create()) {
 +                m_texture.reset();
 +                m_textureSourceFormat = QImage::Format_Invalid;
++                m_lastEmptyUpload = true;
 +                if (unlockedNeeded)
 +                    gb->unlock();
 +                return nullptr;
@@ -743,11 +769,21 @@ index 0000000..fb6a006
 +            resourceUpdates->uploadTexture(m_texture.get(), fullUpload);
 +        }
 +        m_lastUploadBytes = qint64(sourceImage.width()) * sourceImage.height() * 4;
++        m_lastRawDirtyBytes = m_lastUploadBytes;
 +        m_lastDirtyPct = 100;
 +        m_lastRectCount = 1;
 +        m_textureSourceFormat = sourceImage.format();
 +    } else {
 +        const QRect imageRect = sourceImage.rect();
++        if (collectDiag) {
++            qint64 rawDirtyPixels = 0;
++            for (const QRect &r : dirtyRegion) {
++                const QRect clipped = r & imageRect;
++                if (!clipped.isEmpty())
++                    rawDirtyPixels += qint64(clipped.width()) * clipped.height();
++            }
++            m_lastRawDirtyBytes = rawDirtyPixels * 4;
++        }
 +        const QImage nonOwning = canZeroCopy
 +                ? QImage(sourceImage.constBits(), sourceImage.width(), sourceImage.height(),
 +                         sourceImage.bytesPerLine(), sourceImage.format())
@@ -788,6 +824,8 @@ index 0000000..fb6a006
 +            m_lastDirtyPct = qMin<qint64>(100, (uploadedPixels * 100) / totalPixels);
 +            m_lastRectCount = entries.size();
 +            m_lastUsedZeroCopy = canZeroCopy;
++        } else {
++            m_lastEmptyUpload = true;
 +        }
 +        m_textureSourceFormat = sourceImage.format();
 +    }
@@ -918,6 +956,16 @@ index 0000000..fb6a006
 +    if (window->surfaceType() != QSurface::OpenGLSurface)
 +        return QRhiBackingStore::rhiFlush(window, sourceDevicePixelRatio, region, offset, textures, translucentBackground, sourceTransformFactor);
 +
++    struct PaintTimestampReset {
++        QAndroidRhiBackingStore *self;
++        ~PaintTimestampReset()
++        {
++            self->m_paintStartNs = 0;
++            self->m_beginEndNs = 0;
++            self->m_paintEndNs = 0;
++        }
++    } resetPaintTimestamps{this};
++
 +    QRhi *currentRhi = rhi(window);
 +    if (!currentRhi) {
 +        QPlatformBackingStoreRhiConfig config(QPlatformBackingStoreRhiConfig::OpenGL);
@@ -981,13 +1029,17 @@ index 0000000..fb6a006
 +
 +    const bool diag = diagStatsEnabled();
 +    const qint64 flushStartNs = diag ? monotonicNs() : 0;
-+    if (diag && m_stats.frames > 0)
-+        maybeLogDiag(flushStartNs, false);
++    if (diag && m_stats.frames > 0) {
++        if (m_stats.windowPtr && m_stats.windowPtr != static_cast<const void *>(window))
++            maybeLogDiag(flushStartNs, true, "win-switch");
++        else
++            maybeLogDiag(flushStartNs, false);
++    }
 +    QRhiResourceUpdateBatch *resourceUpdates = currentRhi->nextResourceUpdateBatch();
 +    TextureFlags flags;
 +    const QRegion uploadDirty = m_pendingDirtyRegion;
 +    const qint64 prepStartNs = diag ? monotonicNs() : 0;
-+    if (updateBackingStoreTexture(currentRhi, resourceUpdates, uploadDirty, &flags))
++    if (updateBackingStoreTexture(currentRhi, resourceUpdates, uploadDirty, &flags, diag))
 +        m_pendingDirtyRegion = QRegion();
 +    const qint64 prepUs = diag ? (monotonicNs() - prepStartNs) / 1000LL : 0;
 +    if (m_texture)
@@ -1128,21 +1180,39 @@ index 0000000..fb6a006
 +        const qint64 doneNs = monotonicNs();
 +        const qint64 endUs = (doneNs - endStartNs) / 1000LL;
 +        const qint64 flushUs = (doneNs - flushStartNs) / 1000LL;
-+        const qint64 beginEnd = (m_beginEndNs > m_paintStartNs) ? m_beginEndNs : m_paintStartNs;
-+        const qint64 beginUs = (m_paintStartNs > 0 && beginEnd > m_paintStartNs)
-+                ? (beginEnd - m_paintStartNs) / 1000LL : 0;
-+        const qint64 paintEnd = (m_paintEndNs > beginEnd) ? m_paintEndNs : flushStartNs;
-+        const qint64 paintUs = (beginEnd > 0 && paintEnd > beginEnd)
-+                ? (paintEnd - beginEnd) / 1000LL : 0;
-+        const qint64 gapUs = (m_paintEndNs > 0 && flushStartNs > m_paintEndNs)
-+                ? (flushStartNs - m_paintEndNs) / 1000LL : 0;
-+        m_paintStartNs = 0;
-+        m_beginEndNs = 0;
-+        m_paintEndNs = 0;
-+        if (m_stats.frames == 0)
++        qint64 beginUs = 0;
++        qint64 paintUs = 0;
++        qint64 gapUs = 0;
++        if (m_paintStartNs > 0) {
++            const qint64 beginEnd = (m_beginEndNs >= m_paintStartNs) ? m_beginEndNs : m_paintStartNs;
++            beginUs = (beginEnd - m_paintStartNs) / 1000LL;
++            if (m_paintEndNs >= beginEnd) {
++                paintUs = (m_paintEndNs - beginEnd) / 1000LL;
++                if (flushStartNs > m_paintEndNs)
++                    gapUs = (flushStartNs - m_paintEndNs) / 1000LL;
++            } else if (flushStartNs > beginEnd) {
++                paintUs = (flushStartNs - beginEnd) / 1000LL;
++            }
++        }
++        if (m_stats.frames == 0) {
 +            m_stats.windowStartNs = doneNs;
++            m_stats.windowPtr = static_cast<const void *>(window);
++            const QString objName = window->objectName();
++            if (objName.isEmpty()) {
++                std::memcpy(m_stats.windowName, "unnamed", sizeof("unnamed"));
++            } else {
++                const QByteArray utf8 = objName.toUtf8();
++                const size_t copyLen = std::min<size_t>(size_t(utf8.size()), sizeof(m_stats.windowName) - 1);
++                std::memcpy(m_stats.windowName, utf8.constData(), copyLen);
++                m_stats.windowName[copyLen] = '\0';
++            }
++        }
++        m_stats.windowWidth = window->width();
++        m_stats.windowHeight = window->height();
 +        m_stats.lastFlushNs = doneNs;
 +        m_stats.frames++;
++        if (m_lastEmptyUpload)
++            m_stats.emptyUploadFrames++;
 +        m_stats.beginUsSum += beginUs;
 +        m_stats.beginUsMax = qMax(m_stats.beginUsMax, beginUs);
 +        m_stats.paintUsSum += paintUs;
@@ -1156,6 +1226,7 @@ index 0000000..fb6a006
 +        m_stats.flushUsSum += flushUs;
 +        m_stats.flushUsMax = qMax(m_stats.flushUsMax, flushUs);
 +        m_stats.uploadBytesSum += m_lastUploadBytes;
++        m_stats.rawDirtyBytesSum += m_lastRawDirtyBytes;
 +        m_stats.dirtyPctSum += m_lastDirtyPct;
 +        m_stats.rectCountSum += m_lastRectCount;
 +        if (m_lastRectCount > 0) {
@@ -1175,7 +1246,7 @@ new file mode 100644
 index 0000000..734c33b
 --- /dev/null
 +++ b/src/plugins/platforms/android/qandroidrhibackingstore.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,142 @@
 +// Copyright (C) 2021 The Qt Company Ltd.
 +// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -1249,7 +1320,8 @@ index 0000000..734c33b
 +    QRhiTexture *updateBackingStoreTexture(QRhi *rhi,
 +                                           QRhiResourceUpdateBatch *resourceUpdates,
 +                                           const QRegion &dirtyRegion,
-+                                           TextureFlags *flags);
++                                           TextureFlags *flags,
++                                           bool collectDiag = false);
 +    void ensureResources(QRhiResourceUpdateBatch *resourceUpdates, QRhiRenderPassDescriptor *rpDesc);
 +    PerQuadData createPerQuadData(QRhiTexture *texture, QRhiTexture *textureExtra = nullptr);
 +    void updatePerQuadData(PerQuadData *d, QRhiTexture *texture, QRhiTexture *textureExtra, UpdateQuadDataOptions options = {});
@@ -1267,9 +1339,14 @@ index 0000000..734c33b
 +    QVarLengthArray<PerQuadData, 8> m_textureQuadData;
 +    QHash<QWindow *, SwapchainData> m_swapchains;
 +    struct DiagStats {
++        const void *windowPtr = nullptr;
++        int windowWidth = 0;
++        int windowHeight = 0;
++        char windowName[48] = {};
 +        qint64 windowStartNs = 0;
 +        qint64 lastFlushNs = 0;
 +        qint64 frames = 0;
++        qint64 emptyUploadFrames = 0;
 +        qint64 beginUsSum = 0;
 +        qint64 beginUsMax = 0;
 +        qint64 paintUsSum = 0;
@@ -1283,6 +1360,7 @@ index 0000000..734c33b
 +        qint64 flushUsSum = 0;
 +        qint64 flushUsMax = 0;
 +        qint64 uploadBytesSum = 0;
++        qint64 rawDirtyBytesSum = 0;
 +        qint64 dirtyPctSum = 0;
 +        qint64 rectCountSum = 0;
 +        qint64 zeroCopyFrames = 0;
@@ -1292,7 +1370,7 @@ index 0000000..734c33b
 +        qint64 scrollMissNonInt = 0;
 +        void reset() { *this = DiagStats{}; }
 +    };
-+    void maybeLogDiag(qint64 nowNs, bool forceFlush = false);
++    void maybeLogDiag(qint64 nowNs, bool forceFlush = false, const char *reasonOverride = nullptr);
 +
 +    QRegion m_pendingDirtyRegion;
 +    QImage::Format m_textureSourceFormat = QImage::Format_Invalid;
@@ -1300,9 +1378,11 @@ index 0000000..734c33b
 +    qint64 m_beginEndNs = 0;
 +    qint64 m_paintEndNs = 0;
 +    qint64 m_lastUploadBytes = 0;
++    qint64 m_lastRawDirtyBytes = 0;
 +    qint64 m_lastDirtyPct = 0;
 +    qint64 m_lastRectCount = 0;
 +    bool m_lastUsedZeroCopy = false;
++    bool m_lastEmptyUpload = false;
 +    DiagStats m_stats;
 +};
 +

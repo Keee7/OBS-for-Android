@@ -11,7 +11,12 @@ Executes real extracted/patched code from the repository patches:
    `QAndroidPlatformScreen` Z-order functions from
    `scripts/qt-android-ime/android-platform/qt-6.12.1-window-setvisible-uaf.patch`
    across deterministic scenarios and 2,000 randomized operations.
-4. Static verification of Back-key `resolveBackTarget()` exact-window-first +
+4. C++17 (`-Wall -Wextra -Werror`) BackingStore diagnostics & coalescing test
+   executing the exact extracted `coalesceDirtyRects()` and `DiagStats` from
+   `scripts/qt-android-ime/android-platform/qt-6.12.1-backingstore.patch`, plus
+   structural checks for stale-stat resets, empty-upload tracking, amplification,
+   multi-window separation, and paint timestamp reset.
+5. Static verification of Back-key `resolveBackTarget()` exact-window-first +
    nearest-ancestor walk in `obs-studio/frontend/utility/OBSAndroidInput.cpp`.
 """
 
@@ -30,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INSETS_PATCH = REPO_ROOT / "scripts" / "qt-android-ime" / "qt-6.12.1-window-insets.patch"
 A11Y_PATCH = REPO_ROOT / "scripts" / "qt-android-ime" / "qt-6.12.1-accessibility-delegate.patch"
 QPA_PATCH = REPO_ROOT / "scripts" / "qt-android-ime" / "android-platform" / "qt-6.12.1-window-setvisible-uaf.patch"
+BACKINGSTORE_PATCH = REPO_ROOT / "scripts" / "qt-android-ime" / "android-platform" / "qt-6.12.1-backingstore.patch"
 INPUT_CPP = REPO_ROOT / "obs-studio" / "frontend" / "utility" / "OBSAndroidInput.cpp"
 
 
@@ -728,6 +734,420 @@ int main() {
     print("PASS: C++17 QAndroidPlatformScreen unified Z-order + 2000-op mirror invariant tests")
 
 
+def test_backingstore_patch_cpp(cxx: Path, qtbase_src: Path | None) -> None:
+    patch_text = BACKINGSTORE_PATCH.read_text(encoding="utf-8")
+
+    # 1. Verify patch applies cleanly to upstream Qt 6.12.1 source if available
+    if qtbase_src and (qtbase_src / "src/plugins/platforms/android/CMakeLists.txt").is_file():
+        with tempfile.TemporaryDirectory(prefix="obs-bs-apply-") as tmp_str:
+            tmp = Path(tmp_str)
+            for rel_str in (
+                "src/plugins/platforms/android/CMakeLists.txt",
+                "src/plugins/platforms/android/qandroidplatformintegration.cpp",
+            ):
+                rel = Path(rel_str)
+                (tmp / rel.parent).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(qtbase_src / rel, tmp / rel)
+            run(["git", "init", "-q"], cwd=tmp)
+            run(["git", "-c", "core.autocrlf=false", "apply", "--check", str(BACKINGSTORE_PATCH)], cwd=tmp)
+
+    def extract_top_level_fn(start_marker: str) -> str:
+        lines = patch_text.splitlines()
+        out: list[str] = []
+        collecting = False
+        for line in lines:
+            if not line.startswith("+") or line.startswith("+++"):
+                if collecting:
+                    break
+                continue
+            code = line[1:]
+            if not collecting:
+                if start_marker in code:
+                    collecting = True
+                    out.append(code)
+            else:
+                out.append(code)
+                if code == "}":
+                    break
+        if not out or out[-1] != "}":
+            raise RuntimeError(f"Failed to extract top-level function starting with {start_marker!r}")
+        return "\n".join(out)
+
+    # 2. Structural verification of updateBackingStoreTexture(), rhiFlush(), and maybeLogDiag()
+    update_fn = extract_top_level_fn("QRhiTexture *QAndroidRhiBackingStore::updateBackingStoreTexture(")
+    empty_img_pos = update_fn.find("if (sourceImage.size().isEmpty())")
+    empty_dirty_pos = update_fn.find("if (dirtyRegion.isEmpty() && !resized && !formatChanged)")
+    if empty_img_pos < 0 or empty_dirty_pos < 0 or empty_img_pos >= empty_dirty_pos:
+        raise RuntimeError("updateBackingStoreTexture() missing expected early-return guards")
+    for reset_stmt in (
+        "m_lastUploadBytes = 0;",
+        "m_lastDirtyPct = 0;",
+        "m_lastRectCount = 0;",
+        "m_lastUsedZeroCopy = false;",
+        "m_lastRawDirtyBytes = 0;",
+        "m_lastEmptyUpload = false;",
+    ):
+        pos = update_fn.find(reset_stmt)
+        if pos < 0 or pos >= empty_img_pos:
+            raise RuntimeError(
+                f"updateBackingStoreTexture() must execute {reset_stmt!r} before early returns"
+            )
+    if update_fn.count("m_lastEmptyUpload = true;") < 4:
+        raise RuntimeError(
+            "updateBackingStoreTexture() must mark m_lastEmptyUpload = true on all no-upload paths"
+        )
+    if "if (collectDiag)" not in update_fn or "m_lastRawDirtyBytes = rawDirtyPixels * 4;" not in update_fn:
+        raise RuntimeError("updateBackingStoreTexture() must gate raw dirty byte walk on collectDiag")
+
+    for required_snippet in (
+        "emptyUploadFrames",
+        "rawDirtyBytesSum",
+        'win=%p(%dx%d,\\"%s\\")',
+        "raw_kb=%lld amp=%.2fx",
+        'maybeLogDiag(flushStartNs, true, "win-switch")',
+        "struct PaintTimestampReset",
+    ):
+        if required_snippet not in patch_text:
+            raise RuntimeError(f"BackingStore patch missing expected diagnostic symbol/logic: {required_snippet}")
+
+    # 3. Extract real coalesceDirtyRects() and DiagStats from the patch and run C++17 tests
+    coalesce_cpp = extract_top_level_fn(
+        "QList<QRect> coalesceDirtyRects(const QRegion &region, const QRect &bounds, int maxRects)"
+    )
+    diag_stats_cpp = extract_added_block(
+        patch_text,
+        "struct DiagStats {",
+        "};",
+    )
+
+    harness = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+using qint64 = long long;
+
+template <typename T>
+static inline T qMax(T a, T b) { return a > b ? a : b; }
+
+template <typename T>
+static inline T qMin(T a, T b) { return a < b ? a : b; }
+
+struct QRect {
+    int x1 = 0, y1 = 0, x2 = -1, y2 = -1;
+    QRect() = default;
+    QRect(int x, int y, int w, int h)
+        : x1(x), y1(y), x2(x + w - 1), y2(y + h - 1) {}
+    bool isEmpty() const { return x1 > x2 || y1 > y2; }
+    int x() const { return x1; }
+    int y() const { return y1; }
+    int width() const { return isEmpty() ? 0 : (x2 - x1 + 1); }
+    int height() const { return isEmpty() ? 0 : (y2 - y1 + 1); }
+    QRect adjusted(int dx1, int dy1, int dx2, int dy2) const {
+        QRect r;
+        r.x1 = x1 + dx1;
+        r.y1 = y1 + dy1;
+        r.x2 = x2 + dx2;
+        r.y2 = y2 + dy2;
+        return r;
+    }
+    bool intersects(const QRect &o) const {
+        if (isEmpty() || o.isEmpty()) return false;
+        return !(x2 < o.x1 || o.x2 < x1 || y2 < o.y1 || o.y2 < y1);
+    }
+    QRect operator&(const QRect &o) const {
+        if (!intersects(o)) return QRect();
+        QRect r;
+        r.x1 = std::max(x1, o.x1);
+        r.y1 = std::max(y1, o.y1);
+        r.x2 = std::min(x2, o.x2);
+        r.y2 = std::min(y2, o.y2);
+        return r;
+    }
+    QRect operator|(const QRect &o) const {
+        if (isEmpty()) return o;
+        if (o.isEmpty()) return *this;
+        QRect r;
+        r.x1 = std::min(x1, o.x1);
+        r.y1 = std::min(y1, o.y1);
+        r.x2 = std::max(x2, o.x2);
+        r.y2 = std::max(y2, o.y2);
+        return r;
+    }
+    QRect &operator|=(const QRect &o) { *this = (*this | o); return *this; }
+};
+
+template <typename T>
+struct QList : std::vector<T> {
+    using std::vector<T>::vector;
+    bool isEmpty() const { return this->empty(); }
+    int size() const { return static_cast<int>(std::vector<T>::size()); }
+    void append(const T &v) { this->push_back(v); }
+    void removeAt(int i) { this->erase(this->begin() + i); }
+};
+
+struct QRegion {
+    std::vector<QRect> rects;
+    bool isEmpty() const { return rects.empty(); }
+    int rectCount() const { return static_cast<int>(rects.size()); }
+    QRect boundingRect() const {
+        QRect b;
+        for (const QRect &r : rects) b |= r;
+        return b;
+    }
+    auto begin() const { return rects.begin(); }
+    auto end() const { return rects.end(); }
+};
+
+constexpr int kMaxPerRectUploadCount = 12;
+constexpr int kAdjacentMergeGap = 8;
+constexpr int kMaxPreCoalesceRawRects = 128;
+constexpr int kMaxPostAdjacentRects = 48;
+
+// --- Exact coalesceDirtyRects() extracted from qt-6.12.1-backingstore.patch ---
+''' + coalesce_cpp + r'''
+// --- End extracted coalesceDirtyRects() ---
+
+// --- Exact DiagStats extracted from qt-6.12.1-backingstore.patch ---
+''' + diag_stats_cpp + r'''
+// --- End extracted DiagStats ---
+
+struct MockWindow {
+    int w = 1920;
+    int h = 1080;
+    std::string name;
+};
+
+struct MockBackingStore {
+    QRect imageRect{0, 0, 1920, 1080};
+    qint64 m_paintStartNs = 0;
+    qint64 m_beginEndNs = 0;
+    qint64 m_paintEndNs = 0;
+    qint64 m_lastUploadBytes = 0;
+    qint64 m_lastRawDirtyBytes = 0;
+    qint64 m_lastDirtyPct = 0;
+    qint64 m_lastRectCount = 0;
+    bool m_lastUsedZeroCopy = false;
+    bool m_lastEmptyUpload = false;
+    DiagStats m_stats;
+
+    struct LoggedWindow {
+        std::string reason;
+        const void *windowPtr = nullptr;
+        std::string windowName;
+        qint64 frames = 0;
+        qint64 emptyUploadFrames = 0;
+        qint64 uploadBytesSum = 0;
+        qint64 rawDirtyBytesSum = 0;
+    };
+    std::vector<LoggedWindow> logs;
+
+    void maybeLogDiag(bool forceFlush, const char *reasonOverride = nullptr) {
+        if (m_stats.frames <= 0 || !forceFlush)
+            return;
+        LoggedWindow lw;
+        lw.reason = reasonOverride ? reasonOverride : "destroy";
+        lw.windowPtr = m_stats.windowPtr;
+        lw.windowName = m_stats.windowName[0] != '\0' ? m_stats.windowName : "unnamed";
+        lw.frames = m_stats.frames;
+        lw.emptyUploadFrames = m_stats.emptyUploadFrames;
+        lw.uploadBytesSum = m_stats.uploadBytesSum;
+        lw.rawDirtyBytesSum = m_stats.rawDirtyBytesSum;
+        logs.push_back(lw);
+        m_stats.reset();
+    }
+
+    void updateTexture(const QRegion &dirtyRegion, bool collectDiag) {
+        m_lastUploadBytes = 0;
+        m_lastDirtyPct = 0;
+        m_lastRectCount = 0;
+        m_lastUsedZeroCopy = false;
+        m_lastRawDirtyBytes = 0;
+        m_lastEmptyUpload = false;
+
+        if (dirtyRegion.isEmpty()) {
+            m_lastEmptyUpload = true;
+            return;
+        }
+        if (collectDiag) {
+            qint64 rawDirtyPixels = 0;
+            for (const QRect &r : dirtyRegion) {
+                const QRect clipped = r & imageRect;
+                if (!clipped.isEmpty())
+                    rawDirtyPixels += qint64(clipped.width()) * clipped.height();
+            }
+            m_lastRawDirtyBytes = rawDirtyPixels * 4;
+        }
+        const QList<QRect> slices = coalesceDirtyRects(dirtyRegion, imageRect, kMaxPerRectUploadCount);
+        qint64 uploadedPixels = 0;
+        int entryCount = 0;
+        for (const QRect &rect : slices) {
+            const QRect clipped = rect & imageRect;
+            if (!clipped.isEmpty()) {
+                uploadedPixels += qint64(clipped.width()) * clipped.height();
+                entryCount++;
+            }
+        }
+        const qint64 totalPixels = qMax<qint64>(1, qint64(imageRect.width()) * imageRect.height());
+        if (entryCount > 0) {
+            m_lastUploadBytes = uploadedPixels * 4;
+            m_lastDirtyPct = qMin<qint64>(100, (uploadedPixels * 100) / totalPixels);
+            m_lastRectCount = entryCount;
+            m_lastUsedZeroCopy = true;
+        } else {
+            m_lastEmptyUpload = true;
+        }
+    }
+
+    void flushFrame(const MockWindow *win, const QRegion &dirtyRegion, qint64 flushStartNs,
+                    bool earlyReturnBeforeEndFrame = false) {
+        struct PaintTimestampReset {
+            MockBackingStore *self;
+            ~PaintTimestampReset() {
+                self->m_paintStartNs = 0;
+                self->m_beginEndNs = 0;
+                self->m_paintEndNs = 0;
+            }
+        } resetPaintTimestamps{this};
+
+        if (earlyReturnBeforeEndFrame)
+            return;
+
+        if (m_stats.frames > 0 && m_stats.windowPtr && m_stats.windowPtr != static_cast<const void *>(win))
+            maybeLogDiag(true, "win-switch");
+
+        updateTexture(dirtyRegion, true);
+
+        qint64 beginUs = 0;
+        qint64 paintUs = 0;
+        qint64 gapUs = 0;
+        if (m_paintStartNs > 0) {
+            const qint64 beginEnd = (m_beginEndNs >= m_paintStartNs) ? m_beginEndNs : m_paintStartNs;
+            beginUs = (beginEnd - m_paintStartNs) / 1000LL;
+            if (m_paintEndNs >= beginEnd) {
+                paintUs = (m_paintEndNs - beginEnd) / 1000LL;
+                if (flushStartNs > m_paintEndNs)
+                    gapUs = (flushStartNs - m_paintEndNs) / 1000LL;
+            } else if (flushStartNs > beginEnd) {
+                paintUs = (flushStartNs - beginEnd) / 1000LL;
+            }
+        }
+
+        if (m_stats.frames == 0) {
+            m_stats.windowPtr = static_cast<const void *>(win);
+            if (win->name.empty()) {
+                std::memcpy(m_stats.windowName, "unnamed", sizeof("unnamed"));
+            } else {
+                const size_t copyLen = std::min<size_t>(win->name.size(), sizeof(m_stats.windowName) - 1);
+                std::memcpy(m_stats.windowName, win->name.data(), copyLen);
+                m_stats.windowName[copyLen] = '\0';
+            }
+        }
+        m_stats.windowWidth = win->w;
+        m_stats.windowHeight = win->h;
+        m_stats.frames++;
+        if (m_lastEmptyUpload)
+            m_stats.emptyUploadFrames++;
+        m_stats.beginUsSum += beginUs;
+        m_stats.paintUsSum += paintUs;
+        m_stats.gapUsSum += gapUs;
+        m_stats.uploadBytesSum += m_lastUploadBytes;
+        m_stats.rawDirtyBytesSum += m_lastRawDirtyBytes;
+        m_stats.dirtyPctSum += m_lastDirtyPct;
+        m_stats.rectCountSum += m_lastRectCount;
+    }
+};
+
+static void check(bool cond, const char *msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+int main() {
+    MockBackingStore bs;
+    MockWindow winMain{1920, 1080, "OBSBasicWindow"};
+    MockWindow winPopup{400, 300, ""};
+
+    // Case 1: Non-empty upload followed by empty-region flush must NOT repeat previous bytes
+    QRegion r1{{{0, 0, 100, 50}}};
+    bs.m_paintStartNs = 1000000;
+    bs.m_beginEndNs = 1050000;
+    bs.m_paintEndNs = 1250000;
+    bs.flushFrame(&winMain, r1, 1300000);
+    check(bs.m_lastUploadBytes == 100 * 50 * 4, "frame1 upload bytes");
+    check(bs.m_lastRawDirtyBytes == 100 * 50 * 4, "frame1 raw bytes");
+    check(!bs.m_lastEmptyUpload, "frame1 should not be empty upload");
+    check(bs.m_stats.beginUsSum == 50 && bs.m_stats.paintUsSum == 200 && bs.m_stats.gapUsSum == 50, "frame1 CPU split");
+
+    QRegion emptyReg;
+    bs.flushFrame(&winMain, emptyReg, 2000000);
+    check(bs.m_lastUploadBytes == 0, "empty frame must reset m_lastUploadBytes to 0");
+    check(bs.m_lastRawDirtyBytes == 0, "empty frame must reset m_lastRawDirtyBytes to 0");
+    check(bs.m_lastRectCount == 0 && bs.m_lastDirtyPct == 0, "empty frame must reset rectCount and dirtyPct");
+    check(bs.m_lastEmptyUpload, "empty frame must set m_lastEmptyUpload");
+    check(bs.m_stats.frames == 2 && bs.m_stats.emptyUploadFrames == 1, "emptyUploadFrames must increment");
+    check(bs.m_stats.uploadBytesSum == 100 * 50 * 4, "empty frame must not add stale upload bytes");
+    check(bs.m_stats.beginUsSum == 50 && bs.m_stats.paintUsSum == 200 && bs.m_stats.gapUsSum == 50,
+          "expose-only flush must add 0 begin/paint/gap us");
+
+    // Case 2: Out-of-bounds dirty region clips to empty entries -> empty upload
+    QRegion oobReg{{{5000, 5000, 50, 50}}};
+    bs.flushFrame(&winMain, oobReg, 3000000);
+    check(bs.m_lastEmptyUpload && bs.m_lastUploadBytes == 0 && bs.m_lastRawDirtyBytes == 0,
+          "OOB dirty region must count as empty upload");
+    check(bs.m_stats.emptyUploadFrames == 2, "OOB dirty region must increment emptyUploadFrames");
+
+    // Case 3: Adjacent dirty rects separated by 4px coalesce and show exact upload amplification
+    QRegion adjReg{{{10, 10, 20, 20}, {34, 10, 20, 20}}};
+    bs.flushFrame(&winMain, adjReg, 4000000);
+    check(bs.m_lastRectCount == 1, "adjacent rects within 8px gap should coalesce into 1 rect");
+    check(bs.m_lastRawDirtyBytes == (20 * 20 + 20 * 20) * 4, "raw dirty bytes before coalescing");
+    check(bs.m_lastUploadBytes == (44 * 20) * 4, "coalesced upload bytes including 4px bridge");
+    check(bs.m_lastUploadBytes > bs.m_lastRawDirtyBytes, "coalescing amplification > 1.0x");
+
+    // Case 4: Skipped flush (!receivedExpose) clears paint timestamps so next expose-only flush stays 0
+    bs.m_paintStartNs = 5000000;
+    bs.m_beginEndNs = 5100000;
+    bs.m_paintEndNs = 5500000;
+    bs.flushFrame(&winMain, emptyReg, 5600000, true);
+    bs.flushFrame(&winMain, emptyReg, 9000000, false);
+    check(bs.m_stats.gapUsSum == 50, "stale timestamps from skipped flush must not pollute gapUs");
+
+    // Case 5: Switching QWindow flushes previous window stats with win-switch and avoids mixing
+    bs.flushFrame(&winPopup, r1, 10000000);
+    check(bs.logs.size() == 1, "window switch must flush previous window stats");
+    check(bs.logs[0].reason == "win-switch", "window switch reason");
+    check(bs.logs[0].windowPtr == &winMain && bs.logs[0].windowName == "OBSBasicWindow", "logged winMain metadata");
+    check(bs.logs[0].frames == 5 && bs.logs[0].emptyUploadFrames == 3, "logged winMain frame/empty counts");
+    check(bs.m_stats.frames == 1 && bs.m_stats.windowPtr == &winPopup, "new window starts clean");
+    check(std::strcmp(bs.m_stats.windowName, "unnamed") == 0, "empty objectName falls back to unnamed");
+
+    std::printf("BACKINGSTORE_DIAG_CPP_TESTS_PASSED\n");
+    return 0;
+}
+'''
+
+    with tempfile.TemporaryDirectory(prefix="obs-bs-diag-") as tmp_str:
+        tmp = Path(tmp_str)
+        cpp = tmp / "test_backingstore_diag.cpp"
+        exe = tmp / ("test_backingstore_diag.exe" if os.name == "nt" else "test_backingstore_diag")
+        cpp.write_text(harness, encoding="utf-8")
+        run([str(cxx), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)])
+        res = run([str(exe)])
+        if "BACKINGSTORE_DIAG_CPP_TESTS_PASSED" not in res.stdout:
+            raise RuntimeError(f"Unexpected BackingStore diag output: {res.stdout}")
+    print("PASS: C++17 QAndroidRhiBackingStore diagnostics + coalesceDirtyRects + patch checks")
+
+
 def test_back_target_resolution_source() -> None:
     src = INPUT_CPP.read_text(encoding="utf-8")
     idx = src.find("QWidget *resolveBackTarget(")
@@ -762,6 +1182,7 @@ def main() -> int:
     test_insets_gc_and_detach(javac, java)
     test_a11y_delegate_patch(javac, java, args.qtbase_src)
     test_qpa_zorder_cpp(cxx)
+    test_backingstore_patch_cpp(cxx, args.qtbase_src)
     test_back_target_resolution_source()
     print("ALL_ANDROID_QT_PATCH_TESTS_PASSED")
     return 0
