@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "OBSAndroidVSyncAnimationDriver.hpp"
+#include "OBSAndroidUpdateCoalescer.hpp"
 
 #ifdef __ANDROID__
 
@@ -38,14 +39,16 @@ bool displayStatsPropEnabled()
 std::mutex g_driversMutex;
 std::unordered_map<qint64, OBSAndroidVSyncAnimationDriver *> g_drivers;
 qint64 g_nextToken = 0;
+std::atomic<OBSAndroidVSyncAnimationDriver *> g_activeDriver{nullptr};
 
-void nativeOnVsync(JNIEnv *, jclass, jlong token, jlong frameTimeNanos)
+void nativeOnVsync(JNIEnv *, jclass, jlong token, jlong generation, jlong frameTimeNanos)
 {
 	std::lock_guard lock(g_driversMutex);
 	const auto it = g_drivers.find(static_cast<qint64>(token));
 	if (it == g_drivers.end() || !it->second)
 		return;
-	it->second->notifyVsyncFromUiThread(static_cast<qint64>(frameTimeNanos));
+	const quint64 gen = (generation > 0) ? static_cast<quint64>(generation) : 0ULL;
+	it->second->notifyVsyncFromUiThread(gen, static_cast<qint64>(frameTimeNanos));
 }
 
 bool registerVsyncCallbacks()
@@ -53,7 +56,7 @@ bool registerVsyncCallbacks()
 	static const bool registered = [] {
 		QJniEnvironment env;
 		const bool ok = env.registerNativeMethods(
-			uiVsyncDriverClass, {{"nativeOnVsync", "(JJ)V", reinterpret_cast<void *>(nativeOnVsync)}});
+			uiVsyncDriverClass, {{"nativeOnVsync", "(JJJ)V", reinterpret_cast<void *>(nativeOnVsync)}});
 		env.checkAndClearExceptions();
 		return ok;
 	}();
@@ -74,10 +77,19 @@ OBSAndroidVSyncAnimationDriver *OBSAndroidVSyncAnimationDriver::installForApplic
 	return driver;
 }
 
+OBSAndroidVSyncAnimationDriver *OBSAndroidVSyncAnimationDriver::activeDriver()
+{
+	return g_activeDriver.load(std::memory_order_acquire);
+}
+
 OBSAndroidVSyncAnimationDriver::OBSAndroidVSyncAnimationDriver(QObject *parent) : QAnimationDriver(parent) {}
 
 OBSAndroidVSyncAnimationDriver::~OBSAndroidVSyncAnimationDriver()
 {
+	OBSAndroidVSyncAnimationDriver *expected = this;
+	if (g_activeDriver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+		OBSAndroidUpdateCoalescer::clearVsyncBackend();
+
 	if (installed) {
 		uninstall();
 		installed = false;
@@ -87,8 +99,8 @@ OBSAndroidVSyncAnimationDriver::~OBSAndroidVSyncAnimationDriver()
 		if (token != 0)
 			g_drivers.erase(token);
 	}
-	tickPending.store(false, std::memory_order_release);
-	callJavaMethod("close");
+	controller.onShutdown();
+	callJavaClose();
 	javaDriver = QJniObject();
 }
 
@@ -114,7 +126,8 @@ bool OBSAndroidVSyncAnimationDriver::initialize()
 	}
 
 	const auto state = QGuiApplication::applicationState();
-	backgroundPaused = (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden);
+	const bool paused = (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden);
+	controller.onBackgroundPausedChanged(paused);
 
 	connect(this, &QAnimationDriver::started, this, &OBSAndroidVSyncAnimationDriver::onDriverStarted);
 	connect(this, &QAnimationDriver::stopped, this, &OBSAndroidVSyncAnimationDriver::onDriverStopped);
@@ -125,8 +138,19 @@ bool OBSAndroidVSyncAnimationDriver::initialize()
 
 	install();
 	installed = true;
-	if (isRunning() && !backgroundPaused)
-		callJavaMethod("start");
+	g_activeDriver.store(this, std::memory_order_release);
+	OBSAndroidUpdateCoalescer::setVsyncBackend(
+		[](OBSAndroidUpdateCoalescer::VsyncCallback cb) -> uint64_t {
+			if (auto *drv = OBSAndroidVSyncAnimationDriver::activeDriver())
+				return drv->subscribeFrameTick(std::move(cb));
+			return 0;
+		},
+		[](uint64_t id) {
+			if (auto *drv = OBSAndroidVSyncAnimationDriver::activeDriver())
+				drv->unsubscribeFrameTick(id);
+		});
+	if (isRunning())
+		dispatchJavaCommand(controller.onAnimationStarted(monotonicTimeNs()));
 	return true;
 }
 
@@ -134,23 +158,17 @@ qint64 OBSAndroidVSyncAnimationDriver::elapsed() const
 {
 	if (!isRunning())
 		return 0;
-	if (hasVsyncTick)
-		return lastElapsedMs;
-	return QAnimationDriver::elapsed();
+	return static_cast<qint64>(controller.elapsed(static_cast<int64_t>(QAnimationDriver::elapsed())));
 }
 
-void OBSAndroidVSyncAnimationDriver::notifyVsyncFromUiThread(qint64 frameTimeNanos)
+void OBSAndroidVSyncAnimationDriver::notifyVsyncFromUiThread(quint64 generation, qint64 frameTimeNanos)
 {
-	latestFrameTimeNs.store(frameTimeNanos, std::memory_order_release);
-	// Coalesce pending VSync ticks so a busy Qt GUI thread never accumulates a backlog.
-	if (tickPending.exchange(true, std::memory_order_acq_rel)) {
-		coalescedTicks.fetch_add(1, std::memory_order_relaxed);
+	if (!controller.enqueueFromUiThread(static_cast<uint64_t>(generation), static_cast<int64_t>(frameTimeNanos)))
 		return;
-	}
 
 	QCoreApplication *app = QCoreApplication::instance();
 	if (!app || QCoreApplication::closingDown()) {
-		tickPending.store(false, std::memory_order_release);
+		controller.cancelPendingTick();
 		return;
 	}
 
@@ -172,111 +190,104 @@ void OBSAndroidVSyncAnimationDriver::notifyVsyncFromUiThread(qint64 frameTimeNan
 		Qt::QueuedConnection);
 }
 
+uint64_t OBSAndroidVSyncAnimationDriver::subscribeFrameTick(FrameCallback cb)
+{
+	const auto res = controller.subscribe(std::move(cb));
+	dispatchJavaCommand(res.command);
+	return res.id;
+}
+
+void OBSAndroidVSyncAnimationDriver::unsubscribeFrameTick(uint64_t subId)
+{
+	const auto cmd = controller.unsubscribe(subId);
+	dispatchJavaCommand(cmd);
+	if (cmd.command == obs_android_ui_vsync::ChoreographerCommand::Stop)
+		flushQtStats("unsubscribe");
+}
+
 void OBSAndroidVSyncAnimationDriver::onVsyncTick()
 {
-	tickPending.store(false, std::memory_order_release);
-	if (!isRunning() || backgroundPaused || QCoreApplication::closingDown())
+	const int64_t nowNs = static_cast<int64_t>(monotonicTimeNs());
+	const int64_t fallbackMs = isRunning() ? static_cast<int64_t>(QAnimationDriver::elapsed()) : 0;
+	const auto tick = controller.processVsyncTick(nowNs, fallbackMs, QCoreApplication::closingDown());
+	if (!tick.accepted)
 		return;
 
-	const qint64 ftNs = latestFrameTimeNs.load(std::memory_order_acquire);
-	const qint64 nowNs = monotonicTimeNs();
-	const qint64 sampleNs = (ftNs > 0) ? ftNs : nowNs;
+	if (tick.shouldAdvanceAnimation && isRunning())
+		advance();
 
-	if (startClockNs == 0)
-		startClockNs = sampleNs;
-	const qint64 vsyncMs = (sampleNs > startClockNs) ? ((sampleNs - startClockNs) / 1000000LL) : 0;
-	if (!hasVsyncTick) {
-		const qint64 baseMs = QAnimationDriver::elapsed();
-		lastElapsedMs = (vsyncMs >= baseMs) ? vsyncMs : baseMs;
-		hasVsyncTick = true;
-	} else if (vsyncMs > lastElapsedMs) {
-		lastElapsedMs = vsyncMs;
-	}
-
-	if (qtSessionTicks == 0) {
-		qtSessionStartNs = nowNs;
-		qtMinDeltaNs = std::numeric_limits<qint64>::max();
-		qtMaxDeltaNs = 0;
-	} else if (nowNs > qtLastTickNs) {
-		const qint64 delta = nowNs - qtLastTickNs;
-		if (delta < qtMinDeltaNs)
-			qtMinDeltaNs = delta;
-		if (delta > qtMaxDeltaNs)
-			qtMaxDeltaNs = delta;
-	}
-	qtLastTickNs = nowNs;
-	qtSessionTicks++;
-
-	advance();
+	if (!QCoreApplication::closingDown())
+		controller.dispatchSubscribers(tick.sampleNs);
 }
 
 void OBSAndroidVSyncAnimationDriver::flushQtStats(const char *reason)
 {
-	const qint64 ticks = qtSessionTicks;
-	const qint64 coalesced = coalescedTicks.exchange(0, std::memory_order_relaxed);
-	if (ticks > 0 && displayStatsPropEnabled()) {
-		const qint64 elapsedNs = (qtLastTickNs > qtSessionStartNs) ? (qtLastTickNs - qtSessionStartNs) : 0;
-		const double avgMs = (ticks > 1) ? (static_cast<double>(elapsedNs) / static_cast<double>(ticks - 1)) / 1e6
-						 : 0.0;
-		const double fps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
-		const double minMs = (qtMinDeltaNs < std::numeric_limits<qint64>::max())
-					     ? static_cast<double>(qtMinDeltaNs) / 1e6
+	const auto stats = controller.takeStats();
+	if ((stats.qtTicks > 0 || stats.staleGenTicks > 0 || stats.dupTicks > 0) && displayStatsPropEnabled()) {
+		const int64_t elapsedNs =
+			(stats.qtLastTickNs > stats.qtSessionStartNs) ? (stats.qtLastTickNs - stats.qtSessionStartNs) : 0;
+		const double avgMs = (stats.qtTicks > 1)
+					     ? (static_cast<double>(elapsedNs) / static_cast<double>(stats.qtTicks - 1)) / 1e6
 					     : 0.0;
-		const double maxMs = static_cast<double>(qtMaxDeltaNs) / 1e6;
-		__android_log_print(ANDROID_LOG_INFO, "OBS-ui-vsync",
-				    "Qt advance %s: qt_ticks=%lld coalesced=%lld fps=%.1f delta_ms[min=%.2f avg=%.2f max=%.2f]",
-				    reason, static_cast<long long>(ticks), static_cast<long long>(coalesced), fps,
-				    minMs, avgMs, maxMs);
+		const double fps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
+		const double minMs = (stats.qtMinDeltaNs < std::numeric_limits<int64_t>::max())
+					     ? static_cast<double>(stats.qtMinDeltaNs) / 1e6
+					     : 0.0;
+		const double maxMs = static_cast<double>(stats.qtMaxDeltaNs) / 1e6;
+		__android_log_print(
+			ANDROID_LOG_INFO, "OBS-ui-vsync",
+			"Qt advance %s: qt_ticks=%lld coalesced=%lld stale_gen=%lld dup=%lld fps=%.1f delta_ms[min=%.2f avg=%.2f max=%.2f]",
+			reason, static_cast<long long>(stats.qtTicks), static_cast<long long>(stats.coalesced),
+			static_cast<long long>(stats.staleGenTicks), static_cast<long long>(stats.dupTicks), fps,
+			minMs, avgMs, maxMs);
 	}
-	qtSessionTicks = 0;
-	qtSessionStartNs = 0;
-	qtLastTickNs = 0;
-	qtMinDeltaNs = 0;
-	qtMaxDeltaNs = 0;
 }
 
 void OBSAndroidVSyncAnimationDriver::onDriverStarted()
 {
-	tickPending.store(false, std::memory_order_release);
-	coalescedTicks.store(0, std::memory_order_relaxed);
-	hasVsyncTick = false;
-	startClockNs = monotonicTimeNs();
-	lastElapsedMs = 0;
-	qtSessionTicks = 0;
-	qtSessionStartNs = 0;
-	qtLastTickNs = 0;
-	if (!backgroundPaused)
-		callJavaMethod("start");
+	dispatchJavaCommand(controller.onAnimationStarted(static_cast<int64_t>(monotonicTimeNs())));
 }
 
 void OBSAndroidVSyncAnimationDriver::onDriverStopped()
 {
-	tickPending.store(false, std::memory_order_release);
-	hasVsyncTick = false;
-	callJavaMethod("stop");
-	flushQtStats("stop");
+	const auto cmd = controller.onAnimationStopped();
+	dispatchJavaCommand(cmd);
+	if (cmd.command == obs_android_ui_vsync::ChoreographerCommand::Stop)
+		flushQtStats("stop");
 }
 
 void OBSAndroidVSyncAnimationDriver::onApplicationStateChanged(Qt::ApplicationState state)
 {
 	const bool paused = (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden);
-	if (paused == backgroundPaused)
-		return;
-	backgroundPaused = paused;
-	if (paused) {
-		tickPending.store(false, std::memory_order_release);
-		callJavaMethod("stop");
+	const auto cmd = controller.onBackgroundPausedChanged(paused);
+	dispatchJavaCommand(cmd);
+	if (cmd.command == obs_android_ui_vsync::ChoreographerCommand::Stop)
 		flushQtStats("pause");
-	} else if (isRunning()) {
-		callJavaMethod("start");
-	}
 }
 
-void OBSAndroidVSyncAnimationDriver::callJavaMethod(const char *name)
+void OBSAndroidVSyncAnimationDriver::dispatchJavaCommand(const obs_android_ui_vsync::CommandResult &cmd)
 {
 	if (!javaDriver.isValid())
 		return;
-	javaDriver.callMethod<void>(name);
+	switch (cmd.command) {
+	case obs_android_ui_vsync::ChoreographerCommand::Start:
+		javaDriver.callMethod<void>("start", "(J)V", static_cast<jlong>(cmd.generation));
+		break;
+	case obs_android_ui_vsync::ChoreographerCommand::Stop:
+		javaDriver.callMethod<void>("stop", "(J)V", static_cast<jlong>(cmd.generation));
+		break;
+	case obs_android_ui_vsync::ChoreographerCommand::None:
+		return;
+	}
+	QJniEnvironment env;
+	env.checkAndClearExceptions();
+}
+
+void OBSAndroidVSyncAnimationDriver::callJavaClose()
+{
+	if (!javaDriver.isValid())
+		return;
+	javaDriver.callMethod<void>("close");
 	QJniEnvironment env;
 	env.checkAndClearExceptions();
 }
