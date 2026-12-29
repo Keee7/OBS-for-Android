@@ -5,6 +5,8 @@
 #include <QTimer>
 #include <QWidget>
 
+class QHideEvent;
+class QShowEvent;
 class Ui_MediaControls;
 
 class MediaControls : public QWidget {
@@ -25,7 +27,11 @@ private:
 	QString FormatSeconds(int totalSeconds);
 	void StartMediaTimer();
 	void StopMediaTimer();
+	void ResumeMediaTimerIfPlaying();
 	void RefreshControls();
+#ifdef __ANDROID__
+	void OnApplicationStateChanged(Qt::ApplicationState state);
+#endif
 	void SetScene(OBSScene scene);
 	int64_t GetSliderTime(int val);
 
@@ -69,6 +75,10 @@ private slots:
 public slots:
 	void PlayMedia();
 	void PauseMedia();
+
+protected:
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 public:
 	MediaControls(QWidget *parent, bool compact = false);

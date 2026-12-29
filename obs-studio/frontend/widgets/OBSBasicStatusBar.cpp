@@ -3,7 +3,61 @@
 
 #include <widgets/OBSBasic.hpp>
 
+#include <QApplication>
+#include <QEvent>
+#include <QFontMetrics>
+#include <QGuiApplication>
+#include <QShowEvent>
+#include <QWindow>
+
+#include <algorithm>
+
 #include "moc_OBSBasicStatusBar.cpp"
+
+namespace {
+#ifdef __ANDROID__
+int ComputeLabelWidth(const QLabel *label, const QString &sampleText)
+{
+	const QFontMetrics fm(label->font());
+	const QMargins cm = label->contentsMargins();
+	const int extra = cm.left() + cm.right() + 2 * label->margin() + 2 * label->frameWidth() + 4;
+	return fm.horizontalAdvance(sampleText) + extra;
+}
+
+int ComputeLabelHeight(const QLabel *label)
+{
+	const QFontMetrics fm(label->font());
+	const QMargins cm = label->contentsMargins();
+	const int extra = cm.top() + cm.bottom() + 2 * label->margin() + 2 * label->frameWidth();
+	return std::max(fm.height() + extra, label->sizeHint().height());
+}
+
+void ApplyFixedLabelSize(QLabel *label, const QString &sampleText)
+{
+	label->ensurePolished();
+	const int w = std::max(ComputeLabelWidth(label, sampleText), ComputeLabelWidth(label, label->text()));
+	const int h = ComputeLabelHeight(label);
+	if (label->minimumWidth() != w || label->maximumWidth() != w || label->minimumHeight() != h ||
+	    label->maximumHeight() != h) {
+		label->setFixedSize(w, h);
+	}
+}
+
+void ApplyFixedIconSize(QLabel *label)
+{
+	label->ensurePolished();
+	const QMargins cm = label->contentsMargins();
+	const int hExtra = cm.left() + cm.right() + 2 * label->margin() + 2 * label->frameWidth();
+	const int vExtra = cm.top() + cm.bottom() + 2 * label->margin() + 2 * label->frameWidth();
+	const int w = 16 + hExtra;
+	const int h = 16 + vExtra;
+	if (label->minimumWidth() != w || label->maximumWidth() != w || label->minimumHeight() != h ||
+	    label->maximumHeight() != h) {
+		label->setFixedSize(w, h);
+	}
+}
+#endif
+} // namespace
 
 static constexpr int bitrateUpdateSeconds = 2;
 static constexpr int congestionUpdateSeconds = 4;
@@ -25,12 +79,10 @@ OBSBasicStatusBar::OBSBasicStatusBar(QWidget *parent)
 	congestionArray.reserve(congestionUpdateSeconds);
 
 	statusWidget = new StatusBarWidget(this);
+	cachedDroppedFramesText = QTStr("DroppedFrames").arg("0", "0.0");
 	statusWidget->ui->delayInfo->setText("");
-	statusWidget->ui->droppedFrames->setText(QTStr("DroppedFrames").arg("0", "0.0"));
-	statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
-	statusWidget->ui->streamIcon->setPixmap(streamingInactivePixmap);
+	statusWidget->ui->droppedFrames->setText(cachedDroppedFramesText);
 	statusWidget->ui->streamTime->setDisabled(true);
-	statusWidget->ui->recordIcon->setPixmap(recordingInactivePixmap);
 	statusWidget->ui->recordTime->setDisabled(true);
 	statusWidget->ui->delayFrame->hide();
 	statusWidget->ui->issuesFrame->hide();
@@ -44,6 +96,15 @@ OBSBasicStatusBar::OBSBasicStatusBar(QWidget *parent)
 
 	UpdateIcons();
 	connect(App(), &OBSApp::StyleChanged, this, &OBSBasicStatusBar::UpdateIcons);
+	connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow *) {
+		if (visualSyncPending && ShouldUpdateVisuals()) {
+			FlushVisualUpdates();
+		}
+	});
+#ifdef __ANDROID__
+	connect(qApp, &QGuiApplication::applicationStateChanged, this, &OBSBasicStatusBar::OnApplicationStateChanged);
+	UpdateStableLabelSizes();
+#endif
 
 	messageTimer = new QTimer(this);
 	messageTimer->setSingleShot(true);
@@ -52,7 +113,51 @@ OBSBasicStatusBar::OBSBasicStatusBar(QWidget *parent)
 	clearMessage();
 }
 
+void OBSBasicStatusBar::showEvent(QShowEvent *event)
+{
+	QStatusBar::showEvent(event);
+	if (visualSyncPending && ShouldUpdateVisuals()) {
+		FlushVisualUpdates();
+	}
+}
+
 #ifdef __ANDROID__
+void OBSBasicStatusBar::changeEvent(QEvent *event)
+{
+	QStatusBar::changeEvent(event);
+	if (statusWidget && (event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange)) {
+		UpdateStableLabelSizes();
+	}
+}
+
+void OBSBasicStatusBar::OnApplicationStateChanged(Qt::ApplicationState state)
+{
+	if (state == Qt::ApplicationActive && visualSyncPending && ShouldUpdateVisuals()) {
+		FlushVisualUpdates();
+	}
+}
+
+void OBSBasicStatusBar::UpdateStableLabelSizes()
+{
+	if (!statusWidget) {
+		return;
+	}
+
+	ApplyFixedLabelSize(statusWidget->ui->cpuUsage, QStringLiteral("CPU: 100.0%"));
+	ApplyFixedLabelSize(statusWidget->ui->fpsCurrent, QStringLiteral("120.00 / 120.00 FPS"));
+	ApplyFixedLabelSize(statusWidget->ui->kbps, QStringLiteral("99999 kbps"));
+	ApplyFixedLabelSize(statusWidget->ui->streamTime, QStringLiteral("00:00:00"));
+	ApplyFixedLabelSize(statusWidget->ui->recordTime, QStringLiteral("00:00:00"));
+	ApplyFixedLabelSize(statusWidget->ui->droppedFrames,
+			    QTStr("DroppedFrames").arg(QStringLiteral("9999"), QStringLiteral("100.0")));
+	ApplyFixedLabelSize(statusWidget->ui->delayInfo,
+			    cachedDelayText.isEmpty() ? QStringLiteral("00") : cachedDelayText);
+
+	ApplyFixedIconSize(statusWidget->ui->statusIcon);
+	ApplyFixedIconSize(statusWidget->ui->streamIcon);
+	ApplyFixedIconSize(statusWidget->ui->recordIcon);
+}
+
 void OBSBasicStatusBar::SetAndroidPhoneLayout(bool phone)
 {
 	const int minimum = phone ? 0 : regularMinimumHeight;
@@ -62,8 +167,212 @@ void OBSBasicStatusBar::SetAndroidPhoneLayout(bool phone)
 					    "StatusBarWidget > QFrame { padding: 0px 4px; }")
 			    : QString());
 	setSizeGripEnabled(!phone);
+	UpdateStableLabelSizes();
 }
 #endif
+
+bool OBSBasicStatusBar::ShouldUpdateVisuals() const
+{
+	if (!isVisible()) {
+		return false;
+	}
+
+#ifdef __ANDROID__
+	const Qt::ApplicationState appState = QGuiApplication::applicationState();
+	if (appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden) {
+		return false;
+	}
+#endif
+
+	if (QWidget *modal = QApplication::activeModalWidget()) {
+		QWidget *hostWindow = window();
+		QWidget *modalWin = modal->window();
+		if (hostWindow && modalWin && modalWin != hostWindow && modalWin->isVisible()) {
+			const QRect modalGeom = modalWin->geometry();
+			const QRect hostGeom = hostWindow->geometry();
+			const QRect barGlobalGeom(mapToGlobal(QPoint(0, 0)), size());
+			if (modalGeom.contains(hostGeom) || modalGeom.contains(barGlobalGeom)) {
+				return false;
+			}
+			const QRect inter = modalGeom.intersected(hostGeom);
+			const int64_t hostArea = static_cast<int64_t>(hostGeom.width()) * hostGeom.height();
+			const int64_t interArea =
+				inter.isEmpty() ? 0 : static_cast<int64_t>(inter.width()) * inter.height();
+			if (hostArea > 0 && interArea * 100 >= hostArea * 65) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+void OBSBasicStatusBar::SetLabelText(QLabel *label, const QString &text, bool allowGrow)
+{
+	if (label->text() == text) {
+		return;
+	}
+
+#ifdef __ANDROID__
+	if (allowGrow) {
+		const int neededW = ComputeLabelWidth(label, text);
+		const bool fixedHeight = (label->minimumHeight() == label->maximumHeight() && label->height() > 0);
+		const bool fixedWidth = (label->minimumWidth() == label->maximumWidth());
+		if (!fixedWidth || !fixedHeight || neededW > label->width()) {
+			const int targetW = std::max(neededW, label->width());
+			const int targetH = fixedHeight ? label->height() : ComputeLabelHeight(label);
+			label->setFixedSize(targetW, targetH);
+		}
+	}
+	label->setText(text);
+#else
+	Q_UNUSED(allowGrow);
+	label->setText(text);
+#endif
+}
+
+void OBSBasicStatusBar::SetStatusIcon(StatusIconState state, bool force)
+{
+	statusIconState = state;
+	if (!ShouldUpdateVisuals() && !force) {
+		visualSyncPending = true;
+		return;
+	}
+
+	if (!force && appliedStatusIconState == state) {
+		return;
+	}
+
+	switch (state) {
+	case StatusIconState::Excellent:
+		statusWidget->ui->statusIcon->setPixmap(excellentPixmap);
+		break;
+	case StatusIconState::Good:
+		statusWidget->ui->statusIcon->setPixmap(goodPixmap);
+		break;
+	case StatusIconState::Mediocre:
+		statusWidget->ui->statusIcon->setPixmap(mediocrePixmap);
+		break;
+	case StatusIconState::Bad:
+		statusWidget->ui->statusIcon->setPixmap(badPixmap);
+		break;
+	case StatusIconState::Disconnected:
+		statusWidget->ui->statusIcon->setPixmap(disconnectedPixmap);
+		break;
+	case StatusIconState::Inactive:
+	case StatusIconState::Unknown:
+	default:
+		statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
+		break;
+	}
+	appliedStatusIconState = state;
+}
+
+void OBSBasicStatusBar::SetStreamIcon(StreamIconState state, bool force)
+{
+	streamIconState = state;
+	if (!ShouldUpdateVisuals() && !force) {
+		visualSyncPending = true;
+		return;
+	}
+
+	if (!force && appliedStreamIconState == state) {
+		return;
+	}
+
+	switch (state) {
+	case StreamIconState::Active:
+		statusWidget->ui->streamIcon->setPixmap(streamingActivePixmap);
+		break;
+	case StreamIconState::Inactive:
+	case StreamIconState::Unknown:
+	default:
+		statusWidget->ui->streamIcon->setPixmap(streamingInactivePixmap);
+		break;
+	}
+	appliedStreamIconState = state;
+}
+
+void OBSBasicStatusBar::SetRecordIcon(RecordIconState state, bool force)
+{
+	recordIconState = state;
+	if (!ShouldUpdateVisuals() && !force) {
+		visualSyncPending = true;
+		return;
+	}
+
+	if (!force && appliedRecordIconState == state) {
+		return;
+	}
+
+	switch (state) {
+	case RecordIconState::Active:
+		statusWidget->ui->recordIcon->setPixmap(recordingActivePixmap);
+		break;
+	case RecordIconState::PauseActive:
+		statusWidget->ui->recordIcon->setPixmap(recordingPausePixmap);
+		break;
+	case RecordIconState::PauseInactive:
+		statusWidget->ui->recordIcon->setPixmap(recordingPauseInactivePixmap);
+		break;
+	case RecordIconState::Inactive:
+	case RecordIconState::Unknown:
+	default:
+		statusWidget->ui->recordIcon->setPixmap(recordingInactivePixmap);
+		break;
+	}
+	appliedRecordIconState = state;
+}
+
+void OBSBasicStatusBar::ApplyIcons(bool force)
+{
+	if (statusIconState != StatusIconState::Unknown) {
+		SetStatusIcon(statusIconState, force);
+	}
+	if (streamIconState != StreamIconState::Unknown) {
+		SetStreamIcon(streamIconState, force);
+	}
+	if (recordIconState != RecordIconState::Unknown) {
+		SetRecordIcon(recordIconState, force);
+	}
+}
+
+void OBSBasicStatusBar::FlushVisualUpdates()
+{
+	visualSyncPending = false;
+
+	SetLabelText(statusWidget->ui->message, cachedMessage, false);
+	ApplyIcons();
+	UpdateCPUUsage();
+
+	if (streamOutput) {
+		UpdateStreamTimeLabel();
+		if (!statusWidget->ui->streamTime->isEnabled()) {
+			statusWidget->ui->streamTime->setDisabled(false);
+		}
+		SetLabelText(statusWidget->ui->kbps, cachedKbpsText);
+		if (!statusWidget->ui->kbps->isVisible()) {
+			statusWidget->ui->kbps->show();
+		}
+		SetLabelText(statusWidget->ui->droppedFrames, cachedDroppedFramesText);
+		if (!statusWidget->ui->issuesFrame->isVisible()) {
+			statusWidget->ui->issuesFrame->show();
+		}
+		if (delaySecTotal) {
+			if (!statusWidget->ui->delayFrame->isVisible()) {
+				statusWidget->ui->delayFrame->show();
+			}
+			SetLabelText(statusWidget->ui->delayInfo, cachedDelayText);
+		}
+	}
+
+	if (recordOutput) {
+		UpdateRecordTimeLabel();
+		if (!statusWidget->ui->recordTime->isEnabled()) {
+			statusWidget->ui->recordTime->setDisabled(false);
+		}
+	}
+}
 
 void OBSBasicStatusBar::Activate()
 {
@@ -84,12 +393,12 @@ void OBSBasicStatusBar::Activate()
 		active = true;
 
 		if (streamOutput) {
-			statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
+			SetStatusIcon(StatusIconState::Inactive);
 		}
 	}
 
 	if (streamOutput) {
-		statusWidget->ui->streamIcon->setPixmap(streamingActivePixmap);
+		SetStreamIcon(StreamIconState::Active);
 		statusWidget->ui->streamTime->setDisabled(false);
 		statusWidget->ui->issuesFrame->show();
 		statusWidget->ui->kbps->show();
@@ -97,7 +406,7 @@ void OBSBasicStatusBar::Activate()
 	}
 
 	if (recordOutput) {
-		statusWidget->ui->recordIcon->setPixmap(recordingActivePixmap);
+		SetRecordIcon(RecordIconState::Active);
 		statusWidget->ui->recordTime->setDisabled(false);
 	}
 }
@@ -110,10 +419,10 @@ void OBSBasicStatusBar::Deactivate()
 	}
 
 	if (!streamOutput) {
-		statusWidget->ui->streamTime->setText(QString("00:00:00"));
+		SetLabelText(statusWidget->ui->streamTime, QStringLiteral("00:00:00"));
 		statusWidget->ui->streamTime->setDisabled(true);
-		statusWidget->ui->streamIcon->setPixmap(streamingInactivePixmap);
-		statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
+		SetStreamIcon(StreamIconState::Inactive);
+		SetStatusIcon(StatusIconState::Inactive);
 		statusWidget->ui->delayFrame->hide();
 		statusWidget->ui->issuesFrame->hide();
 		statusWidget->ui->kbps->hide();
@@ -124,18 +433,24 @@ void OBSBasicStatusBar::Deactivate()
 	}
 
 	if (!recordOutput) {
-		statusWidget->ui->recordTime->setText(QString("00:00:00"));
+		SetLabelText(statusWidget->ui->recordTime, QStringLiteral("00:00:00"));
+#ifdef __ANDROID__
+		ApplyFixedLabelSize(statusWidget->ui->recordTime, QStringLiteral("00:00:00"));
+#endif
 		statusWidget->ui->recordTime->setDisabled(true);
-		statusWidget->ui->recordIcon->setPixmap(recordingInactivePixmap);
+		SetRecordIcon(RecordIconState::Inactive);
 		totalRecordSeconds = 0;
 	}
 
 	if (main->outputHandler && !main->outputHandler->Active()) {
 		delete refreshTimer;
 
-		statusWidget->ui->delayInfo->setText("");
-		statusWidget->ui->droppedFrames->setText(QTStr("DroppedFrames").arg("0", "0.0"));
-		statusWidget->ui->kbps->setText("0 kbps");
+		cachedDelayText.clear();
+		cachedDroppedFramesText = QTStr("DroppedFrames").arg("0", "0.0");
+		cachedKbpsText = QStringLiteral("0 kbps");
+		SetLabelText(statusWidget->ui->delayInfo, cachedDelayText);
+		SetLabelText(statusWidget->ui->droppedFrames, cachedDroppedFramesText);
+		SetLabelText(statusWidget->ui->kbps, cachedKbpsText);
 
 		delaySecTotal = 0;
 		delaySecStarting = 0;
@@ -144,7 +459,7 @@ void OBSBasicStatusBar::Deactivate()
 		active = false;
 		overloadedNotify = true;
 
-		statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
+		SetStatusIcon(StatusIconState::Inactive);
 	}
 }
 
@@ -169,11 +484,18 @@ void OBSBasicStatusBar::UpdateDelayMsg()
 			msg = msg.arg(QString::number(delaySecTotal));
 		}
 
+		cachedDelayText = msg;
+
+		if (!ShouldUpdateVisuals()) {
+			visualSyncPending = true;
+			return;
+		}
+
 		if (!statusWidget->ui->delayFrame->isVisible()) {
 			statusWidget->ui->delayFrame->show();
 		}
 
-		statusWidget->ui->delayInfo->setText(msg);
+		SetLabelText(statusWidget->ui->delayInfo, msg);
 	}
 }
 
@@ -208,39 +530,50 @@ void OBSBasicStatusBar::UpdateBandwidth()
 
 	double kbitsPerSec = double(bitsBetween) / timePassed / 1000.0;
 
-	QString text;
-	text += QString::number(kbitsPerSec, 'f', 0) + QString(" kbps");
+	lastBytesSent = bytesSent;
+	lastBytesSentTime = bytesSentTime;
+	seconds = 0;
 
-	if (statusWidget->ui->kbps->text() != text)
-		statusWidget->ui->kbps->setText(text);
+	cachedKbpsText = QString::number(kbitsPerSec, 'f', 0) + QStringLiteral(" kbps");
+
+	if (!ShouldUpdateVisuals()) {
+		visualSyncPending = true;
+		return;
+	}
+
+	SetLabelText(statusWidget->ui->kbps, cachedKbpsText);
+#ifndef __ANDROID__
 	const int w = statusWidget->ui->kbps->width();
 	if (w > statusWidget->ui->kbps->minimumWidth())
 		statusWidget->ui->kbps->setMinimumWidth(w);
+#endif
 
 	if (!statusWidget->ui->kbps->isVisible()) {
 		statusWidget->ui->kbps->show();
 	}
-
-	lastBytesSent = bytesSent;
-	lastBytesSentTime = bytesSentTime;
-	seconds = 0;
 }
 
 void OBSBasicStatusBar::UpdateCPUUsage()
 {
+	if (!ShouldUpdateVisuals()) {
+		visualSyncPending = true;
+		return;
+	}
+
 	OBSBasic *main = qobject_cast<OBSBasic *>(parent());
 	if (!main) {
 		return;
 	}
 
 	QString text;
-	text += QString("CPU: ") + QString::number(main->GetCPUUsage(), 'f', 1) + QString("%");
+	text += QStringLiteral("CPU: ") + QString::number(main->GetCPUUsage(), 'f', 1) + QStringLiteral("%");
 
-	if (statusWidget->ui->cpuUsage->text() != text)
-		statusWidget->ui->cpuUsage->setText(text);
+	SetLabelText(statusWidget->ui->cpuUsage, text);
+#ifndef __ANDROID__
 	const int w = statusWidget->ui->cpuUsage->width();
 	if (w > statusWidget->ui->cpuUsage->minimumWidth())
 		statusWidget->ui->cpuUsage->setMinimumWidth(w);
+#endif
 
 	UpdateCurrentFPS();
 }
@@ -253,34 +586,35 @@ void OBSBasicStatusBar::UpdateCurrentFPS()
 
 	QString text = QString::asprintf("%.2f / %.2f FPS", obs_get_active_fps(), targetFPS);
 
-	if (statusWidget->ui->fpsCurrent->text() != text)
-		statusWidget->ui->fpsCurrent->setText(text);
+	SetLabelText(statusWidget->ui->fpsCurrent, text);
+#ifndef __ANDROID__
 	const int w = statusWidget->ui->fpsCurrent->width();
 	if (w > statusWidget->ui->fpsCurrent->minimumWidth())
 		statusWidget->ui->fpsCurrent->setMinimumWidth(w);
+#endif
 }
 
-void OBSBasicStatusBar::UpdateStreamTime()
+void OBSBasicStatusBar::UpdateStreamTimeLabel()
 {
-	totalStreamSeconds++;
-
 	int seconds = totalStreamSeconds % 60;
 	int totalMinutes = totalStreamSeconds / 60;
 	int minutes = totalMinutes % 60;
 	int hours = totalMinutes / 60;
 
 	QString text = QString::asprintf("%02d:%02d:%02d", hours, minutes, seconds);
-	statusWidget->ui->streamTime->setText(text);
-	if (streamOutput && !statusWidget->ui->streamTime->isEnabled()) {
-		statusWidget->ui->streamTime->setDisabled(false);
-	}
+	SetLabelText(statusWidget->ui->streamTime, text);
+}
+
+void OBSBasicStatusBar::UpdateStreamTime()
+{
+	totalStreamSeconds++;
 
 	if (reconnectTimeout > 0) {
 		QString msg = QTStr("Basic.StatusBar.Reconnecting")
 				      .arg(QString::number(retries), QString::number(reconnectTimeout));
 		showMessage(msg);
 		disconnected = true;
-		statusWidget->ui->statusIcon->setPixmap(disconnectedPixmap);
+		statusIconState = StatusIconState::Disconnected;
 		congestionArray.clear();
 		reconnectTimeout--;
 
@@ -298,6 +632,17 @@ void OBSBasicStatusBar::UpdateStreamTime()
 		}
 		UpdateDelayMsg();
 	}
+
+	if (!ShouldUpdateVisuals()) {
+		visualSyncPending = true;
+		return;
+	}
+
+	UpdateStreamTimeLabel();
+	if (streamOutput && !statusWidget->ui->streamTime->isEnabled()) {
+		statusWidget->ui->streamTime->setDisabled(false);
+	}
+	ApplyIcons();
 }
 
 extern volatile bool recording_paused;
@@ -308,15 +653,22 @@ void OBSBasicStatusBar::UpdateRecordTime()
 
 	if (!paused) {
 		totalRecordSeconds++;
+	} else {
+		recordIconState = streamPauseIconToggle ? RecordIconState::PauseInactive : RecordIconState::PauseActive;
+		streamPauseIconToggle = !streamPauseIconToggle;
+	}
 
+	if (!ShouldUpdateVisuals()) {
+		visualSyncPending = true;
+		return;
+	}
+
+	if (!paused) {
 		if (recordOutput && !statusWidget->ui->recordTime->isEnabled()) {
 			statusWidget->ui->recordTime->setDisabled(false);
 		}
 	} else {
-		statusWidget->ui->recordIcon->setPixmap(streamPauseIconToggle ? recordingPauseInactivePixmap
-									      : recordingPausePixmap);
-
-		streamPauseIconToggle = !streamPauseIconToggle;
+		ApplyIcons();
 	}
 
 	UpdateRecordTimeLabel();
@@ -334,7 +686,12 @@ void OBSBasicStatusBar::UpdateRecordTimeLabel()
 		text += QStringLiteral(" (PAUSED)");
 	}
 
-	statusWidget->ui->recordTime->setText(text);
+	if (!ShouldUpdateVisuals()) {
+		visualSyncPending = true;
+		return;
+	}
+
+	SetLabelText(statusWidget->ui->recordTime, text);
 }
 
 void OBSBasicStatusBar::UpdateDroppedFrames()
@@ -358,11 +715,17 @@ void OBSBasicStatusBar::UpdateDroppedFrames()
 
 	QString text = QTStr("DroppedFrames");
 	text = text.arg(QString::number(totalDropped), QString::number(percent, 'f', 1));
-	if (statusWidget->ui->droppedFrames->text() != text)
-		statusWidget->ui->droppedFrames->setText(text);
+	cachedDroppedFramesText = text;
 
-	if (!statusWidget->ui->issuesFrame->isVisible()) {
-		statusWidget->ui->issuesFrame->show();
+	const bool canUpdateVisuals = ShouldUpdateVisuals();
+	if (canUpdateVisuals) {
+		SetLabelText(statusWidget->ui->droppedFrames, cachedDroppedFramesText);
+
+		if (!statusWidget->ui->issuesFrame->isVisible()) {
+			statusWidget->ui->issuesFrame->show();
+		}
+	} else {
+		visualSyncPending = true;
 	}
 
 	/* ----------------------------------- *
@@ -397,13 +760,13 @@ void OBSBasicStatusBar::UpdateDroppedFrames()
 
 	if (update) {
 		if (congestionOverTime <= excellentThreshold + EPSILON) {
-			statusWidget->ui->statusIcon->setPixmap(excellentPixmap);
+			SetStatusIcon(StatusIconState::Excellent);
 		} else if (congestionOverTime <= goodThreshold) {
-			statusWidget->ui->statusIcon->setPixmap(goodPixmap);
+			SetStatusIcon(StatusIconState::Good);
 		} else if (congestionOverTime <= mediocreThreshold) {
-			statusWidget->ui->statusIcon->setPixmap(mediocrePixmap);
+			SetStatusIcon(StatusIconState::Mediocre);
 		} else if (congestionOverTime <= badThreshold) {
-			statusWidget->ui->statusIcon->setPixmap(badPixmap);
+			SetStatusIcon(StatusIconState::Bad);
 		}
 
 		firstCongestionUpdate = false;
@@ -579,7 +942,7 @@ void OBSBasicStatusBar::RecordingStopped()
 void OBSBasicStatusBar::RecordingPaused()
 {
 	if (recordOutput) {
-		statusWidget->ui->recordIcon->setPixmap(recordingPausePixmap);
+		SetRecordIcon(RecordIconState::PauseActive);
 		streamPauseIconToggle = true;
 	}
 
@@ -589,10 +952,15 @@ void OBSBasicStatusBar::RecordingPaused()
 void OBSBasicStatusBar::RecordingUnpaused()
 {
 	if (recordOutput) {
-		statusWidget->ui->recordIcon->setPixmap(recordingActivePixmap);
+		SetRecordIcon(RecordIconState::Active);
 	}
 
 	UpdateRecordTimeLabel();
+#ifdef __ANDROID__
+	if (ShouldUpdateVisuals()) {
+		ApplyFixedLabelSize(statusWidget->ui->recordTime, QStringLiteral("00:00:00"));
+	}
+#endif
 }
 
 static QPixmap GetPixmap(const QString &filename)
@@ -614,26 +982,37 @@ void OBSBasicStatusBar::UpdateIcons()
 	bool streaming = obs_frontend_streaming_active();
 
 	if (!streaming) {
-		statusWidget->ui->streamIcon->setPixmap(streamingInactivePixmap);
-		statusWidget->ui->statusIcon->setPixmap(inactivePixmap);
+		SetStreamIcon(StreamIconState::Inactive, true);
+		SetStatusIcon(StatusIconState::Inactive, true);
 	} else {
 		if (disconnected) {
-			statusWidget->ui->statusIcon->setPixmap(disconnectedPixmap);
+			SetStatusIcon(StatusIconState::Disconnected, true);
 		}
 	}
 
 	bool recording = obs_frontend_recording_active();
 
 	if (!recording) {
-		statusWidget->ui->recordIcon->setPixmap(recordingInactivePixmap);
+		SetRecordIcon(RecordIconState::Inactive, true);
+	} else if (recordIconState == RecordIconState::PauseInactive) {
+		SetRecordIcon(RecordIconState::PauseInactive, true);
 	}
+
+#ifdef __ANDROID__
+	UpdateStableLabelSizes();
+#endif
 }
 
 void OBSBasicStatusBar::showMessage(const QString &message, int timeout)
 {
 	messageTimer->stop();
+	cachedMessage = message;
 
-	statusWidget->ui->message->setText(message);
+	if (ShouldUpdateVisuals()) {
+		SetLabelText(statusWidget->ui->message, cachedMessage, false);
+	} else {
+		visualSyncPending = true;
+	}
 
 	if (timeout) {
 		messageTimer->start(timeout);
@@ -642,5 +1021,10 @@ void OBSBasicStatusBar::showMessage(const QString &message, int timeout)
 
 void OBSBasicStatusBar::clearMessage()
 {
-	statusWidget->ui->message->setText("");
+	cachedMessage.clear();
+	if (ShouldUpdateVisuals()) {
+		SetLabelText(statusWidget->ui->message, cachedMessage, false);
+	} else {
+		visualSyncPending = true;
+	}
 }

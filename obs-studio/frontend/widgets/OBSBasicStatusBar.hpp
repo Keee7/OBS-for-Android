@@ -7,6 +7,9 @@
 #include <QPointer>
 #include <QStatusBar>
 
+class QEvent;
+class QLabel;
+class QShowEvent;
 class QTimer;
 
 class OBSBasicStatusBar : public QStatusBar {
@@ -17,6 +20,40 @@ private:
 #ifdef __ANDROID__
 	int regularMinimumHeight = 0;
 #endif
+
+	enum class StatusIconState {
+		Unknown,
+		Inactive,
+		Excellent,
+		Good,
+		Mediocre,
+		Bad,
+		Disconnected,
+	};
+	enum class StreamIconState {
+		Unknown,
+		Inactive,
+		Active,
+	};
+	enum class RecordIconState {
+		Unknown,
+		Inactive,
+		Active,
+		PauseActive,
+		PauseInactive,
+	};
+
+	StatusIconState statusIconState = StatusIconState::Unknown;
+	StatusIconState appliedStatusIconState = StatusIconState::Unknown;
+	StreamIconState streamIconState = StreamIconState::Unknown;
+	StreamIconState appliedStreamIconState = StreamIconState::Unknown;
+	RecordIconState recordIconState = RecordIconState::Unknown;
+	RecordIconState appliedRecordIconState = RecordIconState::Unknown;
+	bool visualSyncPending = false;
+	QString cachedMessage;
+	QString cachedKbpsText = QStringLiteral("0 kbps");
+	QString cachedDroppedFramesText;
+	QString cachedDelayText;
 
 	OBSWeakOutputAutoRelease streamOutput;
 	std::vector<OBSSignal> streamSigs;
@@ -74,9 +111,22 @@ private:
 	void UpdateDelayMsg();
 	void UpdateBandwidth();
 	void UpdateStreamTime();
+	void UpdateStreamTimeLabel();
 	void UpdateRecordTime();
 	void UpdateRecordTimeLabel();
 	void UpdateDroppedFrames();
+
+	bool ShouldUpdateVisuals() const;
+	void FlushVisualUpdates();
+	void SetLabelText(QLabel *label, const QString &text, bool allowGrow = true);
+	void SetStatusIcon(StatusIconState state, bool force = false);
+	void SetStreamIcon(StreamIconState state, bool force = false);
+	void SetRecordIcon(RecordIconState state, bool force = false);
+	void ApplyIcons(bool force = false);
+#ifdef __ANDROID__
+	void UpdateStableLabelSizes();
+	void OnApplicationStateChanged(Qt::ApplicationState state);
+#endif
 
 	static void OBSOutputReconnect(void *data, calldata_t *params);
 	static void OBSOutputReconnectSuccess(void *data, calldata_t *params);
@@ -93,6 +143,12 @@ private slots:
 	void UpdateStatusBar();
 	void UpdateCurrentFPS();
 	void UpdateIcons();
+
+protected:
+	void showEvent(QShowEvent *event) override;
+#ifdef __ANDROID__
+	void changeEvent(QEvent *event) override;
+#endif
 
 public:
 	OBSBasicStatusBar(QWidget *parent);

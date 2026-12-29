@@ -1,6 +1,9 @@
 #include "MediaControls.hpp"
 
 #include <QFontMetrics>
+#include <QGuiApplication>
+#include <QHideEvent>
+#include <QShowEvent>
 #include <algorithm>
 #include <cstdlib>
 #include "ui_media-controls.h"
@@ -82,6 +85,9 @@ MediaControls::MediaControls(QWidget *parent, bool compact)
 
 	connect(&mediaTimer, &QTimer::timeout, this, &MediaControls::SetSliderPosition);
 	connect(&seekTimer, &QTimer::timeout, this, &MediaControls::SeekTimerCallback);
+#ifdef __ANDROID__
+	connect(qApp, &QGuiApplication::applicationStateChanged, this, &MediaControls::OnApplicationStateChanged);
+#endif
 	connect(ui->slider, &AbsoluteSlider::sliderPressed, this, &MediaControls::AbsoluteSliderClicked);
 	connect(ui->slider, &AbsoluteSlider::absoluteSliderHovered, this, &MediaControls::AbsoluteSliderHovered);
 	connect(ui->slider, &AbsoluteSlider::sliderReleased, this, &MediaControls::AbsoluteSliderReleased);
@@ -115,6 +121,56 @@ MediaControls::MediaControls(QWidget *parent, bool compact)
 }
 
 MediaControls::~MediaControls() {}
+
+void MediaControls::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	ResumeMediaTimerIfPlaying();
+}
+
+void MediaControls::hideEvent(QHideEvent *event)
+{
+	QWidget::hideEvent(event);
+	StopMediaTimer();
+}
+
+#ifdef __ANDROID__
+void MediaControls::OnApplicationStateChanged(Qt::ApplicationState state)
+{
+	if (state == Qt::ApplicationSuspended || state == Qt::ApplicationHidden) {
+		StopMediaTimer();
+		return;
+	}
+
+	if (state == Qt::ApplicationActive && isVisible()) {
+		ResumeMediaTimerIfPlaying();
+	}
+}
+#endif
+
+void MediaControls::ResumeMediaTimerIfPlaying()
+{
+	if (isSlideshow || !isVisible() || seekTimer.isActive() || ui->slider->isSliderDown()) {
+		return;
+	}
+
+#ifdef __ANDROID__
+	const Qt::ApplicationState appState = QGuiApplication::applicationState();
+	if (appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden) {
+		return;
+	}
+#endif
+
+	OBSSource source = OBSGetStrongRef(weakSource);
+	if (!source || !(obs_source_get_output_flags(source) & OBS_SOURCE_CONTROLLABLE_MEDIA)) {
+		return;
+	}
+
+	if (obs_source_media_get_state(source) == OBS_MEDIA_STATE_PLAYING) {
+		SetSliderPosition();
+		StartMediaTimer();
+	}
+}
 
 bool MediaControls::MediaPaused()
 {
@@ -214,9 +270,16 @@ void MediaControls::SeekTimerCallback()
 
 void MediaControls::StartMediaTimer()
 {
-	if (isSlideshow) {
+	if (isSlideshow || !isVisible()) {
 		return;
 	}
+
+#ifdef __ANDROID__
+	const Qt::ApplicationState appState = QGuiApplication::applicationState();
+	if (appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden) {
+		return;
+	}
+#endif
 
 	if (!mediaTimer.isActive()) {
 #ifdef __ANDROID__
