@@ -111,8 +111,12 @@ private:
 	bool appearancePageInitialized = false;
 	bool appearancePageLoaded = false;
 	bool streamPageInitialized = false;
-	bool streamOutputLoaded = false;
-	bool formatsLoaded = false;
+	bool streamPageLoaded = false;
+	bool outputPageLoaded = false;
+	bool advOutputLoaded = false;
+	bool advFfmpegLoaded = false;
+	bool recFormatsLoaded = false;
+	bool ffmpegFormatsLoaded = false;
 	bool simpleRecValuesFilled = false;
 	bool audioPageLoaded = false;
 	bool audioMonitoringFilled = false;
@@ -120,19 +124,25 @@ private:
 	bool a11yPageLoaded = false;
 	bool advancedOptionsInitialized = false;
 	bool advancedPageLoaded = false;
-	bool advEncoderPropsLoaded = false;
 	bool audioSourcesLoaded = false;
 	bool reuseSessionActive = true;
 	bool sessionModified = false;
+	int androidLastRestoreRow = -1;
+	long long androidLastRestoreUs = 0;
 
 	void RestoreAndroidDeferredPage(int row);
 	void EnsureAndroidAppearanceLoaded();
 	void EnsureAndroidVideoLoaded();
-	void EnsureAndroidStreamAndOutputLoaded();
+	void EnsureAndroidStreamLoaded();
+	void EnsureAndroidOutputLoaded();
+	void EnsureAndroidAdvOutputLoaded();
+	void EnsureAndroidAdvFfmpegLoaded();
 	void EnsureAndroidAudioLoaded();
 	void EnsureAndroidA11yLoaded();
 	void EnsureAndroidAdvancedLoaded();
 	void EnsureAndroidPageLoaded(int row);
+	void LoadRecFormats();
+	void LoadAdvFFmpegFormats();
 #endif
 
 	QHash<QString, QString> softwarePresets;

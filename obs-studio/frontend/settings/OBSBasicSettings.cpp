@@ -32,6 +32,9 @@
 #include <utility/AndroidCodecCapabilities.hpp>
 #include <widgets/OBSAndroidDisplay.hpp>
 #include <widgets/OBSAndroidKeepAlive.hpp>
+#include <android/log.h>
+#include <sys/system_properties.h>
+#include <chrono>
 #include <QCheckBox>
 #include <QCoreApplication>
 #include <QFormLayout>
@@ -40,6 +43,12 @@
 #include <QMoveEvent>
 #include <QResizeEvent>
 #include <QSpacerItem>
+
+static bool AndroidSettingsProfEnabled()
+{
+	char value[PROP_VALUE_MAX] = {0};
+	return __system_property_get("debug.obs.display_stats", value) > 0 && strcmp(value, "1") == 0;
+}
 #endif
 #include <utility/BaseLexer.hpp>
 #include <utility/FFmpegCodec.hpp>
@@ -1108,6 +1117,30 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	}
 	connect(ui->settingsPages, &QStackedWidget::currentChanged, this,
 		&OBSBasicSettings::RestoreAndroidDeferredPage);
+	connect(ui->outputMode, &QComboBox::currentIndexChanged, this, [this](int idx) {
+		if (!loading && idx == 1 && outputPageLoaded) {
+			EnsureAndroidAdvOutputLoaded();
+		}
+	});
+	connect(ui->advOutRecType, &QComboBox::currentIndexChanged, this, [this](int idx) {
+		if (!loading && idx == 1 && advOutputLoaded) {
+			EnsureAndroidAdvFfmpegLoaded();
+		}
+	});
+	disconnect(ui->service, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::on_service_currentIndexChanged);
+	connect(ui->service, &QComboBox::currentIndexChanged, this, [this](int idx) {
+		if (!loading) {
+			EnsureAndroidOutputLoaded();
+		}
+		on_service_currentIndexChanged(idx);
+	});
+	disconnect(ui->customServer, &QLineEdit::textChanged, this, &OBSBasicSettings::on_customServer_textChanged);
+	connect(ui->customServer, &QLineEdit::textChanged, this, [this](const QString &text) {
+		if (!loading) {
+			EnsureAndroidOutputLoaded();
+		}
+		on_customServer_textChanged(text);
+	});
 #endif
 }
 
@@ -1133,6 +1166,9 @@ void OBSBasicSettings::RestoreAndroidDeferredPage(int row)
 		return;
 	}
 
+	const bool prof = AndroidSettingsProfEnabled();
+	const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
 	const QVector<AndroidDeferredWidgetGeometry> deferred = androidDeferredPages.take(row);
 	QWidget *page = ui->settingsPages ? ui->settingsPages->widget(row) : nullptr;
 	if (!page) {
@@ -1140,21 +1176,31 @@ void OBSBasicSettings::RestoreAndroidDeferredPage(int row)
 	}
 
 	if (page->isVisible()) {
-		page->ensurePolished();
+		bool needsLayoutActivate = false;
+		if (!page->testAttribute(Qt::WA_WState_Polished)) {
+			page->ensurePolished();
+			needsLayoutActivate = true;
+		}
 		for (const AndroidDeferredWidgetGeometry &entry : deferred) {
 			QWidget *w = entry.widget;
 			if (!w) {
 				continue;
 			}
 			if (w->isVisible()) {
-				w->ensurePolished();
-				if (entry.pendingMove) {
-					QMoveEvent me(w->pos(), w->pos());
-					QCoreApplication::sendEvent(w, &me);
+				if (!w->testAttribute(Qt::WA_WState_Polished)) {
+					w->ensurePolished();
+					needsLayoutActivate = true;
 				}
-				if (entry.pendingResize && entry.widget) {
-					QResizeEvent re(w->size(), QSize());
-					QCoreApplication::sendEvent(w, &re);
+				if (!w->testAttribute(Qt::WA_Resized)) {
+					if (entry.pendingMove) {
+						QMoveEvent me(w->pos(), w->pos());
+						QCoreApplication::sendEvent(w, &me);
+					}
+					if (entry.pendingResize && entry.widget) {
+						QResizeEvent re(w->size(), QSize());
+						QCoreApplication::sendEvent(w, &re);
+					}
+					needsLayoutActivate = true;
 				}
 			} else {
 				if (entry.pendingMove) {
@@ -1165,9 +1211,11 @@ void OBSBasicSettings::RestoreAndroidDeferredPage(int row)
 				}
 			}
 		}
-		if (QLayout *l = page->layout()) {
-			l->invalidate();
-			l->activate();
+		if (needsLayoutActivate) {
+			if (QLayout *l = page->layout()) {
+				l->invalidate();
+				l->activate();
+			}
 		}
 	} else {
 		for (const AndroidDeferredWidgetGeometry &entry : deferred) {
@@ -1182,6 +1230,13 @@ void OBSBasicSettings::RestoreAndroidDeferredPage(int row)
 				w->setAttribute(Qt::WA_PendingResizeEvent, true);
 			}
 		}
+	}
+
+	if (prof) {
+		androidLastRestoreRow = row;
+		androidLastRestoreUs = std::chrono::duration_cast<std::chrono::microseconds>(
+					       std::chrono::steady_clock::now() - t0)
+					       .count();
 	}
 }
 
@@ -1250,40 +1305,127 @@ void OBSBasicSettings::EnsureAndroidAdvancedLoaded()
 	loading = prevLoading;
 }
 
-void OBSBasicSettings::EnsureAndroidStreamAndOutputLoaded()
+void OBSBasicSettings::EnsureAndroidStreamLoaded()
 {
-	if (streamOutputLoaded) {
+	if (streamPageLoaded) {
 		return;
 	}
 	const bool prevLoading = loading;
 	loading = true;
 	EnsureAndroidVideoLoaded();
-	EnsureAndroidAdvancedLoaded();
 	loading = true;
-	if (!formatsLoaded) {
-		formatsLoaded = true;
-		LoadFormats();
-	}
-	if (!simpleRecValuesFilled) {
-		simpleRecValuesFilled = true;
-		FillSimpleRecordingValues();
-	}
 	if (!streamPageInitialized) {
 		streamPageInitialized = true;
 		InitStreamPage();
+		disconnect(ui->ignoreRecommended, &QCheckBox::clicked, this, &OBSBasicSettings::DisplayEnforceWarning);
+		connect(ui->ignoreRecommended, &QCheckBox::clicked, this, [this](bool checked) {
+			if (!loading) {
+				EnsureAndroidOutputLoaded();
+			}
+			DisplayEnforceWarning(checked);
+		});
 	}
-	streamOutputLoaded = true;
+	streamPageLoaded = true;
 	LoadStream1Settings();
-	LoadOutputSettings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidAdvFfmpegLoaded()
+{
+	if (advFfmpegLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	if (!ffmpegFormatsLoaded) {
+		ffmpegFormatsLoaded = true;
+		LoadAdvFFmpegFormats();
+	}
+	advFfmpegLoaded = true;
+	LoadAdvOutputFFmpegSettings();
+	loading = prevLoading;
+}
+
+void OBSBasicSettings::EnsureAndroidAdvOutputLoaded()
+{
+	if (advOutputLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	advOutputLoaded = true;
+
+	LoadAdvOutputStreamingSettings();
+	LoadAdvOutputStreamingEncoderProperties();
+
+	const char *type = config_get_string(main->Config(), "AdvOut", "AudioEncoder");
+	if (!SetComboByValue(ui->advOutAEncoder, type)) {
+		ui->advOutAEncoder->setCurrentIndex(-1);
+	}
+
+	LoadAdvOutputRecordingSettings();
+	LoadAdvOutputRecordingEncoderProperties();
+	type = config_get_string(main->Config(), "AdvOut", "RecAudioEncoder");
+	if (!SetComboByValue(ui->advOutRecAEncoder, type)) {
+		ui->advOutRecAEncoder->setCurrentIndex(-1);
+	}
+
+	LoadAdvOutputAudioSettings();
+
+	if (!advancedPageLoaded) {
+		ui->advReplayBuf->setChecked(config_get_bool(main->Config(), "AdvOut", "RecRB"));
+		ui->advRBSecMax->setValue(config_get_int(main->Config(), "AdvOut", "RecRBTime"));
+		ui->advRBMegsMax->setValue(config_get_int(main->Config(), "AdvOut", "RecRBSize"));
+	}
+
+	if (ui->advOutRecType->currentIndex() == 1) {
+		EnsureAndroidAdvFfmpegLoaded();
+	}
+
 	loading = true;
 	UpdateAndroidHevcMain10Options();
 	AdvOutSplitFileChanged();
 	AdvOutRecCheckCodecs();
 	AdvOutRecCheckWarnings();
 	loading = prevLoading;
-	SimpleRecordingQualityChanged();
+	UpdateMultitrackVideo();
 	UpdateStreamDelayEstimate();
 	AdvReplayBufferChanged();
+	UpdateAutomaticReplayBufferCheckboxes();
+}
+
+void OBSBasicSettings::EnsureAndroidOutputLoaded()
+{
+	if (outputPageLoaded) {
+		return;
+	}
+	const bool prevLoading = loading;
+	loading = true;
+	EnsureAndroidStreamLoaded();
+	loading = true;
+	if (!recFormatsLoaded) {
+		recFormatsLoaded = true;
+		LoadRecFormats();
+	}
+	if (!simpleRecValuesFilled) {
+		simpleRecValuesFilled = true;
+		FillSimpleRecordingValues();
+	}
+	outputPageLoaded = true;
+	LoadOutputSettings();
+	loading = true;
+	UpdateAndroidHevcMain10Options();
+	if (advOutputLoaded) {
+		AdvOutSplitFileChanged();
+		AdvOutRecCheckCodecs();
+		AdvOutRecCheckWarnings();
+	}
+	loading = prevLoading;
+	SimpleRecordingQualityChanged();
+	UpdateStreamDelayEstimate();
+	if (advOutputLoaded) {
+		AdvReplayBufferChanged();
+	}
 	UpdateAutomaticReplayBufferCheckboxes();
 }
 
@@ -1323,6 +1465,8 @@ void OBSBasicSettings::EnsureAndroidA11yLoaded()
 
 void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 {
+	const bool prof = AndroidSettingsProfEnabled();
+
 	struct UpdatesGuard {
 		QWidget *widget = nullptr;
 		bool prev = true;
@@ -1342,28 +1486,17 @@ void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 
 	RestoreAndroidDeferredPage(row);
 
+	const auto tLoad0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
 	switch (row) {
 	case Pages::APPEARANCE:
 		EnsureAndroidAppearanceLoaded();
 		break;
 	case Pages::STREAM:
-		EnsureAndroidStreamAndOutputLoaded();
+		EnsureAndroidStreamLoaded();
 		break;
 	case Pages::OUTPUT:
-		if (!streamOutputLoaded) {
-			advEncoderPropsLoaded = true;
-			EnsureAndroidStreamAndOutputLoaded();
-		} else if (!advEncoderPropsLoaded) {
-			advEncoderPropsLoaded = true;
-			const bool prevLoading = loading;
-			loading = true;
-			LoadAdvOutputStreamingEncoderProperties();
-			LoadAdvOutputRecordingEncoderProperties();
-			loading = prevLoading;
-			UpdateMultitrackVideo();
-			UpdateStreamDelayEstimate();
-			AdvReplayBufferChanged();
-		}
+		EnsureAndroidOutputLoaded();
 		break;
 	case Pages::AUDIO:
 		EnsureAndroidAudioLoaded();
@@ -1379,6 +1512,19 @@ void OBSBasicSettings::EnsureAndroidPageLoaded(int row)
 		break;
 	default:
 		break;
+	}
+
+	if (prof) {
+		const long long loadUs = std::chrono::duration_cast<std::chrono::microseconds>(
+						 std::chrono::steady_clock::now() - tLoad0)
+						 .count();
+		const long long restoreUs = (androidLastRestoreRow == row) ? androidLastRestoreUs : 0;
+		const long long totalUs = restoreUs + loadUs;
+		__android_log_print(ANDROID_LOG_INFO, "OBS-settings-prof",
+				    "tab=%d restore_us=%lld load_us=%lld total_us=%lld (adv=%d ffmpeg=%d)", row,
+				    restoreUs, loadUs, totalUs, advOutputLoaded ? 1 : 0, advFfmpegLoaded ? 1 : 0);
+		androidLastRestoreRow = -1;
+		androidLastRestoreUs = 0;
 	}
 }
 
@@ -1399,14 +1545,18 @@ void OBSBasicSettings::PrepareForAndroidReuse()
 	ui->settingsPages->setCurrentIndex(Pages::GENERAL);
 
 	appearancePageLoaded = false;
-	streamOutputLoaded = false;
+	streamPageLoaded = false;
+	outputPageLoaded = false;
+	advOutputLoaded = false;
+	advFfmpegLoaded = false;
 	audioPageLoaded = false;
 	audioSourcesLoaded = false;
 	videoPageLoaded = false;
 	a11yPageLoaded = false;
 	advancedPageLoaded = false;
-	advEncoderPropsLoaded = false;
 	hotkeysLoaded = false;
+	androidLastRestoreRow = -1;
+	androidLastRestoreUs = 0;
 
 	delete streamEncoderProps;
 	streamEncoderProps = nullptr;
@@ -1568,6 +1718,69 @@ void OBSBasicSettings::LoadColorFormats()
 #define AUDIO_STR QTStr("Basic.Settings.Output.Adv.FFmpeg.FormatAudio")
 #define VIDEO_STR QTStr("Basic.Settings.Output.Adv.FFmpeg.FormatVideo")
 
+#ifdef __ANDROID__
+void OBSBasicSettings::LoadAdvFFmpegFormats()
+{
+	ui->advOutFFFormat->blockSignals(true);
+
+	formats = GetSupportedFormats();
+
+	for (auto &format : formats) {
+		bool audio = format.HasAudio();
+		bool video = format.HasVideo();
+
+		if (audio || video) {
+			QString itemText(format.name);
+			if (audio ^ video) {
+				itemText += QString(" (%1)").arg(audio ? AUDIO_STR : VIDEO_STR);
+			}
+
+			ui->advOutFFFormat->addItem(itemText, QVariant::fromValue(format));
+		}
+	}
+
+	ui->advOutFFFormat->model()->sort(0);
+
+	ui->advOutFFFormat->insertItem(0, AV_FORMAT_DEFAULT_STR);
+
+	ui->advOutFFFormat->blockSignals(false);
+}
+
+void OBSBasicSettings::LoadRecFormats()
+{
+#define FORMAT_STR(str) QTStr("Basic.Settings.Output.Format." str)
+	/* On Android only hybrid MP4/MOV recording containers are available (other formats
+	 * map to ffmpeg_muxer, which is not bundled on Android). Keep the full desktop list
+	 * in its original order; unsupported entries are filtered for Android elsewhere. */
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
+	ui->simpleOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
+
+	ui->advOutRecFormat->addItem(FORMAT_STR("FLV"), "flv");
+	ui->advOutRecFormat->addItem(FORMAT_STR("MKV"), "mkv");
+	ui->advOutRecFormat->addItem(FORMAT_STR("MP4"), "mp4");
+	ui->advOutRecFormat->addItem(FORMAT_STR("MOV"), "mov");
+	ui->advOutRecFormat->addItem(FORMAT_STR("hMP4"), "hybrid_mp4");
+	ui->advOutRecFormat->addItem(FORMAT_STR("hMOV"), "hybrid_mov");
+	ui->advOutRecFormat->addItem(FORMAT_STR("fMP4"), "fragmented_mp4");
+	ui->advOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
+	ui->advOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
+	ui->advOutRecFormat->addItem(FORMAT_STR("HLS"), "hls");
+#undef FORMAT_STR
+}
+
+void OBSBasicSettings::LoadFormats()
+{
+	LoadAdvFFmpegFormats();
+	LoadRecFormats();
+}
+#else
 void OBSBasicSettings::LoadFormats()
 {
 #define FORMAT_STR(str) QTStr("Basic.Settings.Output.Format." str)
@@ -1621,6 +1834,7 @@ void OBSBasicSettings::LoadFormats()
 
 #undef FORMAT_STR
 }
+#endif
 
 static void AddCodec(QComboBox *combo, const FFmpegCodec &codec)
 {
@@ -2549,25 +2763,13 @@ void OBSBasicSettings::LoadAdvOutputStreamingEncoderProperties()
 
 	delete streamEncoderProps;
 	streamEncoderProps = nullptr;
-#ifdef __ANDROID__
-	if (advEncoderPropsLoaded) {
-		streamEncoderProps = CreateEncoderPropertyView(type, "streamEncoder.json");
-		streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
-		ui->advOutEncoderLayout->addWidget(streamEncoderProps);
 
-		connect(streamEncoderProps, &OBSPropertiesView::Changed, this,
-			&OBSBasicSettings::UpdateStreamDelayEstimate);
-		connect(streamEncoderProps, &OBSPropertiesView::Changed, this,
-			&OBSBasicSettings::AdvReplayBufferChanged);
-	}
-#else
 	streamEncoderProps = CreateEncoderPropertyView(type, "streamEncoder.json");
 	streamEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	ui->advOutEncoderLayout->addWidget(streamEncoderProps);
 
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(streamEncoderProps, &OBSPropertiesView::Changed, this, &OBSBasicSettings::AdvReplayBufferChanged);
-#endif
 
 	curAdvStreamEncoder = type;
 
@@ -2683,21 +2885,11 @@ void OBSBasicSettings::LoadAdvOutputRecordingEncoderProperties()
 	recordEncoderProps = nullptr;
 
 	if (astrcmpi(type, "none") != 0) {
-#ifdef __ANDROID__
-		if (advEncoderPropsLoaded) {
-			recordEncoderProps = CreateEncoderPropertyView(type, "recordEncoder.json");
-			recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
-			ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
-			connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
-				&OBSBasicSettings::AdvReplayBufferChanged);
-		}
-#else
 		recordEncoderProps = CreateEncoderPropertyView(type, "recordEncoder.json");
 		recordEncoderProps->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 		ui->advOutRecEncoderProps->layout()->addWidget(recordEncoderProps);
 		connect(recordEncoderProps, &OBSPropertiesView::Changed, this,
 			&OBSBasicSettings::AdvReplayBufferChanged);
-#endif
 	}
 
 	curAdvRecordEncoder = type;
@@ -2863,6 +3055,19 @@ void OBSBasicSettings::LoadOutputSettings()
 	ui->outputMode->setCurrentIndex(modeIdx);
 
 	LoadSimpleOutputSettings();
+#ifdef __ANDROID__
+	advOutputLoaded = false;
+	advFfmpegLoaded = false;
+	if (modeIdx == 1) {
+		EnsureAndroidAdvOutputLoaded();
+		loading = true;
+	} else {
+		delete streamEncoderProps;
+		streamEncoderProps = nullptr;
+		delete recordEncoderProps;
+		recordEncoderProps = nullptr;
+	}
+#else
 	LoadAdvOutputStreamingSettings();
 	LoadAdvOutputStreamingEncoderProperties();
 
@@ -2879,6 +3084,7 @@ void OBSBasicSettings::LoadOutputSettings()
 	}
 	LoadAdvOutputFFmpegSettings();
 	LoadAdvOutputAudioSettings();
+#endif
 
 	if (obs_video_active()) {
 		ui->outputMode->setEnabled(false);
@@ -2901,7 +3107,9 @@ void OBSBasicSettings::LoadOutputSettings()
 	UpdateStreamDelayEstimate();
 	SimpleRecordingEncoderChanged();
 	SimpleReplayBufferChanged();
-	AdvReplayBufferChanged();
+	if (advOutputLoaded) {
+		AdvReplayBufferChanged();
+	}
 #endif
 }
 
@@ -3644,10 +3852,10 @@ void OBSBasicSettings::LoadHotkeySettings(obs_hotkey_id ignoreKey)
 	AddHotkeys(*hotkeysLayout, obs_encoder_get_name, encoders);
 	AddHotkeys(*hotkeysLayout, obs_service_get_name, services);
 
+	ScanDuplicateHotkeys(hotkeysLayout);
+
 	ui->hotkeyFormLayout->addRow(hotkeyChildWidget);
 	hotkeyChildWidget->setUpdatesEnabled(true);
-
-	ScanDuplicateHotkeys(hotkeysLayout);
 
 	/* After this function returns the UI can still be unresponsive for a bit.
 	 * So by deferring the call to unsetCursor() to the Qt event loop it will
@@ -4233,6 +4441,16 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveSpinBox(ui->simpleRBMegsMax, "SimpleOutput", "RecRBSize");
 	config_set_int(main->Config(), "SimpleOutput", "RecTracks", SimpleOutGetSelectedAudioTracks());
 
+	if (vodTrackCheckbox) {
+		SaveCheckBox(simpleVodTrack, "SimpleOutput", "VodTrackEnabled");
+	}
+
+#ifdef __ANDROID__
+	if (!advOutputLoaded) {
+		return;
+	}
+#endif
+
 	curAdvStreamEncoder = GetComboData(ui->advOutEncoder);
 
 	SaveComboData(ui->advOutEncoder, "AdvOut", "Encoder");
@@ -4264,30 +4482,36 @@ void OBSBasicSettings::SaveOutputSettings()
 
 	config_set_int(main->Config(), "AdvOut", "FLVTrack", CurrentFLVTrack());
 
-	config_set_bool(main->Config(), "AdvOut", "FFOutputToFile",
-			ui->advOutFFType->currentIndex() == 0 ? true : false);
-	SaveEdit(ui->advOutFFRecPath, "AdvOut", "FFFilePath");
-	SaveCheckBox(ui->advOutFFNoSpace, "AdvOut", "FFFileNameWithoutSpace");
-	SaveEdit(ui->advOutFFURL, "AdvOut", "FFURL");
-	SaveFormat(ui->advOutFFFormat);
-	SaveEdit(ui->advOutFFMCfg, "AdvOut", "FFMCustom");
-	SaveSpinBox(ui->advOutFFVBitrate, "AdvOut", "FFVBitrate");
-	SaveSpinBox(ui->advOutFFVGOPSize, "AdvOut", "FFVGOPSize");
-	SaveCheckBox(ui->advOutFFUseRescale, "AdvOut", "FFRescale");
-	SaveCheckBox(ui->advOutFFIgnoreCompat, "AdvOut", "FFIgnoreCompat");
-	SaveCombo(ui->advOutFFRescale, "AdvOut", "FFRescaleRes");
-	SaveEncoder(ui->advOutFFVEncoder, "AdvOut", "FFVEncoder");
-	SaveEdit(ui->advOutFFVCfg, "AdvOut", "FFVCustom");
-	SaveSpinBox(ui->advOutFFABitrate, "AdvOut", "FFABitrate");
-	SaveEncoder(ui->advOutFFAEncoder, "AdvOut", "FFAEncoder");
-	SaveEdit(ui->advOutFFACfg, "AdvOut", "FFACustom");
-	config_set_int(main->Config(), "AdvOut", "FFAudioMixes",
-		       (ui->advOutFFTrack1->isChecked() ? (1 << 0) : 0) |
-			       (ui->advOutFFTrack2->isChecked() ? (1 << 1) : 0) |
-			       (ui->advOutFFTrack3->isChecked() ? (1 << 2) : 0) |
-			       (ui->advOutFFTrack4->isChecked() ? (1 << 3) : 0) |
-			       (ui->advOutFFTrack5->isChecked() ? (1 << 4) : 0) |
-			       (ui->advOutFFTrack6->isChecked() ? (1 << 5) : 0));
+#ifdef __ANDROID__
+	if (advFfmpegLoaded) {
+#endif
+		config_set_bool(main->Config(), "AdvOut", "FFOutputToFile",
+				ui->advOutFFType->currentIndex() == 0 ? true : false);
+		SaveEdit(ui->advOutFFRecPath, "AdvOut", "FFFilePath");
+		SaveCheckBox(ui->advOutFFNoSpace, "AdvOut", "FFFileNameWithoutSpace");
+		SaveEdit(ui->advOutFFURL, "AdvOut", "FFURL");
+		SaveFormat(ui->advOutFFFormat);
+		SaveEdit(ui->advOutFFMCfg, "AdvOut", "FFMCustom");
+		SaveSpinBox(ui->advOutFFVBitrate, "AdvOut", "FFVBitrate");
+		SaveSpinBox(ui->advOutFFVGOPSize, "AdvOut", "FFVGOPSize");
+		SaveCheckBox(ui->advOutFFUseRescale, "AdvOut", "FFRescale");
+		SaveCheckBox(ui->advOutFFIgnoreCompat, "AdvOut", "FFIgnoreCompat");
+		SaveCombo(ui->advOutFFRescale, "AdvOut", "FFRescaleRes");
+		SaveEncoder(ui->advOutFFVEncoder, "AdvOut", "FFVEncoder");
+		SaveEdit(ui->advOutFFVCfg, "AdvOut", "FFVCustom");
+		SaveSpinBox(ui->advOutFFABitrate, "AdvOut", "FFABitrate");
+		SaveEncoder(ui->advOutFFAEncoder, "AdvOut", "FFAEncoder");
+		SaveEdit(ui->advOutFFACfg, "AdvOut", "FFACustom");
+		config_set_int(main->Config(), "AdvOut", "FFAudioMixes",
+			       (ui->advOutFFTrack1->isChecked() ? (1 << 0) : 0) |
+				       (ui->advOutFFTrack2->isChecked() ? (1 << 1) : 0) |
+				       (ui->advOutFFTrack3->isChecked() ? (1 << 2) : 0) |
+				       (ui->advOutFFTrack4->isChecked() ? (1 << 3) : 0) |
+				       (ui->advOutFFTrack5->isChecked() ? (1 << 4) : 0) |
+				       (ui->advOutFFTrack6->isChecked() ? (1 << 5) : 0));
+#ifdef __ANDROID__
+	}
+#endif
 	SaveCombo(ui->advOutTrack1Bitrate, "AdvOut", "Track1Bitrate");
 	SaveCombo(ui->advOutTrack2Bitrate, "AdvOut", "Track2Bitrate");
 	SaveCombo(ui->advOutTrack3Bitrate, "AdvOut", "Track3Bitrate");
@@ -4302,7 +4526,6 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveEdit(ui->advOutTrack6Name, "AdvOut", "Track6Name");
 
 	if (vodTrackCheckbox) {
-		SaveCheckBox(simpleVodTrack, "SimpleOutput", "VodTrackEnabled");
 		SaveCheckBox(vodTrackCheckbox, "AdvOut", "VodTrackEnabled");
 		SaveTrackIndex(main->Config(), "AdvOut", "VodTrackIndex", vodTrack[0], vodTrack[1], vodTrack[2],
 			       vodTrack[3], vodTrack[4], vodTrack[5]);
@@ -4621,7 +4844,10 @@ bool OBSBasicSettings::QueryChanges()
 bool OBSBasicSettings::QueryAllowedToClose()
 {
 #ifdef __ANDROID__
-	if (!streamOutputLoaded) {
+	if (!outputPageLoaded) {
+		return true;
+	}
+	if (ui->outputMode->currentIndex() != 0 && !advOutputLoaded) {
 		return true;
 	}
 #endif
@@ -4962,9 +5188,11 @@ void OBSBasicSettings::on_colorRange_currentIndexChanged(int)
 }
 
 #ifdef __ANDROID__
-static video_colorspace SelectedSettingsColorSpace(const QComboBox *colorSpace)
+static video_colorspace SelectedSettingsColorSpace(const QComboBox *colorSpace, bool advancedPageLoaded,
+						   config_t *config)
 {
-	const QString space = colorSpace->currentData().toString();
+	const QString space = advancedPageLoaded ? colorSpace->currentData().toString()
+						 : QT_UTF8(config_get_string(config, "Video", "ColorSpace"));
 	if (space == "2100PQ")
 		return VIDEO_CS_2100_PQ;
 	if (space == "2100HLG")
@@ -4972,9 +5200,18 @@ static video_colorspace SelectedSettingsColorSpace(const QComboBox *colorSpace)
 	return VIDEO_CS_709;
 }
 
-static video_range_type SelectedSettingsColorRange(const QComboBox *colorRange)
+static video_range_type SelectedSettingsColorRange(const QComboBox *colorRange, bool advancedPageLoaded,
+						   config_t *config)
 {
-	return colorRange->currentData().toString() == "Full" ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+	const QString range = advancedPageLoaded ? colorRange->currentData().toString()
+						 : QT_UTF8(config_get_string(config, "Video", "ColorRange"));
+	return range == "Full" ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+}
+
+static QString SelectedSettingsColorFormat(const QComboBox *colorFormat, bool advancedPageLoaded, config_t *config)
+{
+	return advancedPageLoaded ? colorFormat->currentData().toString()
+				  : QT_UTF8(config_get_string(config, "Video", "ColorFormat"));
 }
 
 static void AppendAndroidFallbackWarning(QString &msg, const QString &separator,
@@ -4995,7 +5232,10 @@ static void AppendAndroidFallbackWarning(QString &msg, const QString &separator,
 
 void OBSBasicSettings::UpdateAndroidHevcMain10Options()
 {
-	const bool pq = ui->colorSpace->currentData().toString() == "2100PQ";
+	if (!outputPageLoaded)
+		return;
+	const bool pq = SelectedSettingsColorSpace(ui->colorSpace, advancedPageLoaded, main->Config()) ==
+			VIDEO_CS_2100_PQ;
 	const bool streamCbrAvailable = OBSAndroidHevcMain10Available(pq, true);
 	const bool nonCbrAvailable = OBSAndroidHevcMain10Available(pq, false);
 	const auto id = SIMPLE_ENCODER_ANDROID_MEDIACODEC_HEVC_MAIN10;
@@ -5020,10 +5260,12 @@ void OBSBasicSettings::UpdateAndroidHevcMain10Options()
 			recheckCompat = true;
 	}
 	if (!loading) {
-		if (recheckCompat)
-			AdvOutRecCheckCodecs();
-		else
-			AdvOutRecCheckWarnings();
+		if (advOutputLoaded) {
+			if (recheckCompat)
+				AdvOutRecCheckCodecs();
+			else
+				AdvOutRecCheckWarnings();
+		}
 		SimpleRecordingEncoderChanged();
 	}
 }
@@ -5522,6 +5764,11 @@ void OBSBasicSettings::AdvancedChanged()
 
 void OBSBasicSettings::AdvOutSplitFileChanged()
 {
+#ifdef __ANDROID__
+	if (!advOutputLoaded) {
+		return;
+	}
+#endif
 	bool splitFile = ui->advOutSplitFile->isChecked();
 	int splitFileType = splitFile ? ui->advOutSplitFileType->currentIndex() : -1;
 
@@ -5593,6 +5840,11 @@ static void DisableIncompatibleCodecs(QComboBox *cbox, const QString &format, co
 
 void OBSBasicSettings::AdvOutRecCheckCodecs()
 {
+#ifdef __ANDROID__
+	if (!advOutputLoaded) {
+		return;
+	}
+#endif
 	QString recFormat = ui->advOutRecFormat->currentData().toString();
 	QString recFormatName = ui->advOutRecFormat->currentText();
 
@@ -5623,6 +5875,11 @@ void OBSBasicSettings::AdvOutRecCheckCodecs()
 
 void OBSBasicSettings::AdvOutRecCheckWarnings()
 {
+#ifdef __ANDROID__
+	if (!advOutputLoaded) {
+		return;
+	}
+#endif
 	auto Checked = [](QCheckBox *box) {
 		return box->isChecked() ? 1 : 0;
 	};
@@ -5674,8 +5931,8 @@ void OBSBasicSettings::AdvOutRecCheckWarnings()
 	}
 
 #ifdef __ANDROID__
-	const auto activeSpace = SelectedSettingsColorSpace(ui->colorSpace);
-	const auto activeRange = SelectedSettingsColorRange(ui->colorRange);
+	const auto activeSpace = SelectedSettingsColorSpace(ui->colorSpace, advancedPageLoaded, main->Config());
+	const auto activeRange = SelectedSettingsColorRange(ui->colorRange, advancedPageLoaded, main->Config());
 	const QString streamEnc = ui->advOutEncoder->currentData().toString();
 	const QString recEnc = ui->advOutRecEncoder->currentData().toString();
 	AppendAndroidFallbackWarning(
@@ -5760,7 +6017,10 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 void OBSBasicSettings::UpdateStreamDelayEstimate()
 {
 #ifdef __ANDROID__
-	if (loading || !streamOutputLoaded || !advancedPageLoaded) {
+	if (loading || !outputPageLoaded || !advancedPageLoaded) {
+		return;
+	}
+	if (ui->outputMode->currentIndex() != 0 && !advOutputLoaded) {
 		return;
 	}
 #endif
@@ -6083,7 +6343,7 @@ void OBSBasicSettings::SimpleStreamingEncoderChanged()
 void OBSBasicSettings::UpdateAutomaticReplayBufferCheckboxes()
 {
 #ifdef __ANDROID__
-	if (!streamOutputLoaded) {
+	if (!outputPageLoaded || (ui->outputMode->currentIndex() == 1 && !advOutputLoaded)) {
 		const char *mode = config_get_string(main->Config(), "Output", "Mode");
 		const bool adv = astrcmpi(mode, "Advanced") == 0;
 		const bool state = adv ? config_get_bool(main->Config(), "AdvOut", "RecRB")
@@ -6116,7 +6376,7 @@ void OBSBasicSettings::UpdateAutomaticReplayBufferCheckboxes()
 void OBSBasicSettings::SimpleReplayBufferChanged()
 {
 #ifdef __ANDROID__
-	if (loading) {
+	if (loading || !outputPageLoaded) {
 		return;
 	}
 #endif
@@ -6197,7 +6457,7 @@ void OBSBasicSettings::SimpleReplayBufferChanged()
 void OBSBasicSettings::AdvReplayBufferChanged()
 {
 #ifdef __ANDROID__
-	if (loading) {
+	if (loading || !advOutputLoaded) {
 		return;
 	}
 #endif
@@ -6408,7 +6668,7 @@ static void DisableIncompatibleSimpleContainer(QComboBox *cbox, const QString &c
 void OBSBasicSettings::SimpleRecordingEncoderChanged()
 {
 #ifdef __ANDROID__
-	if (loading) {
+	if (loading || !outputPageLoaded) {
 		return;
 	}
 #endif
@@ -6541,8 +6801,8 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 	}
 
 #ifdef __ANDROID__
-	const auto activeSpace = SelectedSettingsColorSpace(ui->colorSpace);
-	const auto activeRange = SelectedSettingsColorRange(ui->colorRange);
+	const auto activeSpace = SelectedSettingsColorSpace(ui->colorSpace, advancedPageLoaded, main->Config());
+	const auto activeRange = SelectedSettingsColorRange(ui->colorRange, advancedPageLoaded, main->Config());
 	const QString streamEnc = ui->simpleOutStrEncoder->currentData().toString();
 	const char *streamEncId = streamEnc.isEmpty() ? nullptr : get_simple_output_encoder(QT_TO_UTF8(streamEnc));
 	const char *recEncId = recEncoder.isEmpty() ? nullptr : get_simple_output_encoder(QT_TO_UTF8(recEncoder));
@@ -6605,7 +6865,8 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 				effectiveId = "android_mediacodec_hevc_main10";
 			} else if (recEncId && strcmp(recEncId, "android_mediacodec_hevc_main10") == 0 &&
 				   activeSpace != VIDEO_CS_2100_PQ && activeSpace != VIDEO_CS_2100_HLG) {
-				const QString selFmt = ui->colorFormat->currentData().toString();
+				const QString selFmt =
+					SelectedSettingsColorFormat(ui->colorFormat, advancedPageLoaded, main->Config());
 				if (selFmt != "P010" && selFmt != "I010" &&
 				    obs_get_encoder_codec("android_mediacodec_hevc"))
 					effectiveId = "android_mediacodec_hevc";
