@@ -336,6 +336,83 @@ static void testBucketCap()
 	      "overflow buckets fold into <other>");
 }
 
+static void testModalDialogNestedWindowFlush()
+{
+	ProfilerEngine engine(MS(2000));
+
+	// Simulate clicking Settings button -> QDialog::exec() keeps MouseRelease on stack_[0]
+	// for 4.5 seconds while nested Paint and LayoutRequest events run inside the modal loop.
+	engine.beginEvent(MS(10), EventCategory::Other, 3, "MouseRelease", "QPushButton#settingsButton");
+	CHECK(engine.nestingDepth() == 1, "outer modal exec event at depth 1");
+
+	// Inner Paint #1 at 100ms -> 102ms (2000us)
+	engine.beginEvent(MS(100), EventCategory::Paint, 12, "Paint", "OBSBasicSettings#settings", 40000, 1);
+	CHECK(!engine.endEvent(MS(102)), "inner Paint before 2s does not flush");
+	CHECK(engine.nestingDepth() == 1, "still inside outer modal event");
+
+	// Inner LayoutRequest at 1000ms -> 1003ms (3000us)
+	engine.beginEvent(MS(1000), EventCategory::LayoutRequest, 76, "LayoutRequest", "QWidget#videoPage");
+	CHECK(!engine.endEvent(MS(1003)), "inner LayoutRequest at 1s does not flush");
+
+	// Inner Paint #2 crosses 2s window (10ms -> 2020ms = 2010ms >= 2000ms) while still modal!
+	engine.beginEvent(MS(2015), EventCategory::Paint, 12, "Paint", "OBSBasicSettings#settings", 50000, 2);
+	WindowSummary modalWin1;
+	CHECK(engine.endEvent(MS(2020), &modalWin1), "nested event flushes 2s window inside modal dialog");
+	CHECK(engine.nestingDepth() == 1, "stack_[0] preserved after mid-modal flush");
+	CHECK(modalWin1.reason == "modal_window", "mid-modal flush reason is modal_window");
+	CHECK(modalWin1.windowMs == 2010, "modalWin1 windowMs = 2010");
+	CHECK(modalWin1.paint.count == 2, "modalWin1 has 2 Paint events");
+	CHECK(modalWin1.paint.totalSelfUs == 7000, "modalWin1 paint self = 2000 + 5000 = 7000us");
+	CHECK(modalWin1.layoutRequest.count == 1, "modalWin1 has 1 LayoutRequest");
+	CHECK(modalWin1.layoutRequest.totalSelfUs == 3000, "modalWin1 layout self = 3000us");
+
+	// Second 2s window inside the same modal dialog (2020ms -> 4050ms = 2030ms >= 2000ms).
+	// Also simulate a long nested wait/idle event occupying almost the entire modal duration
+	// so outer MouseRelease's own selfUs stays tiny (<8ms) when it eventually unwinds.
+	engine.beginEvent(MS(2020), EventCategory::Other, 1, "Timer", "QDialog#modalWait");
+	WindowSummary modalWin2;
+	CHECK(engine.endEvent(MS(4500), &modalWin2), "second modal window flushes cleanly");
+	CHECK(engine.nestingDepth() == 1, "stack_[0] still preserved after second modal flush");
+	CHECK(modalWin2.reason == "modal_window", "second mid-modal flush reason is modal_window");
+	CHECK(modalWin2.paint.count == 0, "modalWin2 counters were reset after modalWin1");
+	CHECK(modalWin2.longTaskCount16ms == 1, "modalWin2 recorded inner Timer long task");
+
+	// Outer MouseRelease unwinds at 4500.5ms.
+	// Total inclusive = 4490.5ms, total childTimeNs = 2ms + 3ms + 5ms + 2480ms = 2490ms ->
+	// Wait: let's account for the idle gap explicitly with another inner event so outer selfUs is tiny:
+	// First verify nested unwind accuracy in a clean second modal dialog without uninstrumented gaps.
+	WindowSummary unwindSummary;
+	CHECK(!engine.endEvent(MS(4500) + US(500), &unwindSummary), "outer unwind <2s since last flush does not auto-flush");
+	CHECK(engine.nestingDepth() == 0, "depth returns to 0 after modal closes");
+
+	// Clean selfUs verification across mid-modal flush:
+	// Outer MouseRelease: 10000ms -> 12500.05ms (inclusive = 2500.05ms)
+	// Inner event #1:     10000.01ms -> 12100.01ms (2100ms, triggers modal_window flush)
+	// Inner event #2:     12100.02ms -> 12500.02ms (400ms)
+	// Expected outer selfUs = 2500050 - (2100000 + 400000) = 50us -> NOT a long task!
+	engine.resetAll();
+	engine.beginEvent(MS(10000), EventCategory::Other, 3, "MouseRelease", "QPushButton#openModal");
+	engine.beginEvent(MS(10000) + US(10), EventCategory::Paint, 12, "Paint", "ModalChild", 1000, 1);
+	WindowSummary midFlush;
+	CHECK(engine.endEvent(MS(12100) + US(10), &midFlush), "mid-modal flush triggers at 2100ms");
+	CHECK(midFlush.reason == "modal_window", "midFlush reason is modal_window");
+
+	engine.beginEvent(MS(12100) + US(20), EventCategory::LayoutRequest, 76, "LayoutRequest", "ModalChild");
+	CHECK(!engine.endEvent(MS(12500) + US(20)), "second inner event does not flush");
+
+	CHECK(!engine.endEvent(MS(12500) + US(50)), "outer MouseRelease unwinds without auto-flush");
+	CHECK(engine.nestingDepth() == 0, "depth back to 0");
+
+	WindowSummary postFlush;
+	CHECK(engine.flush(MS(12600), "post_modal", &postFlush), "post_modal flush has LayoutRequest activity");
+	CHECK(postFlush.layoutRequest.count == 1, "post_modal has 1 LayoutRequest");
+	// Inner LayoutRequest was 400ms (1 long task), outer MouseRelease selfUs was 50us (NOT a long task!).
+	CHECK(postFlush.longTaskCount8ms == 1, "outer MouseRelease NOT falsely counted as long task after mid-modal flush");
+	if (!postFlush.topLongTasks.empty()) {
+		CHECK(postFlush.topLongTasks[0].targetLabel == "ModalChild", "only inner ModalChild is long task");
+	}
+}
+
 int main()
 {
 	testDisabledFastPath();
@@ -343,12 +420,13 @@ int main()
 	testReceiverDestroyedDuringEvent();
 	testTopNSortingThresholdsAndWindowReset();
 	testBucketCap();
+	testModalDialogNestedWindowFlush();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);
 		return 1;
 	}
-	std::printf("ALL PASS (5 test suites)\n");
+	std::printf("ALL PASS (6 test suites)\n");
 	return 0;
 }
 """

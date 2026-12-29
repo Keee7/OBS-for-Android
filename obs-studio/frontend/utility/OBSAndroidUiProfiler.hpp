@@ -169,7 +169,8 @@ public:
 	}
 
 	// Completes the innermost active event. Returns true and populates outSummary
-	// if this popped the outermost event and the reporting window elapsed with activity.
+	// if the reporting window elapsed with activity (including inside nested modal
+	// event loops such as QDialog::exec(), where stack_ stays non-empty).
 	bool endEvent(int64_t endNs, WindowSummary *outSummary = nullptr)
 	{
 		if (stack_.empty())
@@ -190,8 +191,9 @@ public:
 
 		recordCompletedFrame(frame, selfUs, inclusiveUs);
 
-		if (stack_.empty() && windowStartNs_ > 0 && (endNs - windowStartNs_) >= windowDurationNs_) {
-			return flush(endNs, "window", outSummary);
+		if (windowStartNs_ > 0 && (endNs - windowStartNs_) >= windowDurationNs_) {
+			const char *reason = stack_.empty() ? "window" : "modal_window";
+			return flush(endNs, reason, outSummary);
 		}
 		return false;
 	}
