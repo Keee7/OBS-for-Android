@@ -517,10 +517,10 @@ public:
 	bool IsRestoringAndroidDockLayout() const { return !androidLayoutInitialized || androidRestoringDockLayout; }
 
 private:
-	void ResizeAndroidDocks();
+	bool ResizeAndroidDocks();
 	void InitAndroidResponsiveLayout();
 	void RestoreAndroidInitialDockLayout();
-	void UpdateAndroidSafeAreaMargins();
+	bool UpdateAndroidSafeAreaMargins();
 	void ScheduleAndroidWindowRefresh();
 	void ConnectAndroidWindowSignals();
 	void ConnectAndroidScreenSignals(QScreen *scr);

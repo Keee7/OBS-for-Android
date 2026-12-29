@@ -28,10 +28,11 @@ void OBSBasic::ConnectAndroidScreenSignals(QScreen *scr)
 	QObject::disconnect(androidScreenGeoConn);
 	QObject::disconnect(androidScreenOrientConn);
 	androidObservedScreen = scr;
-	androidScreenGeoConn = connect(scr, &QScreen::availableGeometryChanged, this, [this] {
-		if (androidLayoutResizeTimer)
-			androidLayoutResizeTimer->start();
-	});
+	androidScreenGeoConn =
+		connect(scr, &QScreen::availableGeometryChanged, this, [this](const QRect &geometry) {
+			if (androidLayoutResizeTimer && (!isVisible() || geometry.size() != androidDockViewport))
+				androidLayoutResizeTimer->start();
+		});
 	androidScreenOrientConn = connect(scr, &QScreen::orientationChanged, this, [this] {
 		UpdateAndroidSafeAreaMargins();
 		if (androidLayoutResizeTimer)
@@ -47,8 +48,7 @@ void OBSBasic::ConnectAndroidWindowSignals()
 		androidObservedWindow = wh;
 		wh->installEventFilter(this);
 		connect(wh, &QWindow::safeAreaMarginsChanged, this, [this] {
-			UpdateAndroidSafeAreaMargins();
-			if (androidLayoutResizeTimer)
+			if (UpdateAndroidSafeAreaMargins() && androidLayoutResizeTimer)
 				androidLayoutResizeTimer->start();
 		});
 		connect(wh, &QWindow::visibleChanged, this, [this](bool visible) {
@@ -84,20 +84,22 @@ void OBSBasic::ScheduleAndroidWindowRefresh()
 		Qt::QueuedConnection);
 }
 
-void OBSBasic::UpdateAndroidSafeAreaMargins()
+bool OBSBasic::UpdateAndroidSafeAreaMargins()
 {
 	ConnectAndroidWindowSignals();
 	// Wait until the native QtWindow exists so ObsWindowInsetsHost subtracts the
 	// QtWindow's own offset inside DecorView instead of applying raw root insets twice.
 	QWindow *wh = windowHandle();
 	if (!wh || !wh->handle())
-		return;
+		return false;
 	const QMargins insets = obsAndroidWindowSafeMargins(this);
 	if (contentsMargins() != insets) {
 		setContentsMargins(insets);
 		obsAndroidDisplayLog("Android safe area margins: l=%d t=%d r=%d b=%d", insets.left(), insets.top(),
 				     insets.right(), insets.bottom());
+		return true;
 	}
+	return false;
 }
 
 void OBSBasic::InitAndroidResponsiveLayout()
@@ -109,8 +111,7 @@ void OBSBasic::InitAndroidResponsiveLayout()
 	androidLayoutResizeTimer->setSingleShot(true);
 	androidLayoutResizeTimer->setInterval(120);
 	connect(androidLayoutResizeTimer, &QTimer::timeout, this, [this] {
-		ResizeAndroidDocks();
-		if (isVisible())
+		if (ResizeAndroidDocks() && isVisible())
 			update();
 	});
 	ConnectAndroidScreenSignals(screen());
@@ -629,7 +630,7 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 				androidDockDropIndicator->show();
 				androidDockDropIndicator->raise();
 			}
-		} else if (androidDockDropIndicator) {
+		} else if (androidDockDropIndicator && !androidDockDropIndicator->isHidden()) {
 			androidDockDropIndicator->hide();
 		}
 		return true;
@@ -678,29 +679,34 @@ bool OBSBasic::eventFilter(QObject *watched, QEvent *event)
 	return true;
 }
 
-void OBSBasic::ResizeAndroidDocks()
+bool OBSBasic::ResizeAndroidDocks()
 {
 	if (QGuiApplication::inputMethod()->isVisible())
-		return;
+		return false;
 
 	// Qt Android reports the Activity's root layout through availableGeometry.
 	// QWidget::size() can change when a dock is dragged or its minimum size grows.
 	const auto *display = screen();
 	const QSize available = display ? display->availableGeometry().size() : size();
 	if (available.isEmpty() || androidMainDocks.isEmpty())
-		return;
-	if (size() != available)
+		return false;
+	bool changed = false;
+	if (size() != available) {
 		resize(available);
-	UpdateAndroidSafeAreaMargins();
+		changed = true;
+	}
+	if (UpdateAndroidSafeAreaMargins())
+		changed = true;
 	const QSize contentSize = contentsRect().size().isEmpty() ? available : contentsRect().size();
 	const bool wasPhone = !androidRegularDockLayout.isEmpty();
 	const bool phone = OBSAndroidLayout::phoneLandscape(available.width(), available.height(), wasPhone);
 	if (phone != wasPhone) {
 		if (!isVisible())
-			return;
+			return changed;
 		SetAndroidPhoneDockLayout(phone);
 		if (IsPreviewProgramMode())
 			ResetUI();
+		changed = true;
 	}
 
 	UpdateAndroidControlColumns(phone);
@@ -725,7 +731,7 @@ void OBSBasic::ResizeAndroidDocks()
 		const int currentToolbarW =
 			qMax(ui->scenesToolbar->sizeHint().width(), ui->sourcesToolbar->sizeHint().width());
 		if (available == androidDockViewport && !(phone && isToolbarDockClipped(currentToolbarW)))
-			return;
+			return changed;
 		androidDockViewport = available;
 		androidDockMargins = contentsMargins();
 	}
@@ -733,6 +739,7 @@ void OBSBasic::ResizeAndroidDocks()
 	const QVariant previousMode = property("androidCompactLayout");
 	const bool compact = OBSAndroidLayout::compact(available.width(), available.height(), previousMode.toBool());
 	if (!previousMode.isValid() || compact != previousMode.toBool()) {
+		changed = true;
 		setProperty("androidCompactLayout", compact);
 		ui->scenes->setProperty("androidCompactLayout", compact);
 		ui->sources->setProperty("androidCompactLayout", compact);
@@ -781,14 +788,14 @@ void OBSBasic::ResizeAndroidDocks()
 		const int savedH = (int)config_get_int(App()->GetUserConfig(), "BasicWindow", hKey);
 		if (savedW > 0 && savedH > 0) {
 			if (!isVisible())
-				return;
+				return changed;
 			if (qAbs(available.width() - savedW) <= 4 && qAbs(available.height() - savedH) <= 4 &&
 			    !(phone && isToolbarDockClipped(toolbarWidth))) {
 				restoredFlag = false;
 				obsAndroidDisplayLog("Android layout: preserved restored %s dock sizes for available=%dx%d",
 						     phone ? "phone" : "regular", available.width(),
 						     available.height());
-				return;
+				return changed;
 			}
 		}
 		if (isVisible())
@@ -965,4 +972,5 @@ void OBSBasic::ResizeAndroidDocks()
 	const int bottomH = sizeHorizontalArea(bottomDocks);
 	obsAndroidDisplayLog("Android layout: win=%dx%d left=%d right=%d top=%d bottom=%d preview=%dx%d", win.width(),
 			     win.height(), leftW, rightW, topH, bottomH, ui->preview->width(), ui->preview->height());
+	return true;
 }
