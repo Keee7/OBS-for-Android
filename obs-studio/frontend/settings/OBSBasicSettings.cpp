@@ -1080,6 +1080,17 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->advancedMsg->setVisible(false);
 	ui->advancedMsg2->setVisible(false);
 #ifdef __ANDROID__
+	/* Detach heavy inactive Output sub-pages from their QStackedLayouts while
+	 * keeping parent ownership intact (no setParent/StyleChange). Otherwise
+	 * QStackedLayout::sizeHint()/minimumSize() walks and polishes ~550 hidden
+	 * Advanced/FFmpeg widgets (~168 ms) whenever Output opens in Simple mode. */
+	if (ui->outputModePages && ui->advOutputsPage) {
+		ui->outputModePages->removeWidget(ui->advOutputsPage);
+	}
+	if (ui->stackedWidget && ui->advOutRecFFmpegPage) {
+		ui->stackedWidget->removeWidget(ui->advOutRecFFmpegPage);
+	}
+
 	/* Defer pending move/resize and polish events on unvisited settings pages
 	 * until first navigation. Leaving pages in ui->settingsPages avoids the
 	 * synchronous StyleChange cascade of setParent(nullptr), while clearing
@@ -1117,14 +1128,32 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	}
 	connect(ui->settingsPages, &QStackedWidget::currentChanged, this,
 		&OBSBasicSettings::RestoreAndroidDeferredPage);
+	disconnect(ui->outputMode, &QComboBox::currentIndexChanged, ui->outputModePages,
+		   &QStackedWidget::setCurrentIndex);
 	connect(ui->outputMode, &QComboBox::currentIndexChanged, this, [this](int idx) {
+		if (idx == 1 && ui->outputModePages && ui->advOutputsPage &&
+		    ui->outputModePages->indexOf(ui->advOutputsPage) == -1) {
+			ui->outputModePages->insertWidget(1, ui->advOutputsPage);
+		}
 		if (!loading && idx == 1 && outputPageLoaded) {
 			EnsureAndroidAdvOutputLoaded();
 		}
+		if (ui->outputModePages && idx >= 0 && idx < ui->outputModePages->count()) {
+			ui->outputModePages->setCurrentIndex(idx);
+		}
 	});
+	disconnect(ui->advOutRecType, &QComboBox::currentIndexChanged, ui->stackedWidget,
+		   &QStackedWidget::setCurrentIndex);
 	connect(ui->advOutRecType, &QComboBox::currentIndexChanged, this, [this](int idx) {
+		if (idx == 1 && ui->stackedWidget && ui->advOutRecFFmpegPage &&
+		    ui->stackedWidget->indexOf(ui->advOutRecFFmpegPage) == -1) {
+			ui->stackedWidget->insertWidget(1, ui->advOutRecFFmpegPage);
+		}
 		if (!loading && idx == 1 && advOutputLoaded) {
 			EnsureAndroidAdvFfmpegLoaded();
+		}
+		if (ui->stackedWidget && idx >= 0 && idx < ui->stackedWidget->count()) {
+			ui->stackedWidget->setCurrentIndex(idx);
 		}
 	});
 	disconnect(ui->service, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::on_service_currentIndexChanged);
@@ -1335,6 +1364,16 @@ void OBSBasicSettings::EnsureAndroidAdvFfmpegLoaded()
 	if (advFfmpegLoaded) {
 		return;
 	}
+	const bool prof = AndroidSettingsProfEnabled();
+	const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	if (ui->stackedWidget && ui->advOutRecFFmpegPage &&
+	    ui->stackedWidget->indexOf(ui->advOutRecFFmpegPage) == -1) {
+		ui->stackedWidget->insertWidget(1, ui->advOutRecFFmpegPage);
+	}
+	if (ui->stackedWidget && ui->advOutRecType && ui->advOutRecType->currentIndex() == 1 &&
+	    ui->stackedWidget->count() > 1) {
+		ui->stackedWidget->setCurrentIndex(1);
+	}
 	const bool prevLoading = loading;
 	loading = true;
 	if (!ffmpegFormatsLoaded) {
@@ -1344,12 +1383,27 @@ void OBSBasicSettings::EnsureAndroidAdvFfmpegLoaded()
 	advFfmpegLoaded = true;
 	LoadAdvOutputFFmpegSettings();
 	loading = prevLoading;
+	if (prof) {
+		const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+					     std::chrono::steady_clock::now() - t0)
+					     .count();
+		__android_log_print(ANDROID_LOG_INFO, "OBS-settings-prof", "sub=adv_ffmpeg load_us=%lld", us);
+	}
 }
 
 void OBSBasicSettings::EnsureAndroidAdvOutputLoaded()
 {
 	if (advOutputLoaded) {
 		return;
+	}
+	const bool prof = AndroidSettingsProfEnabled();
+	const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	if (ui->outputModePages && ui->advOutputsPage && ui->outputModePages->indexOf(ui->advOutputsPage) == -1) {
+		ui->outputModePages->insertWidget(1, ui->advOutputsPage);
+	}
+	if (ui->outputModePages && ui->outputMode && ui->outputMode->currentIndex() == 1 &&
+	    ui->outputModePages->count() > 1) {
+		ui->outputModePages->setCurrentIndex(1);
 	}
 	const bool prevLoading = loading;
 	loading = true;
@@ -1392,6 +1446,13 @@ void OBSBasicSettings::EnsureAndroidAdvOutputLoaded()
 	UpdateStreamDelayEstimate();
 	AdvReplayBufferChanged();
 	UpdateAutomaticReplayBufferCheckboxes();
+	if (prof) {
+		const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+					     std::chrono::steady_clock::now() - t0)
+					     .count();
+		__android_log_print(ANDROID_LOG_INFO, "OBS-settings-prof", "sub=adv_output load_us=%lld (ffmpeg=%d)",
+				    us, advFfmpegLoaded ? 1 : 0);
+	}
 }
 
 void OBSBasicSettings::EnsureAndroidOutputLoaded()
