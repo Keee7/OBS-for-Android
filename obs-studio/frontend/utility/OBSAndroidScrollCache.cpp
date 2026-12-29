@@ -50,6 +50,7 @@
 #include <QStandardItemModel>
 #include <QStyle>
 #include <QStyleOption>
+#include <QStyleOptionSlider>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextEdit>
@@ -669,6 +670,8 @@ public:
 	~AndroidScrollCacheController() override
 	{
 		deactivateAndRelease("destroy");
+		detachScrollBar(connectedVBar, vbarConns, vbarFastState, false);
+		detachScrollBar(connectedHBar, hbarConns, hbarFastState, false);
 		detachContentWatchers();
 	}
 
@@ -945,6 +948,37 @@ protected:
 			return false;
 		const QEvent::Type t = event->type();
 
+		if ((connectedVBar && watched == connectedVBar) || (connectedHBar && watched == connectedHBar)) {
+			QScrollBar *bar = (watched == connectedVBar) ? connectedVBar.data() : connectedHBar.data();
+			FastScrollBarState &st = (watched == connectedVBar) ? vbarFastState : hbarFastState;
+			if (t == QEvent::Paint) {
+				if (fastPaintScrollBar(bar, st))
+					return true;
+				return false;
+			}
+			if (t == QEvent::StyleChange || t == QEvent::PaletteChange || t == QEvent::FontChange ||
+			    t == QEvent::DevicePixelRatioChange || t == QEvent::Resize || t == QEvent::Polish) {
+				st.invalidateCache();
+				if ((t == QEvent::StyleChange || t == QEvent::Polish) && active &&
+				    st.opaqueOverridden && bar->isVisible() && bar->isEnabled() &&
+				    !bar->isSliderDown() && bar->maximum() > bar->minimum()) {
+					bar->setAttribute(Qt::WA_OpaquePaintEvent, true);
+				}
+			} else if (t == QEvent::EnabledChange) {
+				st.invalidateCache();
+				if (!bar->isEnabled())
+					restoreFastScrollBar(bar, st, true);
+				else if (active)
+					enableFastScrollBar(bar, st);
+			} else if (t == QEvent::Show) {
+				if (active)
+					enableFastScrollBar(bar, st);
+			} else if (t == QEvent::Hide) {
+				restoreFastScrollBar(bar, st, false);
+			}
+			return false;
+		}
+
 		if (active && t == QEvent::Paint) {
 			if (watched == content && !renderingBand) {
 				stats.contentPaints++;
@@ -1035,6 +1069,11 @@ protected:
 			return false;
 
 		if (watched == viewport || watched == area) {
+			if (t == QEvent::StyleChange || t == QEvent::PaletteChange || t == QEvent::FontChange ||
+			    t == QEvent::DevicePixelRatioChange) {
+				vbarFastState.invalidateCache();
+				hbarFastState.invalidateCache();
+			}
 			if (t == QEvent::Resize || t == QEvent::StyleChange || t == QEvent::PaletteChange ||
 			    t == QEvent::FontChange || t == QEvent::DevicePixelRatioChange || t == QEvent::Hide ||
 			    t == QEvent::Close || t == QEvent::ChildAdded || t == QEvent::ChildRemoved) {
@@ -1237,8 +1276,27 @@ private:
 		qint64 vpPaints = 0;
 		qint64 areaPaints = 0;
 		qint64 areaPaintAreaMax = 0;
+		qint64 fastScrollBarPaints = 0;
 		int lastAbortEventType = -1;
 		void reset() { *this = Stats{}; }
+	};
+
+	struct FastScrollBarState {
+		bool opaqueOverridden = false;
+		bool prevOpaqueAttr = false;
+		bool cacheValid = false;
+		QSize cachedSize;
+		qreal cachedDpr = 0.0;
+		QRect grooveRect;
+		QColor outerBgColor;
+		QColor grooveColor;
+		QColor handleColor;
+		int handleInset = 2;
+		int minHandleLen = 28;
+		qreal grooveRadius = 4.0;
+		qreal handleRadius = 2.0;
+
+		void invalidateCache() { cacheValid = false; }
 	};
 
 	QRect computeContentRect(const QWidget *w) const
@@ -1523,16 +1581,30 @@ private:
 		}
 	}
 
+	void detachScrollBar(QPointer<QScrollBar> &slot, QVector<QMetaObject::Connection> &conns,
+			     FastScrollBarState &st, bool scheduleRepaint)
+	{
+		restoreFastScrollBar(slot, st, scheduleRepaint);
+		st.invalidateCache();
+		for (QMetaObject::Connection &c : conns)
+			QObject::disconnect(c);
+		conns.clear();
+		if (slot)
+			slot->removeEventFilter(this);
+		slot = nullptr;
+	}
+
 	void syncScrollBarConnections()
 	{
 		if (!area)
 			return;
 		QScrollBar *vbar = area->verticalScrollBar();
 		if (vbar != connectedVBar) {
-			QObject::disconnect(vbarConn);
+			detachScrollBar(connectedVBar, vbarConns, vbarFastState, true);
 			connectedVBar = vbar;
 			if (vbar) {
-				vbarConn = connect(vbar, &QScrollBar::valueChanged, this, [this](int val) {
+				vbar->installEventFilter(this);
+				vbarConns.push_back(connect(vbar, &QScrollBar::valueChanged, this, [this](int val) {
 					if (!active)
 						return;
 					if (!validateActiveState()) {
@@ -1548,18 +1620,55 @@ private:
 					lastScrollY = val;
 					if (overlay && overlay->isVisible())
 						overlay->update();
-				});
+				}));
+				vbarConns.push_back(connect(vbar, &QAbstractSlider::sliderPressed, this, [this]() {
+					restoreFastScrollBar(connectedVBar, vbarFastState, true);
+				}));
+				vbarConns.push_back(connect(vbar, &QAbstractSlider::sliderReleased, this, [this]() {
+					if (active)
+						enableFastScrollBar(connectedVBar, vbarFastState);
+				}));
+				vbarConns.push_back(
+					connect(vbar, &QAbstractSlider::rangeChanged, this, [this](int minV, int maxV) {
+						if (!active)
+							return;
+						if (maxV <= minV)
+							restoreFastScrollBar(connectedVBar, vbarFastState, true);
+						else
+							enableFastScrollBar(connectedVBar, vbarFastState);
+					}));
+				if (active)
+					enableFastScrollBar(connectedVBar, vbarFastState);
 			}
 		}
 		QScrollBar *hbar = area->horizontalScrollBar();
 		if (hbar != connectedHBar) {
-			QObject::disconnect(hbarConn);
+			detachScrollBar(connectedHBar, hbarConns, hbarFastState, true);
 			connectedHBar = hbar;
 			if (hbar) {
-				hbarConn = connect(hbar, &QScrollBar::valueChanged, this, [this](int val) {
+				hbar->installEventFilter(this);
+				hbarConns.push_back(connect(hbar, &QScrollBar::valueChanged, this, [this](int val) {
 					if (active && val != 0)
 						deactivateAndRelease("hscroll");
-				});
+				}));
+				hbarConns.push_back(connect(hbar, &QAbstractSlider::sliderPressed, this, [this]() {
+					restoreFastScrollBar(connectedHBar, hbarFastState, true);
+				}));
+				hbarConns.push_back(connect(hbar, &QAbstractSlider::sliderReleased, this, [this]() {
+					if (active)
+						enableFastScrollBar(connectedHBar, hbarFastState);
+				}));
+				hbarConns.push_back(
+					connect(hbar, &QAbstractSlider::rangeChanged, this, [this](int minV, int maxV) {
+						if (!active)
+							return;
+						if (maxV <= minV)
+							restoreFastScrollBar(connectedHBar, hbarFastState, true);
+						else
+							enableFastScrollBar(connectedHBar, hbarFastState);
+					}));
+				if (active)
+					enableFastScrollBar(connectedHBar, hbarFastState);
 			}
 		}
 	}
@@ -1777,10 +1886,11 @@ private:
 		}
 		const qint64 framePeriodUs = static_cast<qint64>(std::llround(1000000.0 / hz));
 		// Reserve time for BackingStore beginPaint + RHI texture upload/swap + scheduling margin.
-		// Keep minReserveUs <= maxReserveUs even on >184Hz displays.
-		const qint64 maxReserveUs = std::max<qint64>(1200, (framePeriodUs * 48) / 100);
-		const qint64 minReserveUs = std::min<qint64>(2600, maxReserveUs);
-		const qint64 reserveUs = std::clamp<qint64>(3800, minReserveUs, maxReserveUs);
+		// With fast opaque QScrollBar painting (~25us vs ~1100us + ancestor repaints), 2.7ms
+		// reserve leaves ~5.6ms at 120Hz so lookahead prerender succeeds instead of stalling later.
+		const qint64 maxReserveUs = std::max<qint64>(1200, (framePeriodUs * 36) / 100);
+		const qint64 minReserveUs = std::min<qint64>(2000, maxReserveUs);
+		const qint64 reserveUs = std::clamp<qint64>(2700, minReserveUs, maxReserveUs);
 		return std::max<qint64>(1500, framePeriodUs - reserveUs);
 	}
 
@@ -1831,6 +1941,258 @@ private:
 				return c;
 		}
 		return QColor(0x27, 0x2a, 0x33);
+	}
+
+	QColor resolvedScrollBarOuterBgColor(const QScrollBar *bar) const
+	{
+		if (bar) {
+			for (const QWidget *p = bar->parentWidget(); p; p = p->parentWidget()) {
+				const QColor c = p->palette().color(p->backgroundRole());
+				if (c.isValid() && c.alpha() == 255)
+					return c;
+				if (p == area)
+					break;
+			}
+		}
+		return resolvedBackgroundColor();
+	}
+
+	void enableFastScrollBar(QScrollBar *bar, FastScrollBarState &st)
+	{
+		if (!bar || !active || !bar->isVisible() || !bar->isEnabled() || bar->isSliderDown() ||
+		    bar->maximum() <= bar->minimum())
+			return;
+		if (!st.opaqueOverridden) {
+			st.prevOpaqueAttr = bar->testAttribute(Qt::WA_OpaquePaintEvent);
+			st.opaqueOverridden = true;
+			bar->setAttribute(Qt::WA_OpaquePaintEvent, true);
+		}
+	}
+
+	void restoreFastScrollBar(QScrollBar *bar, FastScrollBarState &st, bool scheduleRepaint)
+	{
+		if (!st.opaqueOverridden)
+			return;
+		st.opaqueOverridden = false;
+		if (bar) {
+			bar->setAttribute(Qt::WA_OpaquePaintEvent, st.prevOpaqueAttr);
+			if (scheduleRepaint && bar->isVisible())
+				bar->update();
+		}
+	}
+
+	bool ensureScrollBarCache(QScrollBar *bar, FastScrollBarState &st)
+	{
+		if (!bar)
+			return false;
+		const QSize sz = bar->size();
+		if (sz.isEmpty())
+			return false;
+		const qreal dpr = std::max(bar->devicePixelRatioF(), 1.0);
+		if (st.cacheValid && st.cachedSize == sz && qFuzzyCompare(st.cachedDpr, dpr))
+			return true;
+
+		QStyle *style = bar->style();
+		if (!style)
+			return false;
+
+		QStyleOptionSlider opt;
+		opt.initFrom(bar);
+		opt.orientation = bar->orientation();
+		opt.minimum = bar->minimum();
+		opt.maximum = bar->maximum();
+		opt.sliderPosition = bar->sliderPosition();
+		opt.sliderValue = bar->value();
+		opt.singleStep = bar->singleStep();
+		opt.pageStep = bar->pageStep();
+		opt.upsideDown = bar->invertedAppearance();
+		opt.subControls = QStyle::SC_All;
+		opt.activeSubControls = QStyle::SC_None;
+		if (opt.orientation == Qt::Horizontal)
+			opt.state |= QStyle::State_Horizontal;
+
+		const QRect barRect = bar->rect();
+		QRect grooveRect = style->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarGroove, bar);
+		grooveRect = grooveRect.intersected(barRect);
+		if (grooveRect.isEmpty())
+			grooveRect = barRect;
+
+		QRect sliderRect = style->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSlider, bar);
+		sliderRect = sliderRect.intersected(grooveRect);
+
+		const QColor outerBg = resolvedScrollBarOuterBgColor(bar);
+		QColor grooveColor;
+		QColor handleColor;
+
+		// Sample the active QStyle/QSS once into a small 1x image so groove and handle colors
+		// match any OBS theme (Yami Dark/Light/Acri/Rachni/Classic/System) accurately.
+		const qint64 areaPx = static_cast<qint64>(sz.width()) * static_cast<qint64>(sz.height());
+		if (areaPx > 0 && areaPx <= 65536) {
+			QImage sample(sz, QImage::Format_ARGB32_Premultiplied);
+			if (!sample.isNull()) {
+				sample.fill(outerBg);
+				QPointer<AndroidScrollCacheController> self(this);
+				QPointer<QScrollBar> safeBar(bar);
+				samplingScrollBar = true;
+				{
+					QPainter sp(&sample);
+					style->drawComplexControl(QStyle::CC_ScrollBar, &opt, &sp, bar);
+				}
+				if (!self)
+					return false;
+				samplingScrollBar = false;
+				if (!safeBar || !active)
+					return false;
+
+				if (!sliderRect.isEmpty() && sample.rect().contains(sliderRect.center())) {
+					const QColor c = sample.pixelColor(sliderRect.center());
+					if (c.isValid() && c.alpha() == 255)
+						handleColor = c;
+				}
+
+				QPoint grooveSamplePt(-1, -1);
+				if (bar->orientation() == Qt::Vertical) {
+					if (!sliderRect.isEmpty() && grooveRect.bottom() - sliderRect.bottom() >= 4) {
+						grooveSamplePt = QPoint(grooveRect.center().x(),
+									(sliderRect.bottom() + grooveRect.bottom()) / 2);
+					} else if (!sliderRect.isEmpty() && sliderRect.top() - grooveRect.top() >= 4) {
+						grooveSamplePt = QPoint(grooveRect.center().x(),
+									(grooveRect.top() + sliderRect.top()) / 2);
+					} else {
+						grooveSamplePt = QPoint(grooveRect.center().x(), grooveRect.top() + 1);
+					}
+				} else {
+					if (!sliderRect.isEmpty() && grooveRect.right() - sliderRect.right() >= 4) {
+						grooveSamplePt = QPoint((sliderRect.right() + grooveRect.right()) / 2,
+									grooveRect.center().y());
+					} else if (!sliderRect.isEmpty() && sliderRect.left() - grooveRect.left() >= 4) {
+						grooveSamplePt = QPoint((grooveRect.left() + sliderRect.left()) / 2,
+									grooveRect.center().y());
+					} else {
+						grooveSamplePt = QPoint(grooveRect.left() + 1, grooveRect.center().y());
+					}
+				}
+				if (sample.rect().contains(grooveSamplePt)) {
+					const QColor c = sample.pixelColor(grooveSamplePt);
+					if (c.isValid() && c.alpha() == 255)
+						grooveColor = c;
+				}
+			}
+		}
+
+		if (!grooveColor.isValid() || grooveColor.alpha() < 255)
+			grooveColor = outerBg;
+
+		if (!handleColor.isValid() || handleColor.alpha() < 255 || handleColor == grooveColor) {
+			const QColor palMid = bar->palette().color(QPalette::Midlight);
+			const QColor palBtn = bar->palette().color(QPalette::Button);
+			if (palMid.isValid() && palMid.alpha() == 255 && palMid != grooveColor)
+				handleColor = palMid;
+			else if (palBtn.isValid() && palBtn.alpha() == 255 && palBtn != grooveColor)
+				handleColor = palBtn;
+			else
+				handleColor = (grooveColor.lightness() < 128) ? grooveColor.lighter(155)
+									      : grooveColor.darker(135);
+		}
+
+		const bool vertical = (bar->orientation() == Qt::Vertical);
+		int insetCross = 2;
+		if (!sliderRect.isEmpty()) {
+			const int d0 = vertical ? (sliderRect.left() - grooveRect.left())
+						: (sliderRect.top() - grooveRect.top());
+			const int d1 = vertical ? (grooveRect.right() - sliderRect.right())
+						: (grooveRect.bottom() - sliderRect.bottom());
+			insetCross = std::clamp(std::min(d0, d1), 0, 4);
+		}
+		const int crossDim = vertical ? grooveRect.width() : grooveRect.height();
+		if (crossDim - 2 * insetCross < 4)
+			insetCross = std::max(0, (crossDim - 4) / 2);
+
+		const int styleMinLen = style->pixelMetric(QStyle::PM_ScrollBarSliderMin, &opt, bar);
+		const int minLen = std::clamp(styleMinLen > 0 ? styleMinLen : 28, 24, 48);
+
+		st.cachedSize = sz;
+		st.cachedDpr = dpr;
+		st.grooveRect = grooveRect;
+		st.outerBgColor = outerBg;
+		st.grooveColor = grooveColor;
+		st.handleColor = handleColor;
+		st.handleInset = insetCross;
+		st.minHandleLen = minLen;
+		st.grooveRadius = std::min(4.0, std::min(grooveRect.width(), grooveRect.height()) * 0.5);
+		st.handleRadius = std::min(3.0, std::max(1.0, (crossDim - 2 * insetCross) * 0.5));
+		st.cacheValid = true;
+		return true;
+	}
+
+	bool fastPaintScrollBar(QScrollBar *bar, FastScrollBarState &st)
+	{
+		if (!bar || !active || activating || renderingBand || samplingScrollBar)
+			return false;
+		if (!bar->isEnabled() || bar->isSliderDown())
+			return false;
+		const int minVal = bar->minimum();
+		const int maxVal = bar->maximum();
+		const int range = maxVal - minVal;
+		if (range <= 0)
+			return false;
+
+		if (!ensureScrollBarCache(bar, st))
+			return false;
+
+		const int pageStep = std::max(1, bar->pageStep());
+		const bool vertical = (bar->orientation() == Qt::Vertical);
+		const int grooveLen = vertical ? st.grooveRect.height() : st.grooveRect.width();
+		const int inset = st.handleInset;
+		const int usableLen = std::max(1, grooveLen - 2 * inset);
+		const qint64 totalSpan = static_cast<qint64>(range) + static_cast<qint64>(pageStep);
+		int handleLen = static_cast<int>((static_cast<qint64>(usableLen) * pageStep) / totalSpan);
+		handleLen = std::clamp(handleLen, std::min(st.minHandleLen, usableLen), usableLen);
+		const int travel = std::max(0, usableLen - handleLen);
+		const int clampedVal = std::clamp(bar->value(), minVal, maxVal);
+		const int rawOffset = static_cast<int>((static_cast<qint64>(clampedVal - minVal) * travel) / range);
+		const int offset = bar->invertedAppearance() ? (travel - rawOffset) : rawOffset;
+
+		QRectF handleRect;
+		if (vertical) {
+			const int x = st.grooveRect.left() + inset;
+			const int w = std::max(2, st.grooveRect.width() - 2 * inset);
+			const int y = st.grooveRect.top() + inset + offset;
+			handleRect = QRectF(x, y, w, handleLen);
+		} else {
+			const int y = st.grooveRect.top() + inset;
+			const int h = std::max(2, st.grooveRect.height() - 2 * inset);
+			const int x = st.grooveRect.left() + inset + offset;
+			handleRect = QRectF(x, y, handleLen, h);
+		}
+
+		QPainter painter(bar);
+		if (!painter.isActive())
+			return false;
+
+		const QRect barRect = bar->rect();
+		painter.setCompositionMode(QPainter::CompositionMode_Source);
+		painter.fillRect(barRect, st.outerBgColor);
+
+		painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+		painter.setPen(Qt::NoPen);
+		if (st.grooveColor != st.outerBgColor) {
+			if (st.grooveRadius > 0.5) {
+				painter.setRenderHint(QPainter::Antialiasing, true);
+				painter.setBrush(st.grooveColor);
+				painter.drawRoundedRect(QRectF(st.grooveRect), st.grooveRadius, st.grooveRadius);
+			} else {
+				painter.fillRect(st.grooveRect, st.grooveColor);
+			}
+		}
+
+		painter.setRenderHint(QPainter::Antialiasing, true);
+		painter.setBrush(st.handleColor);
+		painter.drawRoundedRect(handleRect, st.handleRadius, st.handleRadius);
+
+		if (scrollCacheDiagEnabled())
+			stats.fastScrollBarPaints++;
+		return true;
 	}
 
 	bool validateActiveState(const char **rejectReason = nullptr, const char **rejectClass = nullptr,
@@ -1948,6 +2310,8 @@ private:
 		overlay->setAttribute(Qt::WA_StyledBackground, false);
 		overlay->setAttribute(Qt::WA_OpaquePaintEvent, true);
 		overlay->setAttribute(Qt::WA_NoSystemBackground, true);
+		enableFastScrollBar(connectedVBar, vbarFastState);
+		enableFastScrollBar(connectedHBar, hbarFastState);
 		stationaryCheckTimer.start();
 		overlay->update();
 	}
@@ -1963,6 +2327,8 @@ private:
 		pendingOnscreenDirtyBands.clear();
 		if (overlay && overlay->isVisible())
 			overlay->hide();
+		restoreFastScrollBar(connectedVBar, vbarFastState, wasActive);
+		restoreFastScrollBar(connectedHBar, hbarFastState, wasActive);
 		clearTilesAndPool();
 		lastScrollY = -1;
 		if (wasActive && scrollCacheDiagEnabled()) {
@@ -1980,7 +2346,7 @@ private:
 					"ScrollCache %s: frames=%lld hits=%lld rendered=%lld prerender=%lld "
 					"strips=%lld(max=%lld) pre_skip=%lld pool_hit=%lld inval=%lld abort=%lld "
 					"max_tiles=%lld max_kb=%lld paint_us[avg=%lld max=%lld] blit_us[avg=%lld max=%lld] "
-					"tile_us[avg=%lld max=%lld band=%d pre=%d] extra_paints[content=%lld vp=%lld area=%lld maxpx=%lld]",
+					"tile_us[avg=%lld max=%lld band=%d pre=%d] extra_paints[content=%lld vp=%lld area=%lld maxpx=%lld] sb_fast=%lld",
 					reason, static_cast<long long>(n), static_cast<long long>(stats.cacheHits),
 					static_cast<long long>(stats.tilesRendered),
 					static_cast<long long>(stats.tilesPrerendered),
@@ -2002,7 +2368,8 @@ private:
 					static_cast<long long>(stats.contentPaints),
 					static_cast<long long>(stats.vpPaints),
 					static_cast<long long>(stats.areaPaints),
-					static_cast<long long>(stats.areaPaintAreaMax));
+					static_cast<long long>(stats.areaPaintAreaMax),
+					static_cast<long long>(stats.fastScrollBarPaints));
 			}
 		}
 		stats.reset();
@@ -2227,8 +2594,10 @@ private:
 	QPointer<ScrollCacheOverlay> overlay;
 	QPointer<QScrollBar> connectedVBar;
 	QPointer<QScrollBar> connectedHBar;
-	QMetaObject::Connection vbarConn;
-	QMetaObject::Connection hbarConn;
+	QVector<QMetaObject::Connection> vbarConns;
+	QVector<QMetaObject::Connection> hbarConns;
+	FastScrollBarState vbarFastState;
+	FastScrollBarState hbarFastState;
 	QTimer stationaryCheckTimer;
 	QHash<int, QImage> tiles;
 	QHash<int, quint64> tileFingerprints;
@@ -2246,6 +2615,7 @@ private:
 	bool active = false;
 	bool activating = false;
 	bool renderingBand = false;
+	bool samplingScrollBar = false;
 	bool fingerprinting = false;
 	bool deferredUpdateScheduled = false;
 	bool eligibilityChecked = false;

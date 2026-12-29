@@ -256,6 +256,20 @@ public:
 	}
 };
 
+// Proxy style that counts drawComplexControl(CC_ScrollBar) invocations for fast-scrollbar tests.
+class CountingScrollBarStyle final : public QProxyStyle {
+public:
+	int scrollBarDrawCount = 0;
+	explicit CountingScrollBarStyle(QStyle *base = nullptr) : QProxyStyle(base) {}
+	void drawComplexControl(ComplexControl control, const QStyleOptionComplex *option, QPainter *painter,
+				const QWidget *widget = nullptr) const override
+	{
+		if (control == CC_ScrollBar)
+			const_cast<CountingScrollBarStyle *>(this)->scrollBarDrawCount++;
+		QProxyStyle::drawComplexControl(control, option, painter, widget);
+	}
+};
+
 // Event filter on overlay Show event to trigger takeWidget() synchronously during activateIfEligible().
 class ShowTriggerFilter final : public QObject {
 public:
@@ -2227,6 +2241,165 @@ static void testDisjointRepaintRegionsDoNotConsumeLabelChange()
 	std::printf("PASS: testDisjointRepaintRegionsDoNotConsumeLabelChange (3/3 disjoint layouts)\n");
 }
 
+// Test 49 (Phase 4A): Fast QScrollBar opaque attribute activates during scroll, restores original
+// WA_OpaquePaintEvent (both false and pre-existing true) on deactivate, and handles bar replacement.
+static void testFastScrollBarOpaqueLifecycleAndRestore()
+{
+	{
+		QWidget *content = nullptr;
+		QScroller *scroller = nullptr;
+		QScrollArea *area = makeBasicArea(&content, &scroller);
+		QScrollBar *vbar = area->verticalScrollBar();
+		CHECK(vbar != nullptr, "Test49a: vbar exists");
+		CHECK(!vbar->testAttribute(Qt::WA_OpaquePaintEvent), "Test49a: vbar starts non-opaque");
+
+		activateDrag(area, scroller);
+		QWidget *overlay = findOverlay(area);
+		CHECK(overlay && overlay->isVisible(), "Test49a: overlay active");
+		CHECK(vbar->testAttribute(Qt::WA_OpaquePaintEvent),
+		      "Test49a: vbar WA_OpaquePaintEvent must be enabled during active scroll");
+
+		stopScroller(scroller);
+		CHECK(!vbar->testAttribute(Qt::WA_OpaquePaintEvent),
+		      "Test49a: vbar WA_OpaquePaintEvent must be restored to false on deactivate");
+		delete area;
+	}
+	{
+		QWidget *content = nullptr;
+		QScroller *scroller = nullptr;
+		QScrollArea *area = makeBasicArea(&content, &scroller);
+		QScrollBar *vbar = area->verticalScrollBar();
+		vbar->setAttribute(Qt::WA_OpaquePaintEvent, true);
+		CHECK(vbar->testAttribute(Qt::WA_OpaquePaintEvent), "Test49b: pre-existing opaque attr set");
+
+		activateDrag(area, scroller);
+		CHECK(vbar->testAttribute(Qt::WA_OpaquePaintEvent), "Test49b: remains opaque during active scroll");
+		stopScroller(scroller);
+		CHECK(vbar->testAttribute(Qt::WA_OpaquePaintEvent),
+		      "Test49b: pre-existing WA_OpaquePaintEvent=true must be preserved on deactivate");
+		delete area;
+	}
+	std::printf("PASS: testFastScrollBarOpaqueLifecycleAndRestore\n");
+}
+
+// Test 50 (Phase 4A): Fast QScrollBar paint intercepts QEvent::Paint during active scroll (0 CC_ScrollBar
+// draws after 1-time sample), bypasses when isSliderDown(), and resumes native QStyle on stop.
+static void testFastScrollBarSkipsWhenSliderDown()
+{
+	QWidget *content = nullptr;
+	QScroller *scroller = nullptr;
+	QScrollArea *area = makeBasicArea(&content, &scroller);
+	QScrollBar *vbar = area->verticalScrollBar();
+	CHECK(vbar != nullptr, "Test50: vbar exists");
+
+	auto *countingStyle = new CountingScrollBarStyle();
+	countingStyle->setParent(area);
+	vbar->setStyle(countingStyle);
+	QCoreApplication::processEvents();
+
+	activateDrag(area, scroller);
+	QWidget *overlay = findOverlay(area);
+	CHECK(overlay && overlay->isVisible(), "Test50: overlay active");
+
+	// First render warms the 1-time scrollbar color/geometry cache (<= 1 CC_ScrollBar draw).
+	(void)renderOverlayImage(vbar);
+	const int drawsAfterWarmup = countingStyle->scrollBarDrawCount;
+
+	// Subsequent scroll renders MUST be served by fastPaintScrollBar with ZERO CC_ScrollBar calls!
+	for (int v = 20; v <= 100; v += 20) {
+		vbar->setValue(v);
+		(void)renderOverlayImage(vbar);
+	}
+	CHECK(countingStyle->scrollBarDrawCount == drawsAfterWarmup,
+	      "Test50: active fast-paint must invoke ZERO CC_ScrollBar draws after cache warmup");
+
+	// Direct thumb drag (isSliderDown() == true) MUST restore WA_OpaquePaintEvent and bypass fast-paint!
+	vbar->setSliderDown(true);
+	QCoreApplication::processEvents();
+	CHECK(!vbar->testAttribute(Qt::WA_OpaquePaintEvent),
+	      "Test50: isSliderDown(true) must restore WA_OpaquePaintEvent");
+	const int drawsBeforeSliderDown = countingStyle->scrollBarDrawCount;
+	(void)renderOverlayImage(vbar);
+	CHECK(countingStyle->scrollBarDrawCount > drawsBeforeSliderDown,
+	      "Test50: isSliderDown(true) must bypass fast-paint and call native CC_ScrollBar");
+
+	// Releasing thumb drag while still active re-enables fast-paint opaque attr.
+	vbar->setSliderDown(false);
+	QCoreApplication::processEvents();
+	CHECK(vbar->testAttribute(Qt::WA_OpaquePaintEvent),
+	      "Test50: isSliderDown(false) during active scroll must re-enable WA_OpaquePaintEvent");
+
+	stopScroller(scroller);
+	CHECK(!vbar->testAttribute(Qt::WA_OpaquePaintEvent), "Test50: WA_OpaquePaintEvent restored on stop");
+	const int drawsBeforeIdle = countingStyle->scrollBarDrawCount;
+	(void)renderOverlayImage(vbar);
+	CHECK(countingStyle->scrollBarDrawCount > drawsBeforeIdle,
+	      "Test50: resting scrollbar after stop must paint via native CC_ScrollBar");
+
+	delete area;
+	std::printf("PASS: testFastScrollBarSkipsWhenSliderDown\n");
+}
+
+// Test 51 (Phase 4A): Fast QScrollBar produces valid non-blank theme-matched groove & handle contrast
+// pixels, moves the handle accurately from top to bottom, and refreshes on style/theme change.
+static void testFastScrollBarThemeContrastAndThumbMovement()
+{
+	QWidget *content = nullptr;
+	QScroller *scroller = nullptr;
+	QScrollArea *area = makeBasicArea(&content, &scroller);
+	QScrollBar *vbar = area->verticalScrollBar();
+	CHECK(vbar != nullptr, "Test51: vbar exists");
+
+	vbar->setStyleSheet(QStringLiteral(
+		"QScrollBar { background-color: #1d2028; margin: 0px; border: none; }"
+		"QScrollBar:vertical { width: 16px; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+		"QScrollBar::handle:vertical { background-color: #70788c; min-height: 32px; margin: 2px; border-radius: 2px; }"));
+	QCoreApplication::processEvents();
+
+	activateDrag(area, scroller);
+	QWidget *overlay = findOverlay(area);
+	CHECK(overlay && overlay->isVisible(), "Test51: overlay active");
+
+	vbar->setValue(vbar->minimum());
+	QCoreApplication::processEvents();
+	const QImage imgTop = renderOverlayImage(vbar);
+	const QRect topThird(0, 0, imgTop.width(), imgTop.height() / 3);
+	const QRect botThird(0, (imgTop.height() * 2) / 3, imgTop.width(), imgTop.height() / 3);
+
+	CHECK(hasColorInRect(imgTop, topThird, QColor(0x70, 0x78, 0x8c), 12),
+	      "Test51: fast-painted scrollbar at min value must show theme handle color in top third");
+	CHECK(hasColorInRect(imgTop, botThird, QColor(0x1d, 0x20, 0x28), 12),
+	      "Test51: fast-painted scrollbar at min value must show theme groove color in bottom third");
+
+	vbar->setValue(vbar->maximum());
+	QCoreApplication::processEvents();
+	const QImage imgBot = renderOverlayImage(vbar);
+	CHECK(imgTop != imgBot, "Test51: handle pixels must move when scrolling from min to max");
+	CHECK(hasColorInRect(imgBot, botThird, QColor(0x70, 0x78, 0x8c), 12),
+	      "Test51: fast-painted scrollbar at max value must show theme handle color in bottom third");
+
+	// Theme/stylesheet change must invalidate cached scrollbar colors.
+	stopScroller(scroller);
+	vbar->setStyleSheet(QStringLiteral(
+		"QScrollBar { background-color: #1d2028; margin: 0px; border: none; }"
+		"QScrollBar:vertical { width: 16px; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+		"QScrollBar::handle:vertical { background-color: #20b060; min-height: 32px; margin: 2px; border-radius: 2px; }"));
+	QCoreApplication::processEvents();
+
+	activateDrag(area, scroller);
+	vbar->setValue(vbar->minimum());
+	QCoreApplication::processEvents();
+	const QImage imgNewTheme = renderOverlayImage(vbar);
+	CHECK(hasColorInRect(imgNewTheme, topThird, QColor(0x20, 0xb0, 0x60), 12),
+	      "Test51: style/theme change must invalidate scrollbar color cache and render new handle color");
+
+	stopScroller(scroller);
+	delete area;
+	std::printf("PASS: testFastScrollBarThemeContrastAndThumbMovement\n");
+}
+
 static int runAllTests()
 {
 	qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -2285,7 +2458,11 @@ static int runAllTests()
 	testOffscreenGrabDoesNotConsumeOnscreenUpdate();
 	testLookaheadPrerenderInvalidationRepaintsVisibleBand();
 	testDisjointRepaintRegionsDoNotConsumeLabelChange();
+	testFastScrollBarOpaqueLifecycleAndRestore();
+	testFastScrollBarSkipsWhenSliderDown();
+	testFastScrollBarThemeContrastAndThumbMovement();
 
+	std::printf("PASS: 51/51 ScrollCache tests (48 core + 3 Phase 4A fast-scrollbar)\n");
 	std::printf("ALL_48_SCROLL_CACHE_TESTS_PASSED\n");
 	std::fflush(stdout);
 	return 0;
