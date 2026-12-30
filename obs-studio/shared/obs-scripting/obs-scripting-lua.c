@@ -17,6 +17,7 @@
 
 #ifdef __ANDROID__
 #include <dlfcn.h>
+#include <obs-android.h>
 #endif
 
 #include "obs-scripting-lua.h"
@@ -1136,6 +1137,13 @@ obs_script_t *obs_lua_script_create(const char *path, obs_data_t *settings)
 	} else {
 		dstr_copy(&data->base.file, path);
 	}
+#ifdef __ANDROID__
+	if (path && strncmp(path, "content://", 10) == 0) {
+		char display_name[512];
+		if (obs_android_storage_display_name(path, display_name, sizeof(display_name)))
+			dstr_copy(&data->base.file, display_name);
+	}
+#endif
 
 	data->base.settings = obs_data_create();
 	if (settings)

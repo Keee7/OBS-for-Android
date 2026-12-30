@@ -522,7 +522,8 @@ QString OpenFile(QWidget *parent, QString title, QString path, QString extension
 	if (pickRes == AndroidPrivatePickResult::Cancelled)
 		return QString();
 	const QUrl startUrl = (pickRes == AndroidPrivatePickResult::FallbackToExternal) ? QUrl() : androidStartUrl(path);
-	const QUrl file = QFileDialog::getOpenFileUrl(parent, title, startUrl, extensions);
+	const QUrl file =
+		QFileDialog::getOpenFileUrl(parent, title, startUrl, androidSafOpenFileFilter(extensions));
 	return androidUrlToPath(file);
 #else
 	QString file = QFileDialog::getOpenFileName(parent, title, path, extensions);
@@ -542,7 +543,8 @@ QStringList OpenFiles(QWidget *parent, QString title, QString path, QString exte
 	if (pickRes == AndroidPrivatePickResult::Cancelled)
 		return {};
 	const QUrl startUrl = (pickRes == AndroidPrivatePickResult::FallbackToExternal) ? QUrl() : androidStartUrl(path);
-	const QList<QUrl> urls = QFileDialog::getOpenFileUrls(parent, title, startUrl, extensions);
+	const QList<QUrl> urls =
+		QFileDialog::getOpenFileUrls(parent, title, startUrl, androidSafOpenFileFilter(extensions));
 	QStringList files;
 	files.reserve(urls.size());
 	for (const QUrl &url : urls) {

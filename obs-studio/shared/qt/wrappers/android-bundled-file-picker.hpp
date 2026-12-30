@@ -23,4 +23,13 @@ AndroidPrivatePickResult androidPickPrivateAssetFiles(QWidget *parent, const QSt
 						      const QString &extensions, bool multiSelect,
 						      QStringList &selectedOut);
 
+// Sanitize Qt name filters for Android SAF (ACTION_OPEN_DOCUMENT).
+// Qt maps extension globs (e.g. *.lua) via QMimeDatabase to MIME types such as
+// text/x-lua that Android DocumentsUI does not recognize, causing matching
+// files to appear greyed out. Keep the filter only when every glob in the
+// initial filter section is a standard media/document extension reliably
+// recognized by Android's MimeTypeMap; otherwise return an empty filter so
+// Android uses wildcard MIME matching.
+QString androidSafOpenFileFilter(const QString &extensions);
+
 #endif

@@ -16,6 +16,9 @@
 ******************************************************************************/
 
 #include <obs.h>
+#ifdef __ANDROID__
+#include <obs-android.h>
+#endif
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
@@ -253,16 +256,25 @@ obs_script_t *obs_script_create(const char *path, obs_data_t *settings)
 		return NULL;
 
 	ext = strrchr(path, '.');
+#ifdef __ANDROID__
+	char display_name[512];
+	if (strncmp(path, "content://", 10) == 0 &&
+	    obs_android_storage_display_name(path, display_name, sizeof(display_name))) {
+		const char *name_ext = strrchr(display_name, '.');
+		if (name_ext)
+			ext = name_ext;
+	}
+#endif
 	if (!ext)
 		return NULL;
 
 #if defined(LUAJIT_FOUND)
-	if (strcmp(ext, ".lua") == 0) {
+	if (astrcmpi(ext, ".lua") == 0) {
 		script = obs_lua_script_create(path, settings);
 	} else
 #endif
 #if defined(Python_FOUND)
-		if (strcmp(ext, ".py") == 0) {
+		if (astrcmpi(ext, ".py") == 0) {
 		script = obs_python_script_create(path, settings);
 	} else
 #endif

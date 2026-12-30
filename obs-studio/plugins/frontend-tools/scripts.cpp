@@ -333,7 +333,10 @@ void ScriptsTool::on_addScripts_clicked()
 	}
 
 	for (const QString &file : files) {
-		lastBrowsedDir = QFileInfo(file).absolutePath().toUtf8().constData();
+#ifdef __ANDROID__
+		if (!file.startsWith(QLatin1String("content://")))
+#endif
+			lastBrowsedDir = QFileInfo(file).absolutePath().toUtf8().constData();
 
 		QByteArray pathBytes = file.toUtf8();
 		const char *path = pathBytes.constData();

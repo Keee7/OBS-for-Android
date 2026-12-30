@@ -571,6 +571,19 @@ bool obs_android_storage_list(const char *uri, obs_android_storage_entry_cb cb, 
 	return storage_list ? storage_list(uri, cb, opaque) : false;
 }
 
+static bool (*storage_display_name)(const char *, char *, size_t);
+void obs_android_set_storage_display_name(bool (*get_display_name)(const char *, char *, size_t))
+{
+	storage_display_name = get_display_name;
+}
+bool obs_android_storage_display_name(const char *uri, char *buf, size_t size)
+{
+	if (!buf || size == 0)
+		return false;
+	buf[0] = '\0';
+	return storage_display_name ? storage_display_name(uri, buf, size) : false;
+}
+
 static bool (*replay_storage_create)(const char *, const char *, char **);
 static bool (*replay_storage_finish)(const char *, bool);
 

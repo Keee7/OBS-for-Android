@@ -243,4 +243,44 @@ AndroidPrivatePickResult androidPickPrivateAssetFiles(QWidget *parent, const QSt
 	return result;
 }
 
+QString androidSafOpenFileFilter(const QString &extensions)
+{
+	const QString trimmed = extensions.trimmed();
+	if (trimmed.isEmpty())
+		return {};
+
+	const int sep = trimmed.indexOf(QLatin1String(";;"));
+	const QString firstFilter = (sep >= 0) ? trimmed.left(sep) : trimmed;
+
+	static const QRegularExpression parenRe(QStringLiteral(R"(\(([^)]*)\))"));
+	auto it = parenRe.globalMatch(firstFilter);
+	bool sawToken = false;
+	while (it.hasNext()) {
+		const QString inside = it.next().captured(1);
+		const QStringList tokens =
+			inside.split(QRegularExpression(QStringLiteral(R"([\s;]+)")), Qt::SkipEmptyParts);
+		for (const QString &tok : tokens) {
+			sawToken = true;
+			if (tok == QLatin1String("*") || tok == QLatin1String("*.*"))
+				return {};
+			if (!tok.startsWith(QLatin1String("*.")))
+				return {};
+			const QString ext = tok.mid(2).toLower();
+			static const QStringList kReliableAndroidSafExts = {
+				QStringLiteral("bmp"),  QStringLiteral("gif"),  QStringLiteral("jpeg"),
+				QStringLiteral("jpg"),  QStringLiteral("png"),  QStringLiteral("webp"),
+				QStringLiteral("3gp"),  QStringLiteral("avi"),  QStringLiteral("m4v"),
+				QStringLiteral("mkv"),  QStringLiteral("mov"),  QStringLiteral("mp4"),
+				QStringLiteral("webm"), QStringLiteral("aac"),  QStringLiteral("flac"),
+				QStringLiteral("m4a"),  QStringLiteral("mp3"),  QStringLiteral("ogg"),
+				QStringLiteral("wav"),  QStringLiteral("pdf"),
+			};
+			if (!kReliableAndroidSafExts.contains(ext))
+				return {};
+		}
+	}
+
+	return sawToken ? extensions : QString();
+}
+
 #endif

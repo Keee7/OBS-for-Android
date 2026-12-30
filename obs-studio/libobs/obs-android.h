@@ -236,6 +236,8 @@ EXPORT int obs_android_storage_open(const char *uri, const char *mode);
 typedef void (*obs_android_storage_entry_cb)(const char *display_name, const char *uri, void *opaque);
 EXPORT void obs_android_set_storage_list(bool (*list_dir)(const char *, obs_android_storage_entry_cb, void *));
 EXPORT bool obs_android_storage_list(const char *uri, obs_android_storage_entry_cb cb, void *opaque);
+EXPORT void obs_android_set_storage_display_name(bool (*get_display_name)(const char *, char *, size_t));
+EXPORT bool obs_android_storage_display_name(const char *uri, char *buf, size_t size);
 /* create returns true with a NULL URI for ordinary filesystem directories.
  * Otherwise the caller owns the URI (bfree) and must publish or discard it. */
 EXPORT void obs_android_set_replay_storage(bool (*create)(const char *, const char *, char **),

@@ -17,6 +17,9 @@
 #include <obs-android.h>
 #include <utility/AndroidJniContext.hpp>
 
+#include <algorithm>
+#include <cstring>
+
 static constexpr auto storageClass = "com/obsproject/studio/ObsStorageHost";
 
 static int openDocument(const char *path, const char *mode)
@@ -174,10 +177,25 @@ bool obsAndroidStorageDocumentInfo(const QString &uri, QString *displayName, QSt
 	return true;
 }
 
+static bool getDocumentDisplayName(const char *uri, char *buf, size_t size)
+{
+	if (!uri || !*uri || !buf || size == 0)
+		return false;
+	QString displayName;
+	if (!obsAndroidStorageDocumentInfo(QString::fromUtf8(uri), &displayName, nullptr) || displayName.isEmpty())
+		return false;
+	const QByteArray utf8 = displayName.toUtf8();
+	const size_t n = std::min(static_cast<size_t>(utf8.size()), size - 1);
+	memcpy(buf, utf8.constData(), n);
+	buf[n] = '\0';
+	return n > 0;
+}
+
 void obsAndroidStorageInit()
 {
 	obs_android_set_storage_open(openDocument);
 	obs_android_set_storage_list(listDirectory);
+	obs_android_set_storage_display_name(getDocumentDisplayName);
 	obs_android_set_replay_storage(createReplayDocument, finishReplayDocument);
 }
 
