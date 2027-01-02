@@ -674,6 +674,7 @@ struct gs_texture {
 	bool is_dummy;
 	bool gen_mipmaps;
 
+	GLint srgb_decode;
 	gs_samplerstate_t *cur_sampler;
 	struct fbo_info *fbo;
 };

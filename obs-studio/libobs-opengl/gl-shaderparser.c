@@ -746,16 +746,20 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 				   "precision highp sampler3D;\n"
 				   "precision highp samplerCube;\n\n");
 	dstr_cat(&glsp->gl_string, "const bool obs_glsl_compile = true;\n\n");
-	/* ES 上边框寻址降级为 GL_CLAMP_TO_EDGE，越界会取到
-	 * 边缘像素而不是透明黑，这里用边界判定补回来。另外 ES 禁止 ivec2→vec2、int→float
-	 * 的隐式转换，写法必须逐处显式化。 */
+	/* ES 上边框寻址降级为 GL_CLAMP_TO_EDGE，越界会取到边缘像素而不是透明黑，这里用
+	 * 边界判定补回来；另外 ES 禁止 ivec2→vec2、int→float 的隐式转换，写法必须逐处显式化。
+	 * 必须走 textureLod 而不能用 texelFetch：按 GL_EXT_texture_sRGB_decode 规范，
+	 * texelFetch 会忽略 GL_SKIP_DECODE_EXT 并强制对 GL_SRGB8_ALPHA8 做 sRGB→线性解码，
+	 * 导致 format_conversion（NV12/I420 的 PS_Y、I444 的 PS_Y/PS_U/PS_V）、area/bicubic/
+	 * lanczos 缩放与 deinterlace 等走 image.Load() 的非 sRGB 采样路径产生二次 sRGB 变暗。 */
 	dstr_cat(&glsp->gl_string, "vec4 obs_load_2d(sampler2D s, ivec3 p_lod)\n");
 	dstr_cat(&glsp->gl_string, "{\n");
 	dstr_cat(&glsp->gl_string, "\tint lod = p_lod.z;\n");
 	dstr_cat(&glsp->gl_string, "\tivec2 size = textureSize(s, lod);\n");
 	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xy, ivec2(0))) || any(greaterThanEqual(p_lod.xy, size)))\n");
 	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
-	dstr_cat(&glsp->gl_string, "\treturn texelFetch(s, p_lod.xy, lod);\n");
+	dstr_cat(&glsp->gl_string, "\tvec2 p = (vec2(p_lod.xy) + 0.5) / vec2(size);\n");
+	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
 	dstr_cat(&glsp->gl_string, "}\n\n");
 	dstr_cat(&glsp->gl_string, "vec4 obs_load_3d(sampler3D s, ivec4 p_lod)\n");
 	dstr_cat(&glsp->gl_string, "{\n");
@@ -763,7 +767,8 @@ static bool gl_shader_buildstring(struct gl_shader_parser *glsp)
 	dstr_cat(&glsp->gl_string, "\tivec3 size = textureSize(s, lod);\n");
 	dstr_cat(&glsp->gl_string, "\tif (any(lessThan(p_lod.xyz, ivec3(0))) || any(greaterThanEqual(p_lod.xyz, size)))\n");
 	dstr_cat(&glsp->gl_string, "\t\treturn vec4(0.0);\n");
-	dstr_cat(&glsp->gl_string, "\treturn texelFetch(s, p_lod.xyz, lod);\n");
+	dstr_cat(&glsp->gl_string, "\tvec3 p = (vec3(p_lod.xyz) + 0.5) / vec3(size);\n");
+	dstr_cat(&glsp->gl_string, "\treturn textureLod(s, p, float(lod));\n");
 	dstr_cat(&glsp->gl_string, "}\n\n");
 #else
 	dstr_copy(&glsp->gl_string, "#version 330\n\n");

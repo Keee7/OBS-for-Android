@@ -352,6 +352,14 @@ int device_create(gs_device_t **p_device, uint32_t adapter)
 	     glVersion, glShadingLanguage);
 
 	gl_enable(GL_CULL_FACE);
+#if defined(__ANDROID__)
+	/* GL_EXT_sRGB_write_control initializes GL_FRAMEBUFFER_SRGB_EXT to GL_TRUE on
+	 * OpenGL ES (opposite of desktop GL's default GL_FALSE). Match desktop GL's
+	 * default disabled state so save/restore pairs and unguarded sRGB draws never
+	 * double-encode when no scaling pass clears it first. */
+	if (GLAD_GL_EXT_sRGB_write_control)
+		gl_disable(GL_FRAMEBUFFER_SRGB);
+#endif
 	gl_gen_vertex_arrays(1, &device->empty_vao);
 
 	struct gs_sampler_info raw_load_info;
@@ -573,8 +581,13 @@ static bool load_texture_sampler(gs_texture_t *tex, gs_samplerstate_t *ss)
 	samplerstate_addref(ss);
 
 	min_filter = ss->min_filter;
+#if defined(__ANDROID__)
+	if (gs_texture_is_rect(tex) || tex->levels == 1)
+		strip_mipmap_filter(&min_filter);
+#else
 	if (gs_texture_is_rect(tex))
 		strip_mipmap_filter(&min_filter);
+#endif
 
 	if (!gl_tex_param_i(tex->gl_target, GL_TEXTURE_MIN_FILTER, min_filter))
 		success = false;
@@ -629,8 +642,18 @@ static void device_load_texture_internal(gs_device_t *device, gs_texture_t *tex,
 	if (!device->cur_pixel_shader)
 		goto fail;
 
-	if (cur_tex == tex)
+	if (cur_tex == tex) {
+		if (!tex || tex->srgb_decode == decode)
+			return;
+		if (!gl_active_texture(GL_TEXTURE0 + unit))
+			goto fail;
+		if (!gl_bind_texture(tex->gl_target, tex->texture))
+			goto fail;
+		if (!gl_tex_param_i(tex->gl_target, GL_TEXTURE_SRGB_DECODE_EXT, decode))
+			goto fail;
+		tex->srgb_decode = decode;
 		return;
+	}
 
 	if (!gl_active_texture(GL_TEXTURE0 + unit))
 		goto fail;
@@ -660,6 +683,7 @@ static void device_load_texture_internal(gs_device_t *device, gs_texture_t *tex,
 
 	if (!gl_tex_param_i(tex->gl_target, GL_TEXTURE_SRGB_DECODE_EXT, decode))
 		goto fail;
+	tex->srgb_decode = decode;
 
 	if (sampler && !load_texture_sampler(tex, sampler))
 		goto fail;

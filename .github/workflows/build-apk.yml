@@ -114,6 +114,7 @@ jobs:
           python3 scripts/tests/test-android-surface-repeats.py
           python3 scripts/tests/test-android-codec-capabilities.py
           python3 scripts/tests/test-android-vsync-period.py
+          python3 scripts/tests/test-android-gles-srgb.py
 
   build:
     name: Build arm64-v8a APK
