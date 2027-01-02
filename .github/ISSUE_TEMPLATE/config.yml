@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用教程与故障排查 / User Guide & Troubleshooting
+    url: https://keee7.github.io/OBS-for-Android/
+    about: 查阅安装指南、采集黑屏、直播卡顿、编码器报错与日志导出方法 / Setup guides, troubleshooting, and log export instructions (English available via site menu)
+  - name: 第三方插件目录与收录 / Plugin Directory & Submissions
+    url: https://github.com/Keee7/OBS-for-Android-Plugins
+    about: 浏览已适配的 .obsplugin 插件、查看移植进度或申请收录新插件 / Browse .obsplugin packages, track porting status, or submit/request a plugin

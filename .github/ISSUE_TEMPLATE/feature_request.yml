@@ -1,0 +1,46 @@
+name: 功能建议 / Feature Request
+description: 提出新功能想法或体验改进建议 / Suggest a new feature or usability improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进想法！支持使用 **中文** 或 **English** 填写。
+        如果是希望移植或收录某个第三方 `.obsplugin` 插件，请前往 [OBS-for-Android-Plugins](https://github.com/Keee7/OBS-for-Android-Plugins) 提交。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关模块 / Related Area
+      options:
+        - 推流 / 录制与编码 (Streaming / Recording / Encoding)
+        - 采集来源：屏幕 / 相机 / USB / 浏览器 / 媒体 / NDI (Capture & Sources)
+        - 音频与混音 (Audio & Mixer)
+        - 界面 / 触控 / 平板与手机适配 / 快捷控制 (UI / Touch / Quick Controls)
+        - 插件机制 / 自动化 / WebSocket / 脚本 (Plugins / Automation / Scripts)
+        - 构建 / 文档 / 其他 (Build / Docs / Other)
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Use Case & Problem
+      description: 你在什么场景下遇到不便，或者希望解决什么问题？ / What workflow or problem would this feature help solve?
+      placeholder: 描述你的使用场景与当前限制 / Describe your use case and current limitations
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 你希望该功能如何交互或工作？ / Describe the behavior or UX you envision
+      placeholder: 描述期望的功能形态或交互方式 / Describe how you would like this to work
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 参考与补充信息 / Additional Context
+      description: 如有桌面版 OBS 对应功能、相关 Android API、截图或草图，可附在此处 / Upstream OBS references, Android APIs, mockups, or other context

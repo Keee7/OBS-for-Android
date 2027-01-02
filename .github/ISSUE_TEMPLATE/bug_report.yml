@@ -1,0 +1,104 @@
+name: 缺陷反馈 / Bug Report
+description: 反馈闪退、采集/编码异常、界面问题或其他 Bug / Report a crash, capture/encoding issue, UI bug, or other defect
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！支持使用 **中文** 或 **English** 填写。
+        提交前建议先查阅 [故障排查与日志指南](https://keee7.github.io/OBS-for-Android/troubleshooting/logs-and-feedback)（[Troubleshooting & Logs (EN)](https://keee7.github.io/OBS-for-Android/en/troubleshooting/logs-and-feedback)）并搜索已有 Issues。
+
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号与系统版本 / Device & Android Version
+      description: 请填写机型、ROM/系统版本与 Android 版本 / Device model, ROM/OS version, and Android version
+      placeholder: 例如 / e.g. Xiaomi 14 / HyperOS 2 / Android 15 (arm64-v8a)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: APK 版本 / APK Version
+      description: 可在应用内「关于」查看版本号；若为自行编译请注明 Git Commit / Check "About" in the app, or provide the Git commit if self-built
+      placeholder: 例如 / e.g. v33.x.x (GitHub Release)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题所属模块 / Area
+      options:
+        - 崩溃 / 闪退 (Crash / Freeze)
+        - 推流 / 录制与硬件编码 (Streaming / Recording / Hardware Encoding)
+        - 屏幕采集 / 系统内录 (Screen & App Capture / Internal Audio)
+        - 内置摄像头 / USB 采集卡 / Nikon (Camera / USB UVC / Nikon)
+        - 浏览器源 / 媒体源 / NDI (Browser / Media / NDI)
+        - 音频输入与混音 (Audio Input & Mixer)
+        - 界面 / 触控 / 悬浮窗 / 外接投影 (UI / Touch / Floating Window / Projector)
+        - 第三方插件 / 安全模式 (Third-Party Plugins / Safe Mode)
+        - 构建 / 打包 / CI (Build / Packaging / CI)
+        - 其他 (Other)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: plugins
+    attributes:
+      label: 第三方插件与安全模式排查 / Third-Party Plugins & Safe Mode
+      description: 若安装了第三方 .obsplugin 插件，建议先用安全模式验证（长按桌面图标 → 安全模式，或 ☰ → 帮助 → 以安全模式重启） / If third-party plugins are installed, try Safe Mode first
+      options:
+        - 未安装第三方插件 / No third-party plugins installed
+        - 已安装插件，但在安全模式下仍复现 / Plugins installed, still reproduces in Safe Mode
+        - 仅启用第三方插件时复现 / Only reproduces with third-party plugins enabled
+        - 未测试安全模式 / Not tested in Safe Mode
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 复现步骤与异常现象 / Steps to Reproduce & Behavior
+      description: 请尽可能清楚地描述操作步骤、实际表现与预期结果 / Describe how to reproduce the issue, what happened, and what you expected
+      placeholder: |
+        复现步骤 / Steps to reproduce:
+        1. ...
+        2. ...
+        3. ...
+
+        实际表现 / Actual behavior:
+        ...
+
+        预期结果 / Expected behavior:
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: OBS 日志或 adb logcat（强烈推荐） / OBS Log or adb logcat (Strongly Recommended)
+      description: |
+        通过「☰ → 帮助 → 日志文件」导出当前日志（闪退重启后请选「上一次日志」），可直接粘贴内容或拖拽日志文件到输入框。
+        Export via "☰ → Help → Log Files" (use "Last Log" after a crash). Paste text or drag & drop the log file here.
+        ⚠️ 上传前请务必删除推流码（Stream Key）、Token、内网 IP 与隐私路径 / Remove stream keys, tokens, private IPs, and personal paths before submitting.
+      placeholder: 粘贴脱敏后的日志内容，或直接将导出的 .txt 日志文件拖入此处 / Paste sanitized logs or drag & drop log files here
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 截图、录屏或补充信息 / Screenshots, Recordings, or Extra Context
+      description: 可附截图、录屏、外接采集卡型号、相关第三方插件名称与版本等 / Optional screenshots, recordings, capture card models, plugin versions, etc.
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认 / Pre-submission Checklist
+      options:
+        - label: 如附带日志或截图，我已移除其中的推流码（Stream Key）、账号 Token 与隐私路径 / If attaching logs or screenshots, I have removed stream keys, tokens, and private paths
+          required: true
+        - label: 我已搜索已有 Issues 并查阅故障排查文档 / I have searched existing issues and checked the troubleshooting guide
+          required: false
