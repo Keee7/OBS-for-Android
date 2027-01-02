@@ -33,6 +33,9 @@ enum camera2_session_state {
 	CAM_SESSION_RETRY = 1,
 	CAM_SESSION_OUTPUT_FAILED = 2,
 	CAM_SESSION_CAPTURING = 3,
+	CAM_SESSION_CONFLICT_WAIT = 4,
+	CAM_SESSION_LEASE_WAIT = 5,
+	CAM_SESSION_QUEUED = 6,
 };
 
 struct camera2_device_info {
@@ -64,10 +67,13 @@ bool camera2_jni_ready(void);
 int camera2_jni_list_cameras(struct camera2_device_info *out, int max_cameras);
 bool camera2_jni_get_modes(const char *camera_id, struct camera2_mode_table *out);
 int64_t camera2_jni_start_session(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi,
-				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range);
+				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range,
+				  bool active);
 void camera2_jni_stop_session(int64_t session_id, const char *reason);
 enum camera2_session_state camera2_jni_get_session_state(int64_t session_id, char *err_buf, size_t err_sz);
 void camera2_jni_set_zoom(int64_t session_id, float zoom_ratio);
+void camera2_jni_set_active(int64_t session_id, bool active);
+void camera2_jni_reset_conflicts(void);
 
 #ifdef __cplusplus
 }

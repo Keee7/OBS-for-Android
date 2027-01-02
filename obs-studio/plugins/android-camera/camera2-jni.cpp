@@ -69,6 +69,8 @@ struct CameraHost {
 	jmethodID get_state = nullptr;
 	jmethodID last_error = nullptr;
 	jmethodID set_zoom = nullptr;
+	jmethodID set_active = nullptr;
+	jmethodID reset_conflicts = nullptr;
 	jmethodID surface_release = nullptr;
 
 	explicit CameraHost(const Env &env) : cls(env, "com.obsproject.studio.ObsCameraHost")
@@ -82,11 +84,13 @@ struct CameraHost {
 		};
 		list_cameras = method("listCameras", "(Landroid/content/Context;)[Ljava/lang/String;");
 		get_modes = method("getCameraModes", "(Landroid/content/Context;Ljava/lang/String;)[I");
-		start = method("start", "(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;IIZZFI)J");
+		start = method("start", "(Landroid/content/Context;Ljava/lang/String;Landroid/view/Surface;IIZZFIZ)J");
 		stop = method("stop", "(JLjava/lang/String;)V");
 		get_state = method("getState", "(J)I");
 		last_error = method("lastError", "(J)Ljava/lang/String;");
 		set_zoom = method("setZoomRatio", "(JF)V");
+		set_active = method("setActive", "(JZ)V");
+		reset_conflicts = method("resetTransientConflicts", "()V");
 
 		const jclass surface = env->FindClass("android/view/Surface");
 		if (env.failed() || !surface)
@@ -108,7 +112,8 @@ struct CameraHost {
 
 	bool ready() const
 	{
-		return list_cameras && get_modes && start && stop && get_state && last_error && set_zoom && surface_release;
+		return list_cameras && get_modes && start && stop && get_state && last_error && set_zoom && set_active &&
+		       reset_conflicts && surface_release;
 	}
 };
 
@@ -273,7 +278,8 @@ bool camera2_jni_get_modes(const char *camera_id, camera2_mode_table *out)
 }
 
 int64_t camera2_jni_start_session(const char *camera_id, void *native_window, int32_t fps_lo, int32_t fps_hi,
-				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range)
+				  bool high_speed, bool fps_is_session_key, float zoom_ratio, int32_t dynamic_range,
+				  bool active)
 {
 	if (!camera_id || !*camera_id || !native_window)
 		return 0;
@@ -295,7 +301,8 @@ int64_t camera2_jni_start_session(const char *camera_id, void *native_window, in
 	jlong session = env->CallStaticLongMethod(host->cls.value, host->start, env.context(), id, surface,
 						 static_cast<jint>(fps_lo), static_cast<jint>(fps_hi),
 						 static_cast<jboolean>(high_speed), static_cast<jboolean>(fps_is_session_key),
-						 static_cast<jfloat>(zoom_ratio), static_cast<jint>(dynamic_range));
+						 static_cast<jfloat>(zoom_ratio), static_cast<jint>(dynamic_range),
+						 static_cast<jboolean>(active));
 	if (env.failed())
 		session = 0;
 	if (session <= 0) {
@@ -348,7 +355,8 @@ camera2_session_state camera2_jni_get_session_state(int64_t session_id, char *er
 		return CAM_SESSION_RETRY;
 
 	const auto cached = cached_state(session_id);
-	if (cached && *cached != CAM_SESSION_RETRY && *cached != CAM_SESSION_OUTPUT_FAILED)
+	if (cached && *cached != CAM_SESSION_RETRY && *cached != CAM_SESSION_OUTPUT_FAILED &&
+	    *cached != CAM_SESSION_CONFLICT_WAIT && *cached != CAM_SESSION_LEASE_WAIT)
 		return *cached;
 
 	auto state = cached.value_or(CAM_SESSION_STARTING);
@@ -363,14 +371,21 @@ camera2_session_state camera2_jni_get_session_state(int64_t session_id, char *er
 		if (!env.failed())
 			state = static_cast<camera2_session_state>(result);
 	}
-	if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED) {
+	if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED || state == CAM_SESSION_CONFLICT_WAIT ||
+	    state == CAM_SESSION_LEASE_WAIT) {
 		auto error = static_cast<jstring>(
 			env->CallStaticObjectMethod(host->cls.value, host->last_error, static_cast<jlong>(session_id)));
 		if (!env.failed() && error) {
 			const std::string message = env.utf8(error);
 			if (err_buf && err_sz > 0)
 				snprintf(err_buf, err_sz, "%s", message.c_str());
-			blog(LOG_WARNING, "android-camera: session#%lld 异步失败：%s", static_cast<long long>(session_id),
+			const bool conflict_wait =
+				state == CAM_SESSION_CONFLICT_WAIT || state == CAM_SESSION_LEASE_WAIT;
+			blog(conflict_wait ? LOG_INFO : LOG_WARNING, "android-camera: session#%lld %s：%s",
+			     static_cast<long long>(session_id),
+			     state == CAM_SESSION_LEASE_WAIT
+				     ? "等待临时租约到期"
+				     : (state == CAM_SESSION_CONFLICT_WAIT ? "等待冲突解除" : "异步失败"),
 			     message.c_str());
 		}
 	}
@@ -385,6 +400,27 @@ void camera2_jni_set_zoom(int64_t session_id, float zoom_ratio)
 	if (const auto *host = get_host(env)) {
 		env->CallStaticVoidMethod(host->cls.value, host->set_zoom, static_cast<jlong>(session_id),
 					  static_cast<jfloat>(zoom_ratio));
+		env.failed();
+	}
+}
+
+void camera2_jni_set_active(int64_t session_id, bool active)
+{
+	if (session_id <= 0)
+		return;
+	const Env env;
+	if (const auto *host = get_host(env)) {
+		env->CallStaticVoidMethod(host->cls.value, host->set_active, static_cast<jlong>(session_id),
+					  static_cast<jboolean>(active));
+		env.failed();
+	}
+}
+
+void camera2_jni_reset_conflicts(void)
+{
+	const Env env;
+	if (const auto *host = get_host(env)) {
+		env->CallStaticVoidMethod(host->cls.value, host->reset_conflicts);
 		env.failed();
 	}
 }

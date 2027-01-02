@@ -53,6 +53,7 @@
 #define GPU_HIDDEN_DRAIN_NS (500ULL * 1000000ULL)
 #define RETRY_BACKOFF_MIN_MS 1000ULL
 #define RETRY_BACKOFF_MAX_MS 5000ULL
+#define CONFLICT_LEASE_RETRY_MS 30000ULL
 
 struct camera2_info {
 	char id[CAMERA_ID_LEN];
@@ -140,13 +141,31 @@ struct camera2_source {
 	uint64_t next_retry_ns;
 	uint64_t retry_ms;
 	uint32_t stall_count;
-	bool activated;
+	volatile long showing;
+	volatile long active;
+	volatile long waiting_conflict;
+	long last_topology_gen;
+	long open_topology_gen;
+	bool last_attempt_active;
+	bool last_allowed;
 	bool session_configured;
 	bool session_received_frame;
 
 	pthread_mutex_t err_mtx;
 	char last_error[512];
 };
+
+static volatile long g_camera_topology_gen = 0;
+
+static void notify_camera_topology_changed(void)
+{
+	os_atomic_inc_long(&g_camera_topology_gen);
+}
+
+static bool source_is_active_priority(const struct camera2_source *c)
+{
+	return os_atomic_load_long(&c->active) != 0 || obs_source_active(c->source);
+}
 
 static void format_locale_args(char *out, size_t out_sz, const char *key, const char *const *args, size_t nargs)
 {
@@ -1162,9 +1181,12 @@ static bool open_capture_locked(struct camera2_source *c, bool allow_gpu)
 		target_window = s->img.window;
 	}
 
+	const bool active_priority = source_is_active_priority(c);
+	c->last_attempt_active = active_priority;
+	c->open_topology_gen = os_atomic_load_long(&g_camera_topology_gen);
 	const int64_t sid = camera2_jni_start_session(cam.raw, target_window, flo, fhi, use_high_speed,
 						      tbl.fps_is_session_key, can_zoom ? eff_zoom : 1.0f,
-						      s->gpu_mode ? eff_dr : CAM_DR_SDR);
+						      s->gpu_mode ? eff_dr : CAM_DR_SDR, active_priority);
 	if (sid <= 0) {
 		if (s->gpu_mode && eff_dr != CAM_DR_SDR) {
 			blog(LOG_WARNING,
@@ -1260,7 +1282,7 @@ fail:
 	return false;
 }
 
-/* 四个调用点（activate / deactivate / update / destroy）都走这两个外壳。
+/* 生命周期调用点（show / hide / activate / update / destroy / video_tick）都走这两个外壳。
  * 锁的粒度就是"一次完整的开或拆"，不在锁里跑采集回调 —— 那条线程从来不拿这把锁。
  * android_camera_gpu_supported() 内部会调用 obs_enter_graphics()，因此在拿 c->mtx 之前先探测。 */
 static bool open_capture(struct camera2_source *c)
@@ -1728,11 +1750,12 @@ static void camera2_video_render(void *data, gs_effect_t *effect)
  *      （前端 OBSAndroidPermissions.cpp 根据 Qt applicationStateChanged 更新），
  *      本文件不重复维护前后台状态。应用退到后台时必须释放相机，避免返回前台后出现
  *      ACAMERA_ERROR_CAMERA_IN_USE。
- *   2) 本函数与 activate/deactivate/update 运行在同一个视频线程（obs-video.c），
+ *   2) 本函数与 show/hide/activate/deactivate 运行在同一个视频线程（obs-video.c），
  *      在此处执行开/关会话不会引入新的锁序或与 update() 竞争；相机框架回调线程
  *      不得直接操作源状态。
- *   3) 仅在源处于 active 状态时尝试重开：obs-video.c 会向所有源分发 tick，
- *      必须显式检查 active，避免未显示在当前场景中的源在后台占用相机。 */
+ *   3) 仅在源处于 showing 状态时尝试重开：obs-video.c 会向所有源分发 tick，
+ *      必须显式检查 showing，避免未显示在任何视图中的源在后台占用相机；
+ *      同时用 active 区分主输出（Program）与预览（Studio Mode Preview）优先级。 */
 static void camera2_video_tick(void *data, float seconds)
 {
 	struct camera2_source *c = data;
@@ -1742,10 +1765,23 @@ static void camera2_video_tick(void *data, float seconds)
 	UNUSED_PARAMETER(seconds);
 
 	/* 1) 交还：HOME / 切应用 / 锁屏。没开着的时候 close_capture 自己空转，所以不必先判 open。 */
-	if (!allowed && capture_is_open(c)) {
-		close_capture(c, "面已离开");
-		set_error_key(c, "Err.Backgrounded", NULL, 0);
+	if (!allowed) {
+		if (c->last_allowed) {
+			c->last_allowed = false;
+			camera2_jni_reset_conflicts();
+		}
+		if (capture_is_open(c)) {
+			close_capture(c, "面已离开");
+			set_error_key(c, "Err.Backgrounded", NULL, 0);
+			notify_camera_topology_changed();
+		}
+		os_atomic_set_long(&c->waiting_conflict, 0);
 		return;
+	}
+	if (!c->last_allowed) {
+		c->last_allowed = true;
+		os_atomic_set_long(&c->waiting_conflict, 0);
+		reset_capture_retry(c);
 	}
 
 	/* 只有观察到新帧才清除退避。启动请求排队和提交重复请求都不代表已有画面。 */
@@ -1762,13 +1798,42 @@ static void camera2_video_tick(void *data, float seconds)
 		char err_buf[256];
 		const enum camera2_session_state state =
 			camera2_jni_get_session_state(c->s.session_id, err_buf, sizeof(err_buf));
-		if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED) {
+		if (state == CAM_SESSION_CONFLICT_WAIT || state == CAM_SESSION_LEASE_WAIT) {
+			pthread_mutex_lock(&c->mtx);
+			const long attempt_gen = c->open_topology_gen;
+			const bool attempt_active = c->last_attempt_active;
+			pthread_mutex_unlock(&c->mtx);
+			const long cur_gen = os_atomic_load_long(&g_camera_topology_gen);
+			const bool upgraded = !attempt_active && source_is_active_priority(c);
+			const bool topo_changed = cur_gen != attempt_gen;
+
+			close_capture(c, state == CAM_SESSION_LEASE_WAIT ? "等待临时租约到期" : "等待冲突解除");
+			c->last_topology_gen = cur_gen;
+			if (err_buf[0])
+				set_error_text(c, err_buf);
+
+			if (upgraded || topo_changed) {
+				os_atomic_set_long(&c->waiting_conflict, 0);
+				reset_capture_retry(c);
+				/* Fall through to reopen immediately on this tick with updated role/topology. */
+			} else if (state == CAM_SESSION_LEASE_WAIT) {
+				os_atomic_set_long(&c->waiting_conflict, 0);
+				c->retry_ms = CONFLICT_LEASE_RETRY_MS;
+				c->next_retry_ns = now + CONFLICT_LEASE_RETRY_MS * 1000000ULL;
+				return;
+			} else {
+				os_atomic_set_long(&c->waiting_conflict, 1);
+				return;
+			}
+		} else if (state == CAM_SESSION_RETRY || state == CAM_SESSION_OUTPUT_FAILED) {
 			recover_capture(c, now, state == CAM_SESSION_OUTPUT_FAILED, "Java 会话异步失败");
 			if (err_buf[0])
 				set_error_text(c, err_buf);
 			return;
-		}
-		if (state == CAM_SESSION_CAPTURING && !c->session_configured) {
+		} else if (state == CAM_SESSION_QUEUED) {
+			/* 排队等待另一路内部会话让出/完成转场期间，不计入 2s 配置超时。 */
+			c->last_alive_ns = now;
+		} else if (state == CAM_SESSION_CAPTURING && !c->session_configured) {
 			c->session_configured = true;
 			/* 等待设备关闭或会话配置的时间不计入首帧超时。 */
 			c->last_alive_ns = now;
@@ -1843,8 +1908,17 @@ static void camera2_video_tick(void *data, float seconds)
 		return;
 	}
 
-	if (allowed && !capture_is_open(c) && c->activated && now >= c->next_retry_ns &&
-	    !open_capture(c)) {
+	const long topo_gen = os_atomic_load_long(&g_camera_topology_gen);
+	if (topo_gen != c->last_topology_gen) {
+		c->last_topology_gen = topo_gen;
+		if (!capture_is_open(c) && os_atomic_load_long(&c->showing)) {
+			os_atomic_set_long(&c->waiting_conflict, 0);
+			reset_capture_retry(c);
+		}
+	}
+
+	if (allowed && !capture_is_open(c) && os_atomic_load_long(&c->showing) &&
+	    !os_atomic_load_long(&c->waiting_conflict) && now >= c->next_retry_ns && !open_capture(c)) {
 		char err_copy[512];
 		get_error_text(c, err_copy, sizeof(err_copy));
 		schedule_capture_retry(c, now);
@@ -1926,6 +2000,7 @@ static void *camera2_create(obs_data_t *settings, obs_source_t *source)
 	data->gpu_tex_format = GS_UNKNOWN;
 	data->gpu_color_mode = GS_ANDROID_EXT_COLOR_SRGB;
 	data->gpu_color_space = GS_CS_SRGB;
+	data->last_allowed = obs_android_camera_capture_allowed();
 	/* 不用 PTHREAD_MUTEX_INITIALIZER 赋初值：那是 windows 的 pthread 移植层
 	 * 过不了初始化器（threading.h 就是为这件事提供 init_value 的）。 */
 	pthread_mutex_init_value(&data->mtx);
@@ -1956,8 +2031,13 @@ static void camera2_destroy(void *data)
 	if (!c)
 		return;
 	/* 先把采集拆干净（Java 会话 → reader），再释放 GPU 外部纹理（必须在 graphics 上下文中）。
-	 * deactivate 正常走完时这里是空转（close_capture 见什么都没建就直接返回）。 */
+	 * hide 正常走完时这里是空转（close_capture 见什么都没建就直接返回）。 */
+	const bool was_showing = os_atomic_load_long(&c->showing) != 0;
+	const bool was_open = capture_is_open(c);
+	os_atomic_set_long(&c->showing, 0);
 	close_capture(c, "destroy");
+	if (was_open || was_showing)
+		notify_camera_topology_changed();
 
 	obs_enter_graphics();
 	pthread_mutex_lock(&c->gpu_mx);
@@ -1987,31 +2067,109 @@ static void camera2_destroy(void *data)
 	bfree(c);
 }
 
-static void camera2_activate(void *data)
+static void camera2_show(void *data)
 {
 	struct camera2_source *c = data;
-	c->activated = true;
-	blog(LOG_INFO, "android-camera: 源 '%s' 已激活，目标相机='%s'",
-	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
-	log_camera_bus_state("activate");
+	os_atomic_set_long(&c->showing, 1);
+	os_atomic_set_long(&c->waiting_conflict, 0);
+	c->last_topology_gen = os_atomic_load_long(&g_camera_topology_gen);
+	const bool active_priority = source_is_active_priority(c);
+	blog(LOG_INFO, "android-camera: 源 '%s' 已显示（active=%d），目标相机='%s'",
+	     obs_source_get_name(c->source), active_priority ? 1 : 0,
+	     c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
+	log_camera_bus_state("show");
+
+	if (!obs_android_camera_capture_allowed()) {
+		set_error_key(c, "Err.Backgrounded", NULL, 0);
+		return;
+	}
 
 	if (capture_is_open(c))
 		return;
 
+	reset_capture_retry(c);
 	if (!open_capture(c)) {
 		char err_copy[512];
 		get_error_text(c, err_copy, sizeof(err_copy));
-		blog(LOG_ERROR, "android-camera: 源 '%s' 激活后启动采集失败：%s", obs_source_get_name(c->source),
+		schedule_capture_retry(c, os_gettime_ns());
+		blog(LOG_ERROR, "android-camera: 源 '%s' 显示后启动采集失败：%s", obs_source_get_name(c->source),
 		     err_copy[0] ? err_copy : "(未知原因)");
+	}
+}
+
+static void camera2_hide(void *data)
+{
+	struct camera2_source *c = data;
+	const bool was_showing = os_atomic_load_long(&c->showing) != 0;
+	os_atomic_set_long(&c->showing, 0);
+	os_atomic_set_long(&c->waiting_conflict, 0);
+	blog(LOG_INFO, "android-camera: 源 '%s' 已隐藏", obs_source_get_name(c->source));
+	const bool was_open = capture_is_open(c);
+	close_capture(c, "hide");
+	if (was_open || was_showing)
+		notify_camera_topology_changed();
+}
+
+static void camera2_activate(void *data)
+{
+	struct camera2_source *c = data;
+	os_atomic_set_long(&c->active, 1);
+	blog(LOG_INFO, "android-camera: 源 '%s' 已激活（主输出），目标相机='%s'",
+	     obs_source_get_name(c->source), c->camera_id[0] ? c->camera_id : "(默认后置主摄)");
+
+	pthread_mutex_lock(&c->mtx);
+	const int64_t sid = c->s.session_id;
+	const bool is_open = capture_is_open(c);
+	const bool prev_active_attempt = c->last_attempt_active;
+	pthread_mutex_unlock(&c->mtx);
+
+	if (sid > 0) {
+		const enum camera2_session_state st = camera2_jni_get_session_state(sid, NULL, 0);
+		if (st == CAM_SESSION_STARTING || st == CAM_SESSION_QUEUED || st == CAM_SESSION_CAPTURING) {
+			camera2_jni_set_active(sid, true);
+			return;
+		}
+		/* 旧预览会话已处于终态（尚未被 video_tick 消费），立即拆除并以 active=true 重开。 */
+		close_capture(c, "升级主输出重开");
+	}
+
+	if ((!is_open || sid > 0) && os_atomic_load_long(&c->showing) && obs_android_camera_capture_allowed()) {
+		const uint64_t now = os_gettime_ns();
+		const bool was_waiting_conflict = os_atomic_load_long(&c->waiting_conflict) != 0;
+		if (sid > 0 || was_waiting_conflict || !prev_active_attempt || now >= c->next_retry_ns) {
+			os_atomic_set_long(&c->waiting_conflict, 0);
+			reset_capture_retry(c);
+			if (!open_capture(c)) {
+				char err_copy[512];
+				get_error_text(c, err_copy, sizeof(err_copy));
+				schedule_capture_retry(c, now);
+				blog(LOG_ERROR, "android-camera: 源 '%s' 激活后启动采集失败：%s",
+				     obs_source_get_name(c->source), err_copy[0] ? err_copy : "(未知原因)");
+			}
+		}
 	}
 }
 
 static void camera2_deactivate(void *data)
 {
 	struct camera2_source *c = data;
-	c->activated = false;
-	blog(LOG_INFO, "android-camera: 源 '%s' 已停用", obs_source_get_name(c->source));
-	close_capture(c, "deactivate");
+	os_atomic_set_long(&c->active, 0);
+	blog(LOG_INFO, "android-camera: 源 '%s' 已退出主输出（showing=%ld）",
+	     obs_source_get_name(c->source), os_atomic_load_long(&c->showing));
+
+	notify_camera_topology_changed();
+	const long cur_gen = os_atomic_load_long(&g_camera_topology_gen);
+
+	pthread_mutex_lock(&c->mtx);
+	const int64_t sid = c->s.session_id;
+	if (sid > 0) {
+		c->open_topology_gen = cur_gen;
+		c->last_attempt_active = false;
+	}
+	pthread_mutex_unlock(&c->mtx);
+
+	if (sid > 0)
+		camera2_jni_set_active(sid, false);
 }
 
 static void apply_live_zoom(struct camera2_source *c)
@@ -2085,11 +2243,16 @@ static void camera2_update(void *data, obs_data_t *settings)
 	     was_gpu ? "开" : "关", want_gpu ? "开" : "关",
 	     dynamic_range_name((int32_t)old_dr), dynamic_range_name((int32_t)new_dr));
 
-	/* 换相机 = 换独占设备，只能拆了重开；正在采集才要重开，没 activate 的时候留着不动，
-	 * 让 activate 那条路径去开（否则会出现"没在预览里却占着相机"这种谁也看不见的占用）。 */
-	if (c->activated) {
+	/* 换相机 = 换独占设备，只能拆了重开；正在显示且允许采集才要重开，没 show 或在后台时留着不动，
+	 * 让 show / 前台恢复路径去开（否则会出现隐形占用或在后台短暂重开）。 */
+	if (os_atomic_load_long(&c->showing)) {
+		os_atomic_set_long(&c->waiting_conflict, 0);
 		close_capture(c, "update");
-		if (!open_capture(c)) {
+		if (id_changed)
+			notify_camera_topology_changed();
+		if (!obs_android_camera_capture_allowed()) {
+			set_error_key(c, "Err.Backgrounded", NULL, 0);
+		} else if (!open_capture(c)) {
 			char err_copy[512];
 			get_error_text(c, err_copy, sizeof(err_copy));
 			blog(LOG_ERROR, "android-camera: 源 '%s' 更新配置后重启采集失败：%s",
@@ -2476,6 +2639,8 @@ struct obs_source_info camera2_input_info = {
 	.get_name = camera2_getname,
 	.create = camera2_create,
 	.destroy = camera2_destroy,
+	.show = camera2_show,
+	.hide = camera2_hide,
 	.activate = camera2_activate,
 	.deactivate = camera2_deactivate,
 	/* f 腿的驱动：交还/重开/失联重建/GPU回退全在这一拍里（见 camera2_video_tick 上面那三条规矩）。 */

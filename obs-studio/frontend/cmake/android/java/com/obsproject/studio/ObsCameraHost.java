@@ -18,6 +18,7 @@ import android.hardware.camera2.params.StreamConfigurationMap;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
@@ -28,10 +29,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -66,6 +69,12 @@ public final class ObsCameraHost {
     private static final int CAPTURING = 3;
     private static final int FAILURE_RETRY = 1;
     private static final int FAILURE_OUTPUT = 2;
+    private static final int FAILURE_CONFLICT = 4;
+    private static final int FAILURE_LEASE_WAIT = 5;
+    private static final int QUEUED = 6;
+
+    private static final long CONFLICT_LEASE_MS = 30_000L;
+    private static final long EVICTION_WINDOW_MS = 3_000L;
 
     private static final Object THREAD_LOCK = new Object();
     private static HandlerThread sThread;
@@ -74,15 +83,20 @@ public final class ObsCameraHost {
     private static final Object CACHE_LOCK = new Object();
     private static volatile String[] sCameraListCache;
     private static String[] sLastRawIds;
+    private static volatile Set<Set<String>> sConcurrentIdsCache;
     private static boolean sAvailabilityRegistered = false;
     private static final ConcurrentHashMap<String, int[]> MODE_CACHE = new ConcurrentHashMap<>();
 
     private static final AtomicLong NEXT_ID = new AtomicLong(0);
     private static final ConcurrentHashMap<Long, SessionState> SESSIONS = new ConcurrentHashMap<>();
 
-    // Only the camera Handler accesses these maps. Keep the owner until CameraDevice.onClosed().
+    // Only the camera Handler accesses these maps/sets. Keep the owner until CameraDevice.onClosed().
     private static final Map<String, SessionState> OWNERS = new HashMap<>();
     private static final Map<String, SessionState> PENDING = new HashMap<>();
+    private static final List<SessionState> WAITING_CONFLICT = new ArrayList<>();
+    private static final Map<String, Long> CONFLICT_LEASES_MS = new HashMap<>();
+    private static final Set<String> EVICTION_CONFLICT_PAIRS = new HashSet<>();
+    private static long sLeaseWakeupAtMs = 0L;
 
     private static final class SessionState {
         final long id;
@@ -99,12 +113,15 @@ public final class ObsCameraHost {
         CameraDevice device;
         CameraCaptureSession session;
         float zoomRatio;
+        int openAttempt = 0;
+        long openStartedAtMs = 0L;
+        volatile boolean active;
         volatile boolean closed = false;
         volatile int state = STARTING;
         volatile String error = "";
 
         SessionState(long id, CameraManager manager, String cameraId, Surface surface, int fpsLo, int fpsHi,
-                boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange) {
+                boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange, boolean active) {
             this.id = id;
             this.manager = manager;
             this.cameraId = cameraId;
@@ -115,6 +132,7 @@ public final class ObsCameraHost {
             this.fpsIsSessionKey = fpsIsSessionKey;
             this.zoomRatio = zoomRatio > 0.0f ? zoomRatio : 1.0f;
             this.dynamicRange = dynamicRange;
+            this.active = active;
         }
     }
 
@@ -122,10 +140,15 @@ public final class ObsCameraHost {
 
     private static native void nativeOnSessionState(long sessionId, int state);
 
+    private static boolean isTerminalState(int state) {
+        return state == FAILURE_RETRY || state == FAILURE_OUTPUT
+                || state == FAILURE_CONFLICT || state == FAILURE_LEASE_WAIT;
+    }
+
     // Publish while holding st.lock so stop() can discard the native entry
     // after every in-flight notification for this session is complete.
     private static void markFailedLocked(SessionState st, int failure, String message) {
-        if (st.closed || st.state == FAILURE_RETRY || st.state == FAILURE_OUTPUT) return;
+        if (st.closed || isTerminalState(st.state)) return;
         st.error = message != null ? message : "unknown error";
         publishStateLocked(st, failure);
     }
@@ -170,6 +193,7 @@ public final class ObsCameraHost {
                     return;
                 }
                 sCameraListCache = null;
+                sConcurrentIdsCache = null;
                 sLastRawIds = currentIds;
                 MODE_CACHE.clear();
             }
@@ -529,6 +553,139 @@ public final class ObsCameraHost {
         return "SDR";
     }
 
+    private static String pairKey(String a, String b) {
+        return a.compareTo(b) <= 0 ? (a + "\0" + b) : (b + "\0" + a);
+    }
+
+    private static boolean isGuaranteedConcurrent(CameraManager manager, String a, String b) {
+        if (Build.VERSION.SDK_INT < 30 || manager == null || a == null || b == null || a.equals(b)) {
+            return false;
+        }
+        Set<Set<String>> sets = sConcurrentIdsCache;
+        if (sets == null) {
+            try {
+                sets = manager.getConcurrentCameraIds();
+                if (sets != null) {
+                    sConcurrentIdsCache = sets;
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        if (sets == null) {
+            return false;
+        }
+        for (Set<String> group : sets) {
+            if (group != null && group.contains(a) && group.contains(b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasActiveLease(String key) {
+        final Long until = CONFLICT_LEASES_MS.get(key);
+        if (until == null) return false;
+        if (SystemClock.elapsedRealtime() >= until) {
+            CONFLICT_LEASES_MS.remove(key);
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isEvictionConflict(String a, String b) {
+        return !a.equals(b) && EVICTION_CONFLICT_PAIRS.contains(pairKey(a, b));
+    }
+
+    private static boolean isConflictingPair(String a, String b) {
+        if (a.equals(b)) return false;
+        final String key = pairKey(a, b);
+        return EVICTION_CONFLICT_PAIRS.contains(key) || hasActiveLease(key);
+    }
+
+    private static void recordMaxCamerasConflict(String a, String b) {
+        if (a == null || b == null || a.equals(b)) return;
+        final String key = pairKey(a, b);
+        CONFLICT_LEASES_MS.put(key, SystemClock.elapsedRealtime() + CONFLICT_LEASE_MS);
+        Log.i(TAG, "recorded transient max-cameras conflict lease (" + CONFLICT_LEASE_MS + "ms): " + a + " <-> " + b);
+    }
+
+    // Returns true if added to EVICTION_CONFLICT_PAIRS (indefinite until recovery/background),
+    // or false if only recorded as a bounded 30s timed lease (guaranteed-concurrent pair).
+    private static boolean recordEvictionConflict(CameraManager manager, String a, String b) {
+        if (a == null || b == null || a.equals(b)) return false;
+        if (isGuaranteedConcurrent(manager, a, b)) {
+            recordMaxCamerasConflict(a, b);
+            return false;
+        }
+        final String key = pairKey(a, b);
+        if (EVICTION_CONFLICT_PAIRS.add(key)) {
+            Log.i(TAG, "marked camera pair eviction-conflicting until background/recovery: " + a + " <-> " + b);
+        }
+        return true;
+    }
+
+    private static void clearConflictOnConcurrentSuccess(SessionState st) {
+        for (SessionState other : OWNERS.values()) {
+            if (other == st || other.cameraId.equals(st.cameraId)) continue;
+            if (!other.closed && other.state == CAPTURING) {
+                final String key = pairKey(st.cameraId, other.cameraId);
+                final boolean clearedLease = CONFLICT_LEASES_MS.remove(key) != null;
+                final boolean clearedEvict = EVICTION_CONFLICT_PAIRS.remove(key);
+                if (clearedLease || clearedEvict) {
+                    Log.i(TAG, "cleared camera conflict after confirmed concurrent streaming: "
+                            + st.cameraId + " <-> " + other.cameraId);
+                }
+            }
+        }
+    }
+
+    private static boolean isSessionLive(SessionState st) {
+        return st != null && !st.closed && !isTerminalState(st.state);
+    }
+
+    private static void markQueued(SessionState st) {
+        synchronized (st.lock) {
+            if (!st.closed && !isTerminalState(st.state) && st.state != QUEUED) {
+                publishStateLocked(st, QUEUED);
+            }
+        }
+    }
+
+    private static void markStarting(SessionState st) {
+        synchronized (st.lock) {
+            if (!st.closed && !isTerminalState(st.state) && st.state != STARTING) {
+                publishStateLocked(st, STARTING);
+            }
+        }
+    }
+
+    private static void preemptPreviewOwner(SessionState victim, SessionState waiter, int victimFailure) {
+        Log.i(TAG, "session#" + victim.id + " (preview camera=" + victim.cameraId
+                + ") yielding to active session#" + waiter.id + " (camera=" + waiter.cameraId + ")");
+        failSession(victim, victimFailure, "yielded to active camera");
+        if (victim.cameraId.equals(waiter.cameraId)) {
+            final SessionState oldWaiting = PENDING.put(waiter.cameraId, waiter);
+            if (oldWaiting != null && oldWaiting != waiter && !oldWaiting.closed) {
+                failSession(oldWaiting, FAILURE_CONFLICT, "yielded to active camera");
+            }
+        } else if (!WAITING_CONFLICT.contains(waiter)) {
+            WAITING_CONFLICT.add(waiter);
+        }
+        markQueued(waiter);
+    }
+
+    private static void drainWaitingConflicts(Handler handler) {
+        if (WAITING_CONFLICT.isEmpty()) return;
+        final List<SessionState> waiters = new ArrayList<>(WAITING_CONFLICT);
+        WAITING_CONFLICT.clear();
+        for (SessionState waiter : waiters) {
+            if (isSessionLive(waiter)) {
+                startOnHandler(waiter, handler);
+            }
+        }
+    }
+
     /**
      * Starts an asynchronous capture session (regular or constrained high-speed) for one source.
      * Returns a positive session ID immediately without blocking the caller, or 0 on invalid arguments.
@@ -536,7 +693,7 @@ public final class ObsCameraHost {
      */
     @SuppressLint("MissingPermission")
     public static long start(Context ctx, String cameraId, Surface surface, int fpsLo, int fpsHi,
-            boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange) {
+            boolean highSpeed, boolean fpsIsSessionKey, float zoomRatio, int dynamicRange, boolean active) {
         if (ctx == null || cameraId == null || cameraId.isEmpty() || surface == null || !surface.isValid()) {
             Log.w(TAG, "start rejected: invalid arguments (ctx/cameraId/surface)");
             return 0L;
@@ -561,7 +718,8 @@ public final class ObsCameraHost {
         final Handler handler = ensureHandler();
         final long id = NEXT_ID.incrementAndGet();
         final SessionState st = new SessionState(
-                id, manager, cameraId, surface, fpsLo, fpsHi, highSpeed, fpsIsSessionKey, zoomRatio, effectiveDr);
+                id, manager, cameraId, surface, fpsLo, fpsHi, highSpeed, fpsIsSessionKey, zoomRatio, effectiveDr,
+                active);
         SESSIONS.put(id, st);
 
         if (!handler.post(() -> startOnHandler(st, handler))) {
@@ -571,22 +729,161 @@ public final class ObsCameraHost {
         return id;
     }
 
+    /**
+     * Updates whether a running session is in the active program output vs preview-only.
+     */
+    public static void setActive(long sessionId, boolean active) {
+        if (sessionId <= 0) {
+            return;
+        }
+        final SessionState st = SESSIONS.get(sessionId);
+        if (st == null || st.closed) {
+            return;
+        }
+        st.active = active;
+        final Handler handler = ensureHandler();
+        handler.post(() -> onActiveChangedOnHandler(st, active, handler));
+    }
+
+    /**
+     * Clears transient cross-camera conflict caches (e.g., when backgrounded) so devices recover
+     * if an external app previously caused temporary contention.
+     */
+    public static void resetTransientConflicts() {
+        ensureHandler().post(() -> {
+            CONFLICT_LEASES_MS.clear();
+            EVICTION_CONFLICT_PAIRS.clear();
+            sLeaseWakeupAtMs = 0L;
+        });
+    }
+
+    private static void scheduleLeaseWakeup(Handler handler, long expiryMs) {
+        if (expiryMs <= 0L) return;
+        final long nowMs = SystemClock.elapsedRealtime();
+        if (sLeaseWakeupAtMs > nowMs && sLeaseWakeupAtMs <= expiryMs) {
+            return;
+        }
+        sLeaseWakeupAtMs = expiryMs;
+        final long delayMs = Math.max(1L, expiryMs - nowMs);
+        handler.postDelayed(() -> {
+            if (SystemClock.elapsedRealtime() >= sLeaseWakeupAtMs) {
+                sLeaseWakeupAtMs = 0L;
+            }
+            drainWaitingConflicts(handler);
+        }, delayMs);
+    }
+
+    private static void onActiveChangedOnHandler(SessionState st, boolean active, Handler handler) {
+        if (!active) {
+            if (OWNERS.get(st.cameraId) == st && isSessionLive(st)) {
+                final SessionState pending = PENDING.get(st.cameraId);
+                if (pending != null && pending != st && pending.active && isSessionLive(pending)) {
+                    preemptPreviewOwner(st, pending, FAILURE_CONFLICT);
+                }
+            }
+            drainWaitingConflicts(handler);
+        } else {
+            if (PENDING.remove(st.cameraId, st) && isSessionLive(st)) {
+                startOnHandler(st, handler);
+            } else if (WAITING_CONFLICT.remove(st) && isSessionLive(st)) {
+                startOnHandler(st, handler);
+            }
+        }
+    }
+
     private static void startOnHandler(SessionState st, Handler handler) {
-        if (st.closed) return;
+        if (st.closed || isTerminalState(st.state)) return;
 
         final SessionState owner = OWNERS.get(st.cameraId);
         if (owner != null) {
             final SessionState waiting = PENDING.get(st.cameraId);
-            if ((!owner.closed && (owner.state == STARTING || owner.state == CAPTURING))
-                    || (waiting != null && !waiting.closed)) {
-                failSession(st, FAILURE_RETRY, "camera busy: " + st.cameraId);
+            if (st.active && !owner.active && isSessionLive(owner)) {
+                preemptPreviewOwner(owner, st, FAILURE_CONFLICT);
+            } else if (st.active && owner.active && isSessionLive(owner)) {
+                // Outgoing active session on same camera during a Fade transition: queue until it steps down/closes.
+                if (waiting != null && waiting != st && !waiting.closed && waiting.active) {
+                    failSession(st, FAILURE_CONFLICT, "camera busy: " + st.cameraId);
+                } else {
+                    if (waiting != null && waiting != st && !waiting.closed && !waiting.active) {
+                        failSession(waiting, FAILURE_CONFLICT, "yielded to active camera");
+                    }
+                    PENDING.put(st.cameraId, st);
+                    markQueued(st);
+                }
+            } else if (isSessionLive(owner)
+                    || (waiting != null && waiting != st && !waiting.closed && (!st.active || waiting.active))) {
+                failSession(st, FAILURE_CONFLICT, "camera busy: " + st.cameraId);
             } else {
+                if (waiting != null && waiting != st && !waiting.closed && st.active && !waiting.active) {
+                    failSession(waiting, FAILURE_CONFLICT, "yielded to active camera");
+                }
                 PENDING.put(st.cameraId, st);
+                markQueued(st);
             }
             return;
         }
 
+        // Cross-camera known conflict check (covers both active Fade overlap and preview-vs-preview).
+        SessionState activeConflict = null;
+        SessionState previewConflict = null;
+        for (SessionState other : OWNERS.values()) {
+            if (other == st || other.cameraId.equals(st.cameraId) || !isSessionLive(other)) continue;
+            if (!isConflictingPair(other.cameraId, st.cameraId)) continue;
+            if (other.active) {
+                if (activeConflict == null) activeConflict = other;
+            } else if (previewConflict == null) {
+                previewConflict = other;
+            }
+        }
+
+        if (st.active) {
+            if (activeConflict != null) {
+                // Dual-active during Fade on a conflicting pair: queue without evicting outgoing Program.
+                if (!WAITING_CONFLICT.contains(st)) {
+                    WAITING_CONFLICT.add(st);
+                }
+                markQueued(st);
+                // If blocked only by a timed lease (not an indefinite eviction pair), wake when the lease expires.
+                long earliestLeaseExpiry = 0L;
+                for (SessionState other : OWNERS.values()) {
+                    if (other == st || other.cameraId.equals(st.cameraId) || !other.active || !isSessionLive(other)) {
+                        continue;
+                    }
+                    if (isEvictionConflict(other.cameraId, st.cameraId)) {
+                        earliestLeaseExpiry = 0L;
+                        break;
+                    }
+                    final Long until = CONFLICT_LEASES_MS.get(pairKey(other.cameraId, st.cameraId));
+                    if (until != null && (earliestLeaseExpiry == 0L || until < earliestLeaseExpiry)) {
+                        earliestLeaseExpiry = until;
+                    }
+                }
+                if (earliestLeaseExpiry > 0L) {
+                    scheduleLeaseWakeup(handler, earliestLeaseExpiry);
+                }
+                return;
+            }
+            if (previewConflict != null) {
+                final int victimFailure = isEvictionConflict(previewConflict.cameraId, st.cameraId)
+                        ? FAILURE_CONFLICT
+                        : FAILURE_LEASE_WAIT;
+                preemptPreviewOwner(previewConflict, st, victimFailure);
+                return;
+            }
+        } else {
+            final SessionState blocker = activeConflict != null ? activeConflict : previewConflict;
+            if (blocker != null) {
+                final int failureCode = isEvictionConflict(blocker.cameraId, st.cameraId)
+                        ? FAILURE_CONFLICT
+                        : FAILURE_LEASE_WAIT;
+                failSession(st, failureCode,
+                        "concurrent camera busy while camera " + blocker.cameraId + " is open");
+                return;
+            }
+        }
+
         OWNERS.put(st.cameraId, st);
+        markStarting(st);
         openAsync(st, handler);
     }
 
@@ -594,21 +891,28 @@ public final class ObsCameraHost {
         if (!OWNERS.remove(st.cameraId, st)) return;
         final SessionState next = PENDING.remove(st.cameraId);
         if (next != null) startOnHandler(next, handler);
+        drainWaitingConflicts(handler);
     }
 
     @SuppressLint("MissingPermission")
     private static void openAsync(SessionState st, Handler handler) {
-        if (st.closed) {
+        if (st.closed || isTerminalState(st.state)) {
             releaseOwner(st, handler);
             return;
         }
+        final int attempt = ++st.openAttempt;
+        st.openStartedAtMs = SystemClock.elapsedRealtime();
         try {
             st.manager.openCamera(st.cameraId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    if (st.openAttempt != attempt) {
+                        safeCloseDevice(camera);
+                        return;
+                    }
                     Surface targetSurface;
                     synchronized (st.lock) {
-                        if (st.closed) {
+                        if (st.closed || isTerminalState(st.state)) {
                             safeCloseDevice(camera);
                             return;
                         }
@@ -624,34 +928,141 @@ public final class ObsCameraHost {
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    Log.w(TAG, "session#" + st.id + " camera disconnected: " + st.cameraId);
+                    if (st.openAttempt != attempt) {
+                        safeCloseDevice(camera);
+                        return;
+                    }
+                    final boolean wasLive;
                     synchronized (st.lock) {
+                        wasLive = !st.closed && !isTerminalState(st.state);
                         if (st.device == camera) {
                             st.device = null;
                         }
                         safeCloseDevice(camera);
-                        markFailedLocked(st, FAILURE_RETRY, "camera disconnected");
+                    }
+                    if (!wasLive) {
+                        if (camera == null) {
+                            releaseOwner(st, handler);
+                        }
+                        return;
+                    }
+                    Log.w(TAG, "session#" + st.id + " camera disconnected: " + st.cameraId);
+                    int selfFailure = FAILURE_RETRY;
+                    String selfReason = "camera disconnected";
+                    final long nowMs = SystemClock.elapsedRealtime();
+                    for (SessionState other : new ArrayList<>(OWNERS.values())) {
+                        if (other != st && !other.cameraId.equals(st.cameraId)
+                                && isSessionLive(other)
+                                && other.openStartedAtMs > 0L
+                                && (nowMs - other.openStartedAtMs) <= EVICTION_WINDOW_MS) {
+                            final boolean evictionPair = recordEvictionConflict(st.manager, st.cameraId, other.cameraId);
+                            if (st.active && !other.active) {
+                                final int victimFailure = evictionPair ? FAILURE_CONFLICT : FAILURE_LEASE_WAIT;
+                                Log.w(TAG, "session#" + st.id + " (active) disconnected within "
+                                        + (nowMs - other.openStartedAtMs) + "ms of preview session#"
+                                        + other.id + " (" + other.cameraId + "); yielding preview");
+                                failSession(other, victimFailure,
+                                        "concurrent camera unsupported while camera " + st.cameraId + " is active");
+                            } else if (!st.active) {
+                                // Preview-only session evicted by another session: park cleanly without ping-pong.
+                                selfFailure = evictionPair ? FAILURE_CONFLICT : FAILURE_LEASE_WAIT;
+                                selfReason = "concurrent camera busy while camera " + other.cameraId + " is open";
+                                Log.w(TAG, "session#" + st.id + " (preview) evicted within "
+                                        + (nowMs - other.openStartedAtMs) + "ms by session#"
+                                        + other.id + " (" + other.cameraId + "); parking preview");
+                            }
+                        }
+                    }
+                    synchronized (st.lock) {
+                        markFailedLocked(st, selfFailure, selfReason);
+                    }
+                    if (camera == null) {
+                        releaseOwner(st, handler);
                     }
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    Log.w(TAG, "session#" + st.id + " camera error=" + error + " id=" + st.cameraId);
+                    if (st.openAttempt != attempt) {
+                        safeCloseDevice(camera);
+                        return;
+                    }
+                    final boolean wasLive;
                     synchronized (st.lock) {
+                        wasLive = !st.closed && !isTerminalState(st.state);
                         if (st.device == camera) {
                             st.device = null;
                         }
                         safeCloseDevice(camera);
-                        markFailedLocked(st, FAILURE_RETRY, "camera error=" + error);
+                    }
+                    if (!wasLive) {
+                        if (camera == null) {
+                            releaseOwner(st, handler);
+                        }
+                        return;
+                    }
+                    Log.w(TAG, "session#" + st.id + " camera error=" + error + " id=" + st.cameraId);
+                    int selfFailure = FAILURE_RETRY;
+                    if (error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE) {
+                        boolean sawOther = false;
+                        for (SessionState other : new ArrayList<>(OWNERS.values())) {
+                            if (other != st && !other.cameraId.equals(st.cameraId) && isSessionLive(other)) {
+                                sawOther = true;
+                                recordMaxCamerasConflict(st.cameraId, other.cameraId);
+                                if (st.active && !other.active) {
+                                    failSession(other, FAILURE_LEASE_WAIT, "yielded to active camera");
+                                }
+                            }
+                        }
+                        if (!st.active && sawOther) {
+                            selfFailure = FAILURE_LEASE_WAIT;
+                        }
+                    }
+                    synchronized (st.lock) {
+                        markFailedLocked(st, selfFailure, "camera error=" + error);
+                    }
+                    if (camera == null) {
+                        releaseOwner(st, handler);
                     }
                 }
 
                 @Override
                 public void onClosed(CameraDevice camera) {
+                    if (st.openAttempt != attempt) {
+                        return;
+                    }
                     releaseOwner(st, handler);
                 }
             }, handler);
-        } catch (CameraAccessException | RuntimeException e) {
+        } catch (CameraAccessException e) {
+            int selfFailure = FAILURE_RETRY;
+            if (e.getReason() == CameraAccessException.MAX_CAMERAS_IN_USE) {
+                SessionState previewVictim = null;
+                boolean sawOther = false;
+                for (SessionState other : OWNERS.values()) {
+                    if (other != st && !other.cameraId.equals(st.cameraId) && isSessionLive(other)) {
+                        sawOther = true;
+                        recordMaxCamerasConflict(st.cameraId, other.cameraId);
+                        if (st.active && !other.active && previewVictim == null) {
+                            previewVictim = other;
+                        }
+                    }
+                }
+                if (previewVictim != null && OWNERS.remove(st.cameraId, st)) {
+                    // Invalidate any stale async StateCallback from this failed openCamera() call.
+                    ++st.openAttempt;
+                    preemptPreviewOwner(previewVictim, st, FAILURE_LEASE_WAIT);
+                    return;
+                }
+                if (!st.active && sawOther) {
+                    selfFailure = FAILURE_LEASE_WAIT;
+                }
+            }
+            ++st.openAttempt;
+            failSession(st, selfFailure, "openCamera threw: " + e.getMessage());
+            releaseOwner(st, handler);
+        } catch (RuntimeException e) {
+            ++st.openAttempt;
             failSession(st, FAILURE_RETRY, "openCamera threw: " + e.getMessage());
             releaseOwner(st, handler);
         }
@@ -703,6 +1114,7 @@ public final class ObsCameraHost {
                                     if (st.closed || st.session != session) return;
                                     publishStateLocked(st, CAPTURING);
                                 }
+                                clearConflictOnConcurrentSuccess(st);
                                 Log.i(TAG, "session#" + st.id + (st.highSpeed ? " high-speed" : " regular")
                                         + " capture started: camera=" + st.cameraId
                                         + " fps=" + st.fpsLo + "-" + st.fpsHi
@@ -743,7 +1155,7 @@ public final class ObsCameraHost {
 
     private static void failSession(SessionState st, int failure, String msg) {
         synchronized (st.lock) {
-            if (st.closed || st.state == FAILURE_RETRY || st.state == FAILURE_OUTPUT) return;
+            if (st.closed || isTerminalState(st.state)) return;
             if (st.session != null) safeCloseSession(st.session);
             if (st.device != null) safeCloseDevice(st.device);
             st.session = null;
@@ -870,7 +1282,10 @@ public final class ObsCameraHost {
             } catch (Throwable ignored) {
             }
         }
-        ensureHandler().post(() -> PENDING.remove(st.cameraId, st));
+        ensureHandler().post(() -> {
+            PENDING.remove(st.cameraId, st);
+            WAITING_CONFLICT.remove(st);
+        });
         Log.i(TAG, "session#" + sessionId + " capture stopped (" + (reason != null ? reason : "") + ")");
     }
 
