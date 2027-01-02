@@ -643,15 +643,34 @@ static void device_load_texture_internal(gs_device_t *device, gs_texture_t *tex,
 		goto fail;
 
 	if (cur_tex == tex) {
-		if (!tex || tex->srgb_decode == decode)
+		if (!tex)
 			return;
+
+		param = get_texture_param(device, unit);
+		if (!param)
+			return;
+
+		if (param->sampler_id != (size_t)-1)
+			sampler = device->cur_samplers[param->sampler_id];
+		else
+			sampler = device->raw_load_sampler;
+
+		const bool decode_dirty = tex->srgb_decode != decode;
+		const bool sampler_dirty = sampler && tex->cur_sampler != sampler;
+		if (!decode_dirty && !sampler_dirty)
+			return;
+
 		if (!gl_active_texture(GL_TEXTURE0 + unit))
 			goto fail;
 		if (!gl_bind_texture(tex->gl_target, tex->texture))
 			goto fail;
-		if (!gl_tex_param_i(tex->gl_target, GL_TEXTURE_SRGB_DECODE_EXT, decode))
+		if (decode_dirty) {
+			if (!gl_tex_param_i(tex->gl_target, GL_TEXTURE_SRGB_DECODE_EXT, decode))
+				goto fail;
+			tex->srgb_decode = decode;
+		}
+		if (sampler_dirty && !load_texture_sampler(tex, sampler))
 			goto fail;
-		tex->srgb_decode = decode;
 		return;
 	}
 

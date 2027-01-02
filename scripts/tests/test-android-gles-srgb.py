@@ -416,18 +416,43 @@ int main(void)
 	assert(mock_tex[1].srgb_decode == GL_DECODE_EXT);
 	assert(mock_tex[1].srgb_decode_calls == 3);
 
-	/* Cross-unit mutation: unit 1 sets GL_SKIP_DECODE_EXT on texA, then unit 0
-	 * requests GL_DECODE_EXT while cur_textures[0] == &texA. */
+	/* Cross-unit mutation: unit 1 sets GL_SKIP_DECODE_EXT and Linear sampler on texA,
+	 * then unit 1 is unbound and unit 0 rebinds texA (both decode+sampler dirty). */
 	device_load_texture(dev, &texA, 1);
 	assert(mock_tex[1].srgb_decode == GL_SKIP_DECODE_EXT);
 	assert(mock_tex[1].srgb_decode_calls == 4);
 	/* Unit 1 used linear sampler on levels==1 texture -> stripped to GL_LINEAR */
 	assert(mock_tex[1].min_filter == GL_LINEAR);
+	assert(mock_tex[1].mag_filter == GL_LINEAR);
 
+	device_load_texture(dev, NULL, 1);
 	device_load_texture_srgb(dev, &texA, 0);
 	assert(mock_tex[1].srgb_decode == GL_DECODE_EXT);
 	assert(mock_tex[1].srgb_decode_calls == 5);
-	printf("PASS subsystem: sRGB decode tracking on same-unit and cross-unit rebinds\n");
+	assert(mock_tex[1].min_filter == GL_NEAREST);
+	assert(mock_tex[1].mag_filter == GL_NEAREST);
+
+	/* Sampler-only dirty case: unit 1 mutates sampler to Linear while keeping
+	 * the same sRGB decode mode, then unbinds unit 1 and unit 0 rebinds texA. */
+	device_load_texture_srgb(dev, &texA, 1);
+	assert(mock_tex[1].srgb_decode == GL_DECODE_EXT);
+	assert(mock_tex[1].srgb_decode_calls == 6);
+	assert(mock_tex[1].min_filter == GL_LINEAR);
+	assert(mock_tex[1].mag_filter == GL_LINEAR);
+
+	device_load_texture(dev, NULL, 1);
+	device_load_texture_srgb(dev, &texA, 0);
+	assert(mock_tex[1].srgb_decode == GL_DECODE_EXT);
+	assert(mock_tex[1].srgb_decode_calls == 6); /* decode unchanged -> no redundant decode param call */
+	assert(mock_tex[1].min_filter == GL_NEAREST);
+	assert(mock_tex[1].mag_filter == GL_NEAREST);
+
+	/* Clean repeat on unit 0 with matching decode and sampler -> zero extra GL calls */
+	const int prev_min_calls = mock_tex[1].min_filter_calls;
+	device_load_texture_srgb(dev, &texA, 0);
+	assert(mock_tex[1].srgb_decode_calls == 6);
+	assert(mock_tex[1].min_filter_calls == prev_min_calls);
+	printf("PASS subsystem: sRGB decode and sampler restoration on same-unit and cross-unit rebinds\n");
 
 	/* 3. Verify mipmapped texture (levels == 0 or levels > 1) keeps mipmap filter. */
 	struct gs_texture texMip = {0};
@@ -498,8 +523,11 @@ def check_static_contracts() -> None:
     assert "if (GLAD_GL_EXT_sRGB_write_control)\n\t\tgl_disable(GL_FRAMEBUFFER_SRGB);" in subsystem, (
         "device_create must disable GL_FRAMEBUFFER_SRGB on Android GLES"
     )
-    assert "tex->srgb_decode == decode" in subsystem, (
+    assert "tex->srgb_decode != decode" in subsystem, (
         "device_load_texture_internal must verify tex->srgb_decode before early return"
+    )
+    assert "tex->cur_sampler != sampler" in subsystem, (
+        "device_load_texture_internal must verify tex->cur_sampler before early return"
     )
     assert "tex->levels == 1" in subsystem, (
         "load_texture_sampler must strip mipmap filter for single-level textures on Android"
